@@ -397,8 +397,10 @@ test.describe('facets (mock backend)', () => {
     // selecting a facet colours the same exact faces (and prefetches them)
     await planeRow.click();
     await expect.poll(() => reqsFor(0)).toBe(1);
-    const cached = await state(page, (s) => Object.keys(s.facetFaceCache));
-    expect(cached.filter((k) => k.endsWith('#0') || k.endsWith(`#${hole!.id}`))).toHaveLength(2);
+    // the request is out; its response lands in the cache a moment later (wait for it, do not race it)
+    await expect
+      .poll(async () => (await state(page, (s) => Object.keys(s.facetFaceCache))).filter((k) => k.endsWith('#0') || k.endsWith(`#${hole!.id}`)).length)
+      .toBe(2);
     await row.click();
     expect(await state(page, (s) => (s.selection.query as { facet_ids: number[] }).facet_ids)).toEqual([0, hole!.id]);
     expect(reqsFor(0)).toBe(1);
