@@ -21,7 +21,7 @@ test('workbench shell: ribbon, feature tree, property manager, job monitor, stat
   for (const [id, label] of TREE) await expect(tree.getByTestId(`tree-${id}`)).toContainText(label);
   await expect(page.getByTestId('property-manager')).toBeVisible();
   await expect(page.getByTestId('panel-run')).toBeVisible();
-  await expect(page.getByTestId('status-bar')).toContainText('units: as mesh');
+  await expect(page.getByTestId('status-bar')).toContainText('units: mm · N · MPa');
   await expect(page.getByTestId('view-cube')).toBeVisible();
   await expect(page.getByTestId('view-toolbar')).toBeVisible();
   await expect(page.locator('canvas#viewport')).toBeVisible();

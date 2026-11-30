@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, defineConfig, devices } from '@playwright/test';
+import { TEST_PUBKEY_HEX, WELCOME_SEEN } from './e2e/license-helpers';
 
 // Sandbox fallback: when the Chromium revision this Playwright wants is not installed (and
 // `playwright install` is unavailable), use whatever chromium-* exists under
@@ -39,6 +40,9 @@ const wants = (name: string) => picked.length === 0 || picked.includes(name);
 const inWorker = process.env.TEST_WORKER_INDEX !== undefined;
 if (!inWorker && wants('real')) process.env.TOPOP_E2E_DATA_DIR ??= mkdtempSync(join(tmpdir(), 'topop-e2e-'));
 
+// Every test starts as a returning user (the first-run welcome dialog already seen); welcome.spec.ts clears this.
+const seen = (origin: string) => ({ cookies: [], origins: [{ origin, localStorage: [WELCOME_SEEN] }] });
+
 const webServer: NonNullable<Parameters<typeof defineConfig>[0]['webServer']> = [
   ...(wants('chromium')
     ? [
@@ -57,7 +61,14 @@ const webServer: NonNullable<Parameters<typeof defineConfig>[0]['webServer']> = 
         {
           command: `uv run topop serve --port ${API_PORT}`,
           cwd: '..',
-          env: { TOPOP_DATA_DIR: process.env.TOPOP_E2E_DATA_DIR ?? '' },
+          // licence state lives in its own config dir (never the user's), and the server trusts the e2e signing key
+          env: {
+            TOPOP_DATA_DIR: process.env.TOPOP_E2E_DATA_DIR ?? '',
+            TOPOP_CONFIG_DIR: join(process.env.TOPOP_E2E_DATA_DIR ?? tmpdir(), 'config'),
+            TOPOP_LICENSE_PUBKEY: TEST_PUBKEY_HEX,
+            TOPOP_LICENSE_KEY: '',
+            TOPOP_UPDATE_CHECK: '0',
+          },
           url: `http://127.0.0.1:${API_PORT}/api/health`,
           reuseExistingServer: reuse,
           timeout: 120_000,
@@ -85,6 +96,7 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         baseURL: `http://127.0.0.1:${MOCK_PORT}`,
+        storageState: seen(`http://127.0.0.1:${MOCK_PORT}`),
         launchOptions: { executablePath: chromiumPath() },
       },
     },
@@ -94,6 +106,7 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         baseURL: `http://127.0.0.1:${REAL_PORT}`,
+        storageState: seen(`http://127.0.0.1:${REAL_PORT}`),
         launchOptions: { executablePath: chromiumPath() },
       },
     },

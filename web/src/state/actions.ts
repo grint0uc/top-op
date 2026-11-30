@@ -13,13 +13,14 @@ import {
   type SupportSpec,
   openRunStream,
 } from '../api/client';
+import { type ItemNames, explainServerText } from '../api/errors';
 import { buildAdjacency, parseMeshBuffer } from '../viewport/meshData';
 import { designBox, designEntry, facetKey, isPrimitive, requiredMeshes, toPrim } from './derived';
 import { IDENTITY } from './defaults';
 import { parseProjectFile } from './projectFile';
 import { primitiveStl, type RefPrimitiveKind } from './primitiveMesh';
 import { type QueryKind, facetFaces, facetFacesKey, formFromSelection, paddedBox } from './query';
-import { type Prim, type PrimitiveKind, currentSelectionSpec, genId, useStore } from './store';
+import { type Notice, type Prim, type PrimitiveKind, currentSelectionSpec, genId, useStore } from './store';
 import { composeTRS } from './transform';
 
 const get = useStore.getState;
@@ -28,13 +29,34 @@ function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** The user's force / fixture names, so server messages about "load 0" can name the item instead. */
+function itemNames(): ItemNames {
+  const { loads, supports } = get().project;
+  return { loads: loads.map((l) => l.name), supports: supports.map((s) => s.name) };
+}
+
+/** An error as a notice: plain text, the server's wording behind Details, Retry when the engine was unreachable. */
+export function errorNotice(label: string, e: unknown, retry?: () => void): Notice {
+  if (e instanceof ApiError) {
+    // validation of the whole project: name the user's items ("Force 1 "wall"") instead of "load 0"
+    const named = e.status === 422 && /^project is not runnable: /.test(e.raw) ? explainServerText(e.status, e.raw, itemNames()) : null;
+    return {
+      kind: 'error',
+      text: `${label} failed: ${named?.text ?? e.message}`,
+      details: named?.details ?? e.details,
+      retry: e.status === 0 ? retry : undefined,
+    };
+  }
+  return { kind: 'error', text: `${label} failed: ${message(e)}` };
+}
+
 /** Runs an async user action with a busy label and error notice. */
 async function guard<T>(label: string, fn: () => Promise<T>): Promise<T | undefined> {
   useStore.getState().setBusy(label);
   try {
     return await fn();
   } catch (e) {
-    useStore.getState().setNotice({ kind: 'error', text: `${label} failed: ${message(e)}` });
+    useStore.getState().setNotice(errorNotice(label, e, () => void guard(label, fn)));
     return undefined;
   } finally {
     useStore.getState().setBusy(null);
@@ -67,7 +89,7 @@ async function uploadOrExplain(file: File): Promise<MeshInfo | null> {
     return await uploadAndLoad(file);
   } catch (e) {
     if (e instanceof ApiError && e.status === 400 && isStepFile(file.name)) {
-      get().setNotice({ kind: 'error', text: e.message });
+      get().setNotice({ kind: 'error', text: e.message, details: e.details });
       return null;
     }
     throw e;
@@ -408,11 +430,7 @@ export function deleteActive(): void {
  * Mesh ids are content hashes, so a re-uploaded file restores every selection that refers to it.
  */
 export async function loadProjectFile(file: File): Promise<void> {
-  const st = get();
-  if (st.run.status === 'queued' || st.run.status === 'running') {
-    st.setNotice({ kind: 'warn', text: 'Stop the running job before loading another project.' });
-    return;
-  }
+  if (refuseWhileRunning()) return;
   await guard('Load project', async () => {
     let json: unknown;
     try {
@@ -421,30 +439,62 @@ export async function loadProjectFile(file: File): Promise<void> {
       throw new Error(`${file.name} is not valid JSON`);
     }
     const { doc, run, warnings } = parseProjectFile(json);
-    closeStream?.();
-    get().setProjectDoc(doc);
-    get().setLoadedRun(run ? { run, fileName: file.name, onServer: null } : null);
-
-    const missing = requiredMeshes(get()).filter((m) => !m.loaded);
-    const gone: string[] = [];
-    for (const m of [...new Map(missing.map((x) => [x.id, x])).values()]) {
-      try {
-        await loadMeshInto(await api.getMesh(m.id));
-      } catch (e) {
-        if (!(e instanceof ApiError && e.status === 404)) throw e;
-        gone.push(m.id);
-      }
-    }
-    designReady();
-
-    if (run) await attachServerRun(run);
+    const gone = await adoptDocument(doc, run, file.name);
     const notes = [...warnings];
-    if (gone.length > 0) notes.push(`${gone.length} mesh file(s) must be re-uploaded (the server does not have them). Loads and supports are kept.`);
+    if (gone > 0) notes.push(`${gone} mesh file(s) must be re-uploaded (the server does not have them). Loads and supports are kept.`);
     get().setNotice({
       kind: notes.length > 0 ? 'warn' : 'info',
       text: `Loaded "${doc.name}": ${doc.loads.length} load(s), ${doc.supports.length} support(s), ${doc.ref_models.length} reference model(s).${notes.length ? ' ' + notes.join(' ') : ''}`,
     });
   });
+}
+
+function refuseWhileRunning(): boolean {
+  const st = get();
+  if (st.run.status !== 'queued' && st.run.status !== 'running') return false;
+  st.setNotice({ kind: 'warn', text: 'Stop the running job before loading another project.' });
+  return true;
+}
+
+/** Replaces the document, fetches the meshes it needs from the server and binds a run it names. Returns how many meshes are gone. */
+async function adoptDocument(doc: ReturnType<typeof parseProjectFile>['doc'], run: RunInfo | null, fileName: string): Promise<number> {
+  closeStream?.();
+  get().setProjectDoc(doc);
+  get().setLoadedRun(run ? { run, fileName, onServer: null } : null);
+
+  const missing = requiredMeshes(get()).filter((m) => !m.loaded);
+  const gone: string[] = [];
+  for (const m of [...new Map(missing.map((x) => [x.id, x])).values()]) {
+    try {
+      await loadMeshInto(await api.getMesh(m.id));
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+      gone.push(m.id);
+    }
+  }
+  designReady();
+  if (run) await attachServerRun(run);
+  return gone.length;
+}
+
+/**
+ * Opens a built-in sample (topop/samples): the server uploads its meshes and stores a ready-to-run project, which
+ * replaces the current document. The Study page opens so Run is one click away.
+ */
+export async function openSample(id: string, title?: string): Promise<boolean> {
+  if (refuseWhileRunning()) return false;
+  const ok = await guard('Open sample', async () => {
+    const project = await api.openExample(id);
+    const { doc } = parseProjectFile(project);
+    await adoptDocument(doc, null, `${id} sample`);
+    get().setProjectMeta({ id: project.id, created_at: project.created_at, updated_at: project.updated_at });
+    get().setNotice({
+      kind: 'info',
+      text: `Opened the sample "${title ?? doc.name}": ${doc.loads.length} force(s) and ${doc.supports.length} fixture(s) are set up. Press Run to optimize it.`,
+    });
+    return true;
+  });
+  return ok === true;
 }
 
 /** If the server still has the run of a loaded project.json, bind the Run/Results panels to it (exports, result mesh). */
@@ -479,6 +529,16 @@ function saveBlob(blob: Blob, filename: string): void {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const safeName = (name: string) => name.replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || 'project';
+
+/** Export file name stem: `<project>_<volume %>pct_<yyyy-mm-dd>` (run ids mean nothing in a client's folder). */
+export function exportBaseName(): string {
+  const { project } = get();
+  const date = new Date();
+  const ymd = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  return `${safeName(project.name)}_${Math.round(project.params.volfrac * 100)}pct_${ymd}`;
 }
 
 /** The current document as a Project JSON file (no run). */
@@ -625,7 +685,14 @@ export async function startRun(): Promise<void> {
       });
     } catch (e) {
       // 422 "project is not runnable: ..." (no loads/supports, empty selection) and friends: nothing ran, show why
-      get().patchRun({ status: e instanceof ApiError ? 'idle' : 'error', error: message(e) });
+      if (e instanceof ApiError && e.status === 0) {
+        // the engine is not reachable: nothing ran; say so over the viewport, with Retry
+        get().patchRun({ status: 'idle', error: null });
+        get().setNotice(errorNotice('Start run', e, () => void startRun()));
+        return;
+      }
+      // run.error keeps the server's wording; the Job monitor shows it in plain words (api/errors.ts) with Details
+      get().patchRun({ status: e instanceof ApiError ? 'idle' : 'error', error: e instanceof ApiError ? e.raw : message(e) });
     }
   });
 }

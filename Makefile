@@ -59,3 +59,9 @@ e2e-real:
 types:
 	uv run python -m topop.server.openapi > openapi.json
 	cd web && npm run types
+
+# One-click desktop bundle for this OS (PyInstaller onedir + pywebview window, see packaging/): build,
+# run the frozen app with --smoke, archive into dist/desktop/. `uv run` syncs inexactly, so the dev env keeps its extras.
+.PHONY: desktop
+desktop:
+	uv run --group build --extra desktop --extra step python packaging/build.py

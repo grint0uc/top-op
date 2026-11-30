@@ -381,6 +381,105 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/about": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * About
+         * @description Version, release date, licence status and (desktop app only) whether an update exists.
+         */
+        get: operations["about_api_about_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/license": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Activate License
+         * @description Verify and store a licence key. 422 with a readable `detail` if the key is not usable.
+         */
+        post: operations["activate_license_api_license_post"];
+        /**
+         * Deactivate License
+         * @description Remove the stored key; returns the status afterwards (TOPOP_LICENSE_KEY still applies).
+         */
+        delete: operations["deactivate_license_api_license_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Diagnostics
+         * @description Support bundle: versions, OS, threads, licence status (without the key), STEP support.
+         *     The home directory is replaced by "~" everywhere.
+         */
+        get: operations["get_diagnostics_api_diagnostics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/examples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the sample projects */
+        get: operations["list_examples_api_examples_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/examples/{example_id}/project": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Open a sample as a new, ready-to-run project */
+        post: operations["open_example_api_examples__example_id__project_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/health": {
         parameters: {
             query?: never;
@@ -402,15 +501,77 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** About */
+        About: {
+            /** Version */
+            version: string;
+            /** Release Date */
+            release_date: string;
+            license: components["schemas"]["LicenseStatus"];
+            update: components["schemas"]["UpdateInfo"] | null;
+            /** Pricing Url */
+            pricing_url: string;
+        };
         /** Body_upload_mesh_api_meshes_post */
         Body_upload_mesh_api_meshes_post: {
             /** File */
             file: string;
         };
+        /** Diagnostics */
+        Diagnostics: {
+            /** Generated At */
+            generated_at: string;
+            /** Top Op */
+            top_op: {
+                [key: string]: unknown;
+            };
+            /** Python */
+            python: {
+                [key: string]: unknown;
+            };
+            /** Platform */
+            platform: {
+                [key: string]: unknown;
+            };
+            /** Packages */
+            packages: {
+                [key: string]: string | null;
+            };
+            /** Threads */
+            threads: {
+                [key: string]: unknown;
+            };
+            license: components["schemas"]["LicenseStatus"];
+            /** Step Support */
+            step_support: boolean;
+            /** Data Dir */
+            data_dir: string;
+            /** Config Dir */
+            config_dir: string;
+        };
         /** ErrorResponse */
         ErrorResponse: {
             /** Detail */
             detail: string;
+        };
+        /** ExampleInfo */
+        ExampleInfo: {
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+            /** Description */
+            description: string;
+            /** N Loads */
+            n_loads: number;
+            /** N Supports */
+            n_supports: number;
+            /** N Ref Models */
+            n_ref_models: number;
+            /** Elements Along Longest */
+            elements_along_longest: number;
+            /** Max Iter */
+            max_iter: number;
         };
         /**
          * FaceSelection
@@ -529,6 +690,39 @@ export interface components {
              * @default null
              */
             constraint: number | null;
+        };
+        /** LicenseIn */
+        LicenseIn: {
+            /** Key */
+            key: string;
+        };
+        /** LicenseStatus */
+        LicenseStatus: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "noncommercial" | "valid" | "expired" | "not_covered" | "invalid";
+            /** License Id */
+            license_id?: string | null;
+            /** Plan */
+            plan?: ("indie" | "pro" | "enterprise") | null;
+            /** Licensee */
+            licensee?: string | null;
+            /** Seats */
+            seats?: number | null;
+            /** Kind */
+            kind?: ("subscription" | "perpetual") | null;
+            /** Issued */
+            issued?: string | null;
+            /** Expires */
+            expires?: string | null;
+            /** Updates Until */
+            updates_until?: string | null;
+            /** Message */
+            message: string;
+            /** Source */
+            source?: ("env" | "file") | null;
         };
         /** LoadSpec */
         LoadSpec: {
@@ -1015,6 +1209,15 @@ export interface components {
             axis: "x" | "y" | "z";
             /** Position */
             position?: number | null;
+        };
+        /** UpdateInfo */
+        UpdateInfo: {
+            /** Latest */
+            latest: string;
+            /** Url */
+            url: string;
+            /** Available */
+            available: boolean;
         };
         /** ValidationError */
         ValidationError: {
@@ -2107,6 +2310,157 @@ export interface operations {
                 };
                 content: {
                     "model/stl": string;
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    about_api_about_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["About"];
+                };
+            };
+        };
+    };
+    activate_license_api_license_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LicenseIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseStatus"];
+                };
+            };
+            /** @description invalid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deactivate_license_api_license_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseStatus"];
+                };
+            };
+        };
+    };
+    get_diagnostics_api_diagnostics_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Diagnostics"];
+                };
+            };
+        };
+    };
+    list_examples_api_examples_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExampleInfo"][];
+                };
+            };
+        };
+    };
+    open_example_api_examples__example_id__project_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                example_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
                 };
             };
             /** @description Not Found */

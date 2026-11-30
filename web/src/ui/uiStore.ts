@@ -17,6 +17,11 @@ export interface SectionState {
   t: number;
 }
 
+/** Modal dialogs over the workbench (one at a time). */
+export type DialogId = 'welcome' | 'about' | 'shortcuts';
+/** Unit system the fields are labelled in. Labels only: top-op never converts (the solver is unit-free). */
+export type UnitSystem = 'mm-N-MPa' | 'm-N-Pa' | 'in-lbf-psi';
+
 export interface ContextMenuState {
   x: number;
   y: number;
@@ -40,6 +45,14 @@ interface UiState {
   /** single-character hotkeys (1-5, g/r/s, f); WCAG 2.1.4 wants a way to turn them off */
   shortcuts: boolean;
   setShortcuts: (on: boolean) => void;
+  dialog: DialogId | null;
+  /** Opening / closing the welcome dialog also remembers that it was seen (it opens by itself on the first run only). */
+  setDialog: (d: DialogId | null) => void;
+  units: UnitSystem;
+  setUnits: (u: UnitSystem) => void;
+  /** material preset last picked (S235 and S355 share E and nu, so the match alone cannot tell them apart) */
+  materialPreset: string | null;
+  setMaterialPreset: (id: string | null) => void;
   setThemePref: (t: ThemePref) => void;
   setTab: (t: RibbonTab) => void;
   /** Open a property page: clears the active item (its page would win otherwise) and follows with the ribbon tab. */
@@ -53,6 +66,25 @@ interface UiState {
 
 const THEME_KEY = 'topop.ui.theme';
 const SHORTCUTS_KEY = 'topop.ui.shortcuts';
+export const WELCOME_KEY = 'topop.welcome.v1';
+const UNITS_KEY = 'topop.ui.units';
+
+function readWelcomeSeen(): boolean {
+  try {
+    return localStorage.getItem(WELCOME_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function readUnits(): UnitSystem {
+  try {
+    const v = localStorage.getItem(UNITS_KEY);
+    return v === 'm-N-Pa' || v === 'in-lbf-psi' ? v : 'mm-N-MPa';
+  } catch {
+    return 'mm-N-MPa';
+  }
+}
 
 function readShortcuts(): boolean {
   try {
@@ -109,6 +141,28 @@ export const useUi = create<UiState>()((set) => ({
   renaming: null,
   menu: null,
   shortcuts: readShortcuts(),
+  dialog: readWelcomeSeen() ? null : 'welcome',
+  setDialog: (dialog) => {
+    if (dialog === 'welcome' || useUi.getState().dialog === 'welcome') {
+      try {
+        localStorage.setItem(WELCOME_KEY, 'seen');
+      } catch {
+        // storage blocked: the welcome dialog shows again on the next start
+      }
+    }
+    set({ dialog });
+  },
+  units: readUnits(),
+  materialPreset: null,
+  setMaterialPreset: (materialPreset) => set({ materialPreset }),
+  setUnits: (units) => {
+    try {
+      localStorage.setItem(UNITS_KEY, units);
+    } catch {
+      // storage blocked: the choice lasts for this page only
+    }
+    set({ units });
+  },
   setShortcuts: (shortcuts) => {
     try {
       if (shortcuts) localStorage.removeItem(SHORTCUTS_KEY);

@@ -1,6 +1,7 @@
 // Screen-reader announcements (WCAG 4.1.3): run start / every 10th iteration / done / stopped / error, and the
 // notices over the viewport. Two persistent live regions, so the text is announced even though the banners come and go.
 import { useEffect, useState } from 'react';
+import { explainRunError } from '../api/errors';
 import { useStore } from '../state/store';
 
 /** Iterations between progress announcements: often enough to follow, rare enough not to drown everything else. */
@@ -32,7 +33,7 @@ export function Announcer() {
         else if (r.status === 'running') say('Run started.');
         else if (r.status === 'done') say(`Run finished after ${n} iterations${last ? `, compliance ${last.compliance.toPrecision(4)}` : ''}.`);
         else if (r.status === 'cancelled') say(`Run stopped after ${n} iterations.`);
-        else if (r.status === 'error') alert(`Run failed: ${r.error ?? 'unknown error'}`);
+        else if (r.status === 'error') alert(`Run failed: ${r.error ? explainRunError(r.error).text : 'unknown error'}`);
       } else if (r.status === 'running' && r.history.length > q.history.length) {
         const last = r.history[r.history.length - 1];
         const prevIt = q.history[q.history.length - 1]?.it ?? 0;

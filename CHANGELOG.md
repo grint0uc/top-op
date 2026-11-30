@@ -7,6 +7,45 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+### Added
+- Desktop app: `topop app` (and `topop-app`) starts the engine on local port 8737 (a free port when it is busy) and opens the GUI in a
+  native window (pywebview, optional `desktop` extra), or the browser when no window is available.
+  PyInstaller bundles for macOS arm64 (.dmg), Windows x64 (.zip) and Linux x64 (.tar.gz) are built by a new
+  `desktop.yml` workflow and attached to GitHub releases; code signing and notarisation run when the signing
+  secrets exist. `make desktop` builds one locally.
+- Soft licence keys: `topop license status | activate | deactivate`, checked offline (Ed25519), stored in the
+  per-OS settings folder or given in `TOPOP_LICENSE_KEY`. Nothing is ever blocked; without a valid key the
+  CLI prints one non-commercial notice line, the GUI shows a "Non-commercial use" badge, and every STL export
+  (GUI download, strut STL, MCP, `topop run`, `topop struts`) carries the licence status in its header, as do
+  the `license` fields of `run.json` / `struts.json`. Diagnostics never include the licensee or licence id. Maintainer tool `scripts/license_tool.py` (keygen, issue, verify).
+- API: `GET /api/about` (version, release date, licence status, optional update check with
+  `TOPOP_UPDATE_CHECK=1`), `POST` / `DELETE /api/license`, `GET /api/diagnostics`; MCP tool `about`.
+- Built-in sample projects (L-bracket, cantilever, simply supported beam) shipped in the package:
+  `GET /api/examples`, `POST /api/examples/{id}/project`.
+- GUI: welcome window with one-click samples, Help menu (user guide, keyboard shortcuts, About), About
+  dialog with licence key entry and "Copy diagnostics", status-bar licence badge, material presets (steel
+  S235/S355, aluminium 6061-T6, Ti-6Al-4V, PLA, PETG, PA12), unit-system labels (no conversion),
+  safety-factor helper for the stress limit, exports named after the project, an app icon and favicon.
+- CLI `topop diagnostics [--json]` and `topop samples [--json]`; `topop run <sample-id>` runs a built-in
+  sample. MCP tools `diagnostics`, `list_samples` and `open_sample`.
+- The desktop bundles and archives carry `LICENSE`, `COMMERCIAL-LICENSE.md`, `PRICING.md` and a generated
+  `THIRD_PARTY_LICENSES.txt` (licence texts of every bundled open-source package, plus the LGPL notice of
+  the OCCT kernel in STEP builds).
+- Docs: `docs/USER_GUIDE.md`, `docs/TROUBLESHOOTING.md`, `docs/VALIDATION.md` (with
+  `tests/test_validation.py` and `scripts/validation_report.py`), `docs/LICENSING_OPS.md`.
+
+### Changed
+- License changed from MIT to PolyForm Noncommercial 1.0.0: free for non-commercial use, commercial use
+  needs a separate license. v0.3.0 and earlier stay MIT.
+- Added commercial plans and terms: `PRICING.md` and `COMMERCIAL-LICENSE.md` (draft).
+- GUI error messages are in plain words: field names instead of raw paths, the user's own force and
+  fixture names instead of zero-based indices, a "Lost connection to the top-op engine" notice with Retry;
+  the original text stays behind "Details".
+- GUI dialogs use native modal `<dialog>` elements (focus trapped, Escape closes, focus returns).
+- `cryptography` is a new runtime dependency.
+- The development version is now 0.4.0.dev0 (0.3.0 was the last MIT release).
+- README: the desktop download comes first; the Python install moved under "Power users".
+
 ## [0.3.0] - 2026-11-27
 
 First public release.

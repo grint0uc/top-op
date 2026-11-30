@@ -5,6 +5,7 @@ import { mountViewport } from '../viewport/mount';
 import type { Viewport } from '../viewport/Viewport';
 import { AppMark, Icon } from './icons';
 import { IS_MOCK, loadExample, pickFile } from './ImportPanel';
+import { SampleList } from './HelpDialogs';
 import { NoticeBar } from './NoticeBar';
 import { SelectionToolbar } from './SelectionToolbar';
 import { useUi } from './uiStore';
@@ -57,11 +58,11 @@ function Welcome() {
     <div className="welcome" data-testid="welcome">
       <AppMark size={36} />
       <h2>Start a topology study</h2>
-      <p className="dim">Import the design body (STL or STEP), drop a file anywhere, or open a saved project.json.</p>
+      <p className="dim">Import the design body (STL, STEP, 3MF, OBJ or PLY), drop a file anywhere, or open a saved project.json.</p>
       <div className="row center">
         <button type="button" className="btn primary" onClick={() => pickFile('mesh')} disabled={busy === 'Upload'} data-testid="welcome-import">
           <Icon name="import" size={14} />
-          Import STL / STEP
+          Import a model
         </button>
         <button type="button" className="btn" onClick={() => pickFile('project')} data-testid="welcome-open">
           <Icon name="open" size={14} />
@@ -73,6 +74,10 @@ function Welcome() {
             Example bracket
           </button>
         )}
+      </div>
+      <div className="welcome-samples">
+        <span className="dim">Or open a ready-to-run sample:</span>
+        <SampleList testPrefix="welcome" compact />
       </div>
       <ol className="steps">
         <li>
@@ -114,7 +119,7 @@ export function ViewportHost({ dropping }: { dropping: boolean }) {
     <div className="viewport">
       <canvas id="viewport" ref={ref} role="img" aria-label="3D viewport" aria-describedby="viewport-help" />
       <p id="viewport-help" className="visually-hidden">
-        {hasMesh ? HINTS[tool] : 'Import an STL or STEP file to begin.'} Without a mouse: the View toolbar (fit, standard
+        {hasMesh ? HINTS[tool] : 'Import a model (STL, STEP, 3MF, OBJ or PLY) or open a sample to begin.'} Without a mouse: the View toolbar (fit, standard
         views, display style, section) and the view cube's Isometric button change the view; the selection toolbar's Query
         tool (normal, plane or facet selections) and its Box, Sphere and Cylinder regions select faces and nodes for loads
         and supports.
@@ -125,12 +130,12 @@ export function ViewportHost({ dropping }: { dropping: boolean }) {
       {vp && <ViewCube vp={vp} />}
       {vp && <ViewToolbar vp={vp} />}
       <div className="hint" data-testid="hud">
-        {hasMesh ? HINTS[tool] : 'Import an STL or STEP file to begin'}
+        {hasMesh ? HINTS[tool] : 'Import a model or open a sample to begin'}
       </div>
       {dropping && (
         <div className="drop-overlay">
           <Icon name="import" size={28} />
-          Drop an STL / STEP to import it, or a project.json to open it
+          Drop a model (STL, STEP, 3MF, OBJ, PLY) to import it, or a project.json to open it
         </div>
       )}
     </div>

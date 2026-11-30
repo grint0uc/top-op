@@ -49,6 +49,112 @@ interface StoredMesh {
 
 /** Same text as topop.core.step.INSTALL_HINT. */
 const STEP_HINT = 'STEP import needs OpenCascade: run `uv sync --extra step` (or `pip install "topop[step]"`) and retry';
+// ---- licence (soft) -------------------------------------------------------------------------------------------
+// The mock has no Ed25519: a mock key is `TOPOP1.<base64url(JSON payload)>.mock-signature`, evaluated with the server's
+// rules (topop/licensing.py): subscription expired after `expires`, perpetual not covered when the release is later
+// than `updates_until`. Any other signature is reported the way the server reports a key from another signer.
+const MOCK_VERSION = '0.3.0';
+const MOCK_RELEASE = '2026-11-30';
+const PRICING_URL = 'https://github.com/grint0uc/top-op/blob/main/PRICING.md';
+const NONCOMMERCIAL = {
+  status: 'noncommercial' as const,
+  license_id: null,
+  plan: null,
+  licensee: null,
+  seats: null,
+  kind: null,
+  issued: null,
+  expires: null,
+  updates_until: null,
+  message: `top-op: non-commercial use only (PolyForm Noncommercial). Commercial plans: ${PRICING_URL}`,
+};
+export const MOCK_SIGNATURE = 'mock-signature';
+
+type LicenseStatus = Omit<S['LicenseStatus'], 'source'>;
+
+function evaluateMockKey(key: string): LicenseStatus {
+  const invalid = (why: string): LicenseStatus => ({ ...NONCOMMERCIAL, status: 'invalid', message: `invalid licence key: ${why}` });
+  const text = key.split(/\s+/).join('');
+  if (!text) return invalid('the licence key is empty');
+  const parts = text.split('.');
+  if (parts.length !== 3 || parts[0] !== 'TOPOP1') return invalid('this is not a top-op licence key (expected TOPOP1.<payload>.<signature>)');
+  if (parts[2] !== MOCK_SIGNATURE) return invalid('the licence key signature does not verify (damaged, edited, or not issued for top-op)');
+  let p: Record<string, unknown>;
+  try {
+    p = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>;
+  } catch {
+    return invalid('the licence payload is not valid JSON');
+  }
+  const plan = p.plan as LicenseStatus['plan'];
+  const kind = p.kind as LicenseStatus['kind'];
+  if (plan !== 'indie' && plan !== 'pro' && plan !== 'enterprise') return invalid(`unknown plan '${String(p.plan)}'`);
+  if (kind !== 'subscription' && kind !== 'perpetual') return invalid(`unknown licence kind '${String(p.kind)}'`);
+  const seats = Number(p.seats ?? 1);
+  const str = (k: string) => (typeof p[k] === 'string' ? (p[k] as string) : null);
+  const base: LicenseStatus = {
+    status: 'valid',
+    license_id: str('id'),
+    plan,
+    licensee: str('licensee'),
+    seats,
+    kind,
+    issued: str('issued'),
+    expires: str('expires'),
+    updates_until: str('updates_until'),
+    message: '',
+  };
+  const who = `${plan[0]!.toUpperCase()}${plan.slice(1)} licence for ${base.licensee} (${seats} seat${seats === 1 ? '' : 's'}`;
+  const today = new Date().toISOString().slice(0, 10);
+  if (kind === 'subscription') {
+    if (base.expires && today > base.expires)
+      return { ...base, status: 'expired', message: `${who}) expired on ${base.expires}; renew it to keep commercial use (${PRICING_URL})` };
+    return { ...base, message: `${who}${base.expires ? `, subscription until ${base.expires}` : ''})` };
+  }
+  if (base.updates_until && MOCK_RELEASE > base.updates_until)
+    return {
+      ...base,
+      status: 'not_covered',
+      message: `${who}): the key covers versions released up to ${base.updates_until}; top-op ${MOCK_VERSION} was released on ${MOCK_RELEASE}. Keep using an earlier version commercially, or renew updates (${PRICING_URL})`,
+    };
+  return { ...base, message: `${who}, perpetual${base.updates_until ? `, updates until ${base.updates_until}` : ''})` };
+}
+
+// ---- samples ----------------------------------------------------------------------------------------------------
+interface Sample {
+  id: string;
+  title: string;
+  description: string;
+  file: string;
+}
+
+/** Same catalog as topop/server/routes_examples.py (the JSON files are read from topop/samples). */
+const SAMPLES: Sample[] = [
+  {
+    id: 'bracket',
+    title: 'L-bracket',
+    description: 'Wall bracket bolted down by its plate and pushed sideways at the top of the wall; a cable slot through the plate is kept free.',
+    file: 'bracket.json',
+  },
+  { id: 'cantilever', title: 'Cantilever beam', description: 'The classic benchmark: a 60 x 20 x 20 block clamped at one end, loaded down at the tip.', file: 'cantilever.json' },
+  { id: 'beam', title: 'Simply supported beam', description: 'The same block on a fixed end and a roller, loaded at mid-span: a bridge-like truss.', file: 'beam.json' },
+];
+
+const sampleCase = (root: string, x: Sample): ProjectIn => JSON.parse(readFileSync(resolve(root, 'topop', 'samples', x.file), 'utf8')) as ProjectIn;
+
+function sampleInfo(root: string, x: Sample): S['ExampleInfo'] {
+  const c = sampleCase(root, x);
+  return {
+    id: x.id,
+    title: x.title,
+    description: x.description,
+    n_loads: c.loads?.length ?? 0,
+    n_supports: c.supports?.length ?? 0,
+    n_ref_models: c.ref_models?.length ?? 0,
+    elements_along_longest: c.grid?.elements_along_longest ?? 60,
+    max_iter: c.params?.max_iter ?? 100,
+  };
+}
+
 const isStepUpload = (name: string, data: Buffer): boolean => /\.(step|stp)$/i.test(name) || data.subarray(0, 12).toString('latin1').startsWith('ISO-10303');
 
 /** The mock cannot read STEP: an uploaded STEP file becomes the tessellated example bracket with fake B-rep faces. */
@@ -432,6 +538,7 @@ export function mockApi(): Plugin {
   const runs = new Map<string, MockRun>();
   let nProject = 0;
   let nRun = 0;
+  let nSession = 0;
   let repoRoot = resolve(process.cwd(), '..');
 
   const meshOf = (id: string): StoredMesh => {
@@ -454,6 +561,49 @@ export function mockApi(): Plugin {
     if (!id) throw new HttpError(409, 'project has no design mesh');
     return meshOf(id);
   };
+  /** Parses and stores an upload (the same rules as POST /api/meshes on the server); returns its MeshInfo. */
+  const storeMesh = (name: string, data: Buffer): S['MeshInfo'] => {
+    const step = isStepUpload(name, data);
+    if (step && /nostep/i.test(name)) throw new HttpError(400, STEP_HINT); // lets e2e see the "extra not installed" answer
+    let geom: MeshGeom;
+    try {
+      geom = step ? fakeStepGeometry(repoRoot) : parseSTL(data);
+    } catch (e) {
+      throw new HttpError(400, e instanceof StlError ? e.message : 'could not parse mesh');
+    }
+    // same as the server: id = first 16 hex chars of the sha256 of the bytes, so a re-upload returns the same id
+    const id = createHash('sha256').update(data).digest('hex').slice(0, 16);
+    const watertight = isWatertight(geom);
+    const info: S['MeshInfo'] = {
+      id,
+      name,
+      n_faces: geom.tris.length / 3,
+      n_vertices: geom.positions.length / 3,
+      bbox: bboxOf(geom),
+      is_watertight: watertight,
+      source: step ? 'step' : 'mesh',
+      volume: watertight ? volumeOf(geom) : null,
+    };
+    const stored: StoredMesh = { info, geom, adjacency: adjacencyPairs(geom), facetCache: new Map() };
+    if (step) info.n_brep_faces = facetsOf(stored, 5).length;
+    meshes.set(id, stored);
+    return info;
+  };
+
+  /** The licence key of one browser context (cookie `topop_mock_session`), so parallel e2e tests do not see each other's key. */
+  const licenses = new Map<string, string>();
+  const sessionOf = (c: Ctx): string => {
+    const m = /(?:^|;\s*)topop_mock_session=([\w-]+)/.exec(c.req.headers.cookie ?? '');
+    if (m) return m[1]!;
+    const id = `s${++nSession}-${Date.now().toString(36)}`;
+    c.res.setHeader('Set-Cookie', `topop_mock_session=${id}; Path=/; SameSite=Strict`);
+    return id;
+  };
+  const licenseStatus = (c: Ctx) => {
+    const key = licenses.get(sessionOf(c));
+    return key ? { ...evaluateMockKey(key), source: 'file' as const } : { ...NONCOMMERCIAL, source: null };
+  };
+
   const readJson = async <T>(c: Ctx): Promise<T> => {
     try {
       return JSON.parse((await c.body()).toString('utf8')) as T;
@@ -474,32 +624,7 @@ export function mockApi(): Plugin {
         if (!ct.startsWith('multipart/form-data')) throw new HttpError(422, 'multipart/form-data required');
         const file = parseMultipart(await c.body(), ct).find((p) => p.name === 'file');
         if (!file) throw new HttpError(422, 'form field "file" missing');
-        const name = file.filename ?? 'mesh.stl';
-        const step = isStepUpload(name, file.data);
-        if (step && /nostep/i.test(name)) throw new HttpError(400, STEP_HINT); // lets e2e see the "extra not installed" answer
-        let geom: MeshGeom;
-        try {
-          geom = step ? fakeStepGeometry(repoRoot) : parseSTL(file.data);
-        } catch (e) {
-          throw new HttpError(400, e instanceof StlError ? e.message : 'could not parse mesh');
-        }
-        // same as the server: id = first 16 hex chars of the sha256 of the bytes, so a re-upload returns the same id
-        const id = createHash('sha256').update(file.data).digest('hex').slice(0, 16);
-        const watertight = isWatertight(geom);
-        const info: S['MeshInfo'] = {
-          id,
-          name,
-          n_faces: geom.tris.length / 3,
-          n_vertices: geom.positions.length / 3,
-          bbox: bboxOf(geom),
-          is_watertight: watertight,
-          source: step ? 'step' : 'mesh',
-          volume: watertight ? volumeOf(geom) : null,
-        };
-        const stored: StoredMesh = { info, geom, adjacency: adjacencyPairs(geom), facetCache: new Map() };
-        if (step) info.n_brep_faces = facetsOf(stored, 5).length;
-        meshes.set(id, stored);
-        json(c.res, info);
+        json(c.res, storeMesh(file.filename ?? 'mesh.stl', file.data));
       },
     ],
     ['GET', /^\/api\/meshes\/([^/]+)$/, (c) => json(c.res, meshOf(c.params[0]!).info)],
@@ -684,6 +809,85 @@ export function mockApi(): Plugin {
       (c) => {
         runOf(c.params[0]!);
         bin(c.res, PNG_1X1, 'image/png');
+      },
+    ],
+
+    // ---- meta: about / licence (soft) / diagnostics, same shapes as topop/server/routes_meta.py
+    [
+      'GET',
+      /^\/api\/about$/,
+      (c) => {
+        // `topop_mock_update=<version>` (a cookie the e2e sets) makes the mock report a newer release
+        const upd = /(?:^|;\s*)topop_mock_update=([\w.]+)/.exec(c.req.headers.cookie ?? '');
+        json(c.res, {
+          version: MOCK_VERSION,
+          release_date: MOCK_RELEASE,
+          license: licenseStatus(c),
+          update: upd ? { latest: upd[1]!, url: 'https://github.com/grint0uc/top-op/releases/latest', available: true } : null,
+          pricing_url: PRICING_URL,
+        });
+      },
+    ],
+    [
+      'POST',
+      /^\/api\/license$/,
+      async (c) => {
+        const body = await readJson<{ key?: unknown }>(c);
+        if (typeof body.key !== 'string') {
+          return json(c.res, { detail: [{ type: 'missing', loc: ['body', 'key'], msg: 'Field required', input: body }] }, 422);
+        }
+        const st = evaluateMockKey(body.key);
+        if (st.status === 'invalid') throw new HttpError(422, st.message);
+        licenses.set(sessionOf(c), body.key);
+        json(c.res, { ...st, source: 'file' });
+      },
+    ],
+    [
+      'DELETE',
+      /^\/api\/license$/,
+      (c) => {
+        licenses.delete(sessionOf(c));
+        json(c.res, licenseStatus(c));
+      },
+    ],
+    [
+      'GET',
+      /^\/api\/diagnostics$/,
+      (c) =>
+        json(c.res, {
+          generated_at: new Date().toISOString().slice(0, 19) + '+00:00',
+          top_op: { version: MOCK_VERSION, release_date: MOCK_RELEASE, frozen: false, install_path: '~/top-op' },
+          python: { version: 'mock', implementation: 'mock', executable: '~/.venv/bin/python' },
+          platform: { system: process.platform, release: 'mock', machine: process.arch, platform: 'mock' },
+          packages: { numpy: null, scipy: null, trimesh: null, 'scikit-image': null, fastapi: null, uvicorn: null, pydantic: null, mcp: null },
+          threads: { cpu_count: 1, process_cpu_count: 1, omp_num_threads: null, openblas_num_threads: null, mkl_num_threads: null, topop_threads: null },
+          license: licenseStatus(c),
+          step_support: false,
+          data_dir: '~/.cache/topop',
+          config_dir: '~/.config/top-op',
+        }),
+    ],
+
+    // ---- built-in samples (topop/samples), same shapes as topop/server/routes_examples.py
+    ['GET', /^\/api\/examples$/, (c) => json(c.res, SAMPLES.map((x) => sampleInfo(repoRoot, x)))],
+    [
+      'POST',
+      /^\/api\/examples\/([^/]+)\/project$/,
+      (c) => {
+        const sample = SAMPLES.find((x) => x.id === c.params[0]);
+        if (!sample) throw new HttpError(404, `sample '${c.params[0]}' not found (available: ${SAMPLES.map((x) => x.id).join(', ')})`);
+        const body = sampleCase(repoRoot, sample);
+        const upload = (path: string) => storeMesh(path, readFileSync(resolve(repoRoot, 'topop', 'samples', path))).id;
+        const design = body.design_mesh?.path ? upload(body.design_mesh.path) : null;
+        if (body.design_mesh && design) body.design_mesh = { ...body.design_mesh, mesh_id: design, path: null };
+        body.ref_models = (body.ref_models ?? []).map((r) => (r.path ? { ...r, mesh_id: upload(r.path), path: null } : r));
+        for (const item of [...(body.loads ?? []), ...(body.supports ?? [])]) {
+          if ('mesh_id' in item.selection && item.selection.mesh_id === 'design' && design) item.selection.mesh_id = design;
+        }
+        const now = new Date().toISOString();
+        const p: Project = { ...body, name: sample.title, id: `proj-${++nProject}`, created_at: now, updated_at: now };
+        projects.set(p.id, p);
+        json(c.res, p);
       },
     ],
 
