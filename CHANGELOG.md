@@ -10,6 +10,7 @@ and API format). The release workflow uses the section of the tagged version as 
 ### Changed
 - License changed from MIT to PolyForm Noncommercial 1.0.0: free for non-commercial use, commercial use
   needs a separate license. v0.3.0 and earlier stay MIT.
+- Added commercial plans and terms: `PRICING.md` and `COMMERCIAL-LICENSE.md` (draft).
 
 ## [0.3.0] - 2026-11-27
 

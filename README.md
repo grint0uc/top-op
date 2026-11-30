@@ -234,9 +234,9 @@ And on numpy, scipy, pyamg, trimesh, manifold3d, scikit-image, FastAPI, three.js
 
 Free for personal, hobby, research and education use, and for charities, schools and public bodies.
 You may modify and share it under the same terms. Any commercial use (selling parts designed with it,
-using it at or for a company, offering it as a service, bundling it into a product) needs a separate
-commercial license: open an issue titled "Commercial license" or contact
-[@grint0uc](https://github.com/grint0uc).
+using it at or for a company, offering it as a service, bundling it into a product) needs a commercial
+license, from €99/year. See [PRICING.md](PRICING.md) for plans and [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)
+for the terms.
 
 Releases up to and including v0.3.0 were published under MIT and stay MIT for those copies.
 Third-party dependencies keep their own licenses.
