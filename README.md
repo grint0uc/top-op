@@ -16,6 +16,50 @@ server so Claude can set up and run a study for you.
 
 ![The same result in the dark theme](docs/img/gui-results-dark.png)
 
+## Download the desktop app
+
+For most people this is the way in: no Python, no terminal. Get the file for your system from the
+[latest GitHub release](https://github.com/grint0uc/top-op/releases/latest):
+
+| system | file | how to start it |
+|---|---|---|
+| Windows 10/11, 64-bit | `top-op-<version>-windows-x64.zip` | Unpack the whole zip, then run `top-op\top-op.exe` |
+| macOS 11+, Apple silicon | `top-op-<version>-macos-arm64.dmg` | Open the dmg, drag **top-op** to Applications, open it |
+| Linux x64 (glibc 2.39+, e.g. Ubuntu 24.04) | `top-op-<version>-linux-x64.tar.gz` | Unpack, run `top-op/top-op` from a terminal |
+
+The app starts the engine on your computer and opens it in its own window; closing the window stops
+it. On Linux it opens your web browser instead (Ctrl+C in the terminal stops it). STEP import is
+included. The download is large (about 210 MB packed for Linux), mostly because of the CAD kernel
+for STEP. Problems on first start: [Troubleshooting](docs/TROUBLESHOOTING.md#starting-top-op).
+
+**First launch of an unsigned build.** Until the builds are code-signed, your system warns you once:
+
+- **macOS** says "top-op cannot be opened because Apple cannot check it for malicious software".
+  Right-click **top-op** in Applications and choose **Open**, then **Open** again. Or: System
+  Settings > Privacy & Security > **Open Anyway**.
+- **Windows** SmartScreen says "Windows protected your PC". Click **More info**, then **Run anyway**.
+
+The desktop builds are new. The macOS and Windows builds come from CI and have not yet been tried on
+many machines; there is no Intel-Mac or Windows-on-ARM build. If a release has no file for your
+system, or the app does not start, use the [Python install](#power-users-python-install) and please
+[open an issue](https://github.com/grint0uc/top-op/issues).
+
+**Privacy:** your parts never leave your computer. No account, no cloud, no telemetry. The engine
+listens on 127.0.0.1 only. The one network request: the desktop app asks GitHub whether a newer
+release exists (set `TOPOP_UPDATE_CHECK=0` to turn that off).
+
+## Documentation
+
+- [User guide](docs/USER_GUIDE.md): a 10-minute tutorial on a sample, every step and setting in plain
+  words, reading results, exporting to CAD and slicers, entering a licence key.
+- [Troubleshooting](docs/TROUBLESHOOTING.md): every error message and what to do about it.
+- [Validation](docs/VALIDATION.md): how accurate the numbers are, checked against beam theory, the
+  classic 88-line SIMP code and independent implementations, with the known limitations.
+- [Pricing](PRICING.md) and the [commercial licence terms](COMMERCIAL-LICENSE.md).
+- For developers and agents: [AGENT.md](docs/AGENT.md) (Claude/MCP), [STRESS.md](docs/STRESS.md),
+  [PERF.md](docs/PERF.md), [PLAN.md](docs/PLAN.md) (design), [packaging/README.md](packaging/README.md)
+  (desktop builds), [LICENSING_OPS.md](docs/LICENSING_OPS.md) (issuing keys, maintainer only).
+
 ## Try it in your browser
 
 `lite/` holds **top-op lite**, a single-page version that runs entirely in the browser (no install,
@@ -23,33 +67,14 @@ no server): STL import, click-to-select faces for supports and loads, keep-in / 
 SIMP solver in a Web Worker and STL export. It is limited to about 40 000 elements and has none of
 the advanced options below. Open it at <https://claude.ai/artifact/52bTh6bZ9fuH14dxokNY3J>.
 
-## Install
+## Power users: Python install
 
 You need [uv](https://docs.astral.sh/uv/) (it fetches Python 3.12+ by itself). Node is only needed
-to rebuild the frontend; the built GUI is committed and ships in the package. CI runs on Linux;
-macOS and Windows use the same pure-Python package but are not tested in CI.
+to rebuild the frontend; the built GUI is committed and ships in the package. The test suite runs on
+Linux in CI; macOS and Windows use the same pure-Python package, and only the desktop build is
+exercised on them in CI.
 
-macOS / Linux:
-
-```
-curl -LsSf https://astral.sh/uv/install.sh | sh
-git clone https://github.com/grint0uc/top-op
-cd top-op
-uv sync
-uv run topop serve            # open http://localhost:8000
-```
-
-Windows (PowerShell):
-
-```
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-git clone https://github.com/grint0uc/top-op
-cd top-op
-uv sync
-uv run topop serve
-```
-
-Without cloning, as a command-line tool (puts `topop` on your PATH):
+As a command-line tool, without cloning (puts `topop` on your PATH):
 
 ```
 uv tool install "git+https://github.com/grint0uc/top-op"
@@ -57,29 +82,48 @@ pipx install "git+https://github.com/grint0uc/top-op"
 pip install "git+https://github.com/grint0uc/top-op"          # into an active Python 3.12+ venv
 ```
 
-Optional extras: `step` (STEP import through OpenCascade, about 65 MB) and `accel` (Embree ray
-casting). In a clone: `uv sync --extra step`; with pip: `pip install "topop[step] @ git+https://github.com/grint0uc/top-op"`.
+From a clone (macOS / Linux; on Windows install uv with
+`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`):
+
+```
+curl -LsSf https://astral.sh/uv/install.sh | sh
+git clone https://github.com/grint0uc/top-op
+cd top-op
+uv sync
+uv run topop serve            # then open http://localhost:8000
+```
+
+Optional extras: `step` (STEP import through OpenCascade, about 65 MB), `desktop` (pywebview, a
+native window for `topop app`) and `accel` (Embree ray casting). In a clone: `uv sync --extra step`;
+with pip: `pip install "topop[step] @ git+https://github.com/grint0uc/top-op"`.
+
+Two ways to start the GUI:
+
+- `topop app`: serves on port 8737 (a free port if that is busy) and opens a window (with the `desktop` extra) or your browser.
+- `topop serve [--port 8000]`: serves http://localhost:8000; open it yourself.
 
 ## Quick start (GUI)
 
-`uv run topop serve` (or `topop serve` after a tool install), then open http://localhost:8000.
-The ribbon tabs follow the workflow:
+The first start shows a welcome window with three ready-to-run samples (L-bracket, cantilever,
+simply supported beam): click one, then **Run**. The ribbon tabs follow the workflow:
 
-1. **Model**: import an STL or STEP file (Import, or drop it on the window); `examples/bracket.stl`
-   is a good first part. Watertight meshes voxelize best.
-2. **Boundary conditions**: select faces (click, shift+click grows a flat face, paint, or a query by
+1. **Model**: import an STL, STEP, 3MF, OBJ or PLY file (Import, or drop it on the window), or open
+   a sample. Watertight meshes voxelize best.
+2. **Boundary Conditions**: select faces (click, shift+click grows a flat face, paint, or a query by
    normal / plane / facet), then add a **Force** (total vector, split over the nodes) or a **Fixture**
-   (fixed X/Y/Z). "Preview nodes" shows which grid nodes a selection hits. Supports must stop all
+   (fixed X/Y/Z). "Preview nodes" shows which grid nodes a selection hits. Fixtures must stop all
    rigid motion.
 3. **Domain**: set the resolution (elements along the longest side; start at 30-40) and check the
    element count and the memory and time estimates. Add reference bodies (STL, box, sphere,
    cylinder) as keep-in (forced solid) or keep-out (forced void, for clearances and bolt access).
-4. **Optimize**: volume fraction, penalty, filter radius, iterations, optimizer, symmetry planes,
-   stress limit, overhang direction; then Run. The density updates live; Stop keeps the partial result.
+4. **Optimize**: volume fraction, material preset and unit labels, filter radius, iterations,
+   optimizer, symmetry planes, stress limit (or a safety factor on yield), overhang direction; then
+   Run. The density updates live; Stop keeps the partial result.
 5. **Results**: density or von Mises view, iso threshold and smoothing, then export STL (optionally
    trimmed to the CAD surface), VTI (for ParaView), NPZ, or `project.json` to reload or re-run headless.
 
-Projects and runs persist in `~/.cache/topop` (set `TOPOP_DATA_DIR` to move it).
+The full walkthrough is in the [user guide](docs/USER_GUIDE.md). Projects and runs persist in
+`~/.cache/topop` (set `TOPOP_DATA_DIR` to move it).
 
 ## Headless CLI
 
@@ -101,7 +145,26 @@ Overrides: `--max-iter`, `--resolution`, `--threshold`, `--smooth`, `--optimizer
 `--stress-limit`, `--overhang +z` (write `--overhang=-z` for negative directions),
 `--symmetry AXIS[=POS]` (repeatable), `--trim`, `--quiet`. `topop struts` reads a run directory and
 writes `struts.stl`, `struts.png` and `struts.json` (`--mode layout|skeleton`; `topop struts --help`).
-Every command has `--help`.
+Every command has `--help`. Unless a valid licence key is active, `topop run` and `topop serve`
+print one non-commercial notice line on stderr; nothing else changes.
+
+## Licence keys
+
+Without a key, every feature works; top-op only says it is the non-commercial edition (a status-bar
+badge in the GUI, one stderr line in the CLI, "non-commercial use" in the header of every STL file
+it exports: GUI downloads, MCP exports, `topop run` and `topop struts`). A commercial key removes the notices. Keys are checked
+offline; nothing is sent anywhere.
+
+```
+topop license status [--json]     # noncommercial | valid | expired | not_covered | invalid
+topop license activate KEY        # KEY, a file holding it, or - for stdin
+topop license deactivate
+```
+
+In the GUI: **Help > About top-op and licence**. The key is stored in `license.key` in the settings
+folder (`%APPDATA%\top-op`, `~/Library/Application Support/top-op` or `~/.config/top-op`); the
+environment variable `TOPOP_LICENSE_KEY` overrides it. See [PRICING.md](PRICING.md) for plans and the
+[user guide](docs/USER_GUIDE.md#licence-key) for details.
 
 ## Using it from Claude
 
@@ -119,9 +182,9 @@ claude mcp add top-op -- uv run --directory /path/to/top-op topop mcp     # from
 claude mcp add top-op -- topop mcp                                       # after uv tool / pipx install
 ```
 
-The MCP server exposes 28 tools covering the whole workflow (`load_mesh`, `describe_mesh`,
+The MCP server exposes 32 tools covering the whole workflow (`load_mesh`, `describe_mesh`,
 `create_project`, `add_load`, `add_support`, `add_ref_model`, `set_params`, `voxel_stats`, `run`,
-`result_preview`, `export_stl`, `generate_struts`, ...). Ask something like *"Optimize
+`result_preview`, `export_stl`, `generate_struts`, `open_sample`, `diagnostics`, `about`, ...). Ask something like *"Optimize
 examples/bracket.stl: fix the bottom of the plate, push the wall's outer face in +X with 100 N, keep
 30 %"* and Claude reads the facet table, picks the faces, smoke-tests and runs. Runs share the data
 directory with `topop serve`, so they open in the GUI. Details and pitfalls: [docs/AGENT.md](docs/AGENT.md).
@@ -144,6 +207,8 @@ directory with `topop serve`, so they open in the GUI. Details and pitfalls: [do
   or the medial axis of the solid), FE-verified against the SIMP result.
 - **Live progress**: density frames and compliance / volume / stress plots stream to the GUI.
 - Exports: STL, VTI (density and stress for ParaView), NPZ, re-runnable `project.json` / `run.json`.
+- **Desktop app** for Windows, macOS and Linux with built-in sample projects, material presets
+  (steel, aluminium, titanium, PLA, PETG, PA12), unit labels and a safety-factor helper.
 
 ## Limitations
 
@@ -157,7 +222,9 @@ directory with `topop serve`, so they open in the GUI. Details and pitfalls: [do
   above 6 GB (about 500k active elements); keep to about 150k on a 16 GB machine.
 - Facets of a mesh (as opposed to STEP) are recovered from the tessellation; freeform surfaces can
   come out as one large `other` facet. Use a normal, plane or region selection instead.
-- No units are enforced: lengths, forces and E just have to be consistent (the examples are mm, E = 1).
+- No units are enforced or converted: lengths, forces and E just have to be consistent. The GUI's unit
+  system only labels fields (the examples are mm with E = 1, so their compliance has no physical unit).
+- No undo: **New** and **Delete** act at once. Save `project.json` before experimenting.
 
 ## Performance
 
@@ -178,7 +245,10 @@ and checks the time and memory estimates shown in the GUI against what it measur
 
 ```
 topop/
-  cli.py          serve | run | describe | struts | mcp
+  cli.py          serve | run | describe | struts | samples | diagnostics | mcp | app | license
+  desktop.py      desktop launcher: local server on port 8737 + pywebview window (browser fallback)
+  licensing.py    offline Ed25519 licence keys (soft: notices only, never blocks)
+  samples/        sample projects served to the GUI's welcome window
   agent.py        headless Session shared by the CLI and the MCP server
   mcp_server.py   MCP tools over the same API
   core/           pure numpy/scipy, no web imports (contract: problem.py)
@@ -187,9 +257,12 @@ topop/
     static/       built frontend, committed and shipped in the wheel
 web/              React panels + vanilla Three.js viewport, Playwright specs (e2e/), mock API
 lite/             top-op lite, the in-browser single-page version
-tests/            pytest: core, server, CLI, MCP, perf
+tests/            pytest: core, server, CLI, MCP, licensing, desktop, validation, perf
 examples/         cantilever and bracket (STL, STEP, case files); make_examples.py regenerates them
-docs/             PLAN.md (design), AGENT.md (Claude/MCP), PERF.md, STRESS.md
+packaging/        PyInstaller spec, icons, signing scripts for the desktop app
+scripts/          license_tool.py (maintainer: issue keys), validation_report.py
+docs/             USER_GUIDE, TROUBLESHOOTING, VALIDATION, LICENSING_OPS, PLAN (design),
+                  AGENT (Claude/MCP), PERF, STRESS
 ```
 
 ## Development
@@ -204,11 +277,14 @@ make dev           API with reload on :8000 and the Vite dev server (proxies /ap
 make e2e           Playwright, mock backend and real server
 make static-check  the committed topop/server/static equals a fresh build
 make types         regenerate web/src/api/types.gen.ts from the API schema
+make desktop       desktop bundle for this OS into dist/desktop/ (build, smoke test, archive)
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, the fast tests, the static-bundle check and both
 Playwright projects on every push and pull request; `slow.yml` runs the slow and perf tests weekly.
-Pushing a `v*` tag builds the wheel and sdist and attaches them to a GitHub release (`release.yml`).
+`desktop.yml` builds the desktop bundles on macOS, Windows and Linux and smoke-tests them. Pushing a
+`v*` tag builds the wheel and sdist, publishes a GitHub release (`release.yml`) and attaches the
+desktop bundles to it.
 Conventions (grid ordering, transforms, wire formats) are in [CLAUDE.md](CLAUDE.md); how to contribute
 is in [CONTRIBUTING.md](CONTRIBUTING.md); what changed is in [CHANGELOG.md](CHANGELOG.md).
 

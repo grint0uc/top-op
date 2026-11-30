@@ -1,6 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { loadAbout } from './state/meta';
+import { useStore } from './state/store';
 import { useAutoVoxelize } from './ui/DomainPanel';
 import { ContextMenu, FeatureTree } from './ui/FeatureTree';
+import { Dialogs } from './ui/HelpDialogs';
 import { FileInputs, useWindowDrop } from './ui/ImportPanel';
 import { PropertyManager } from './ui/PropertyManager';
 import { Ribbon, TitleBar } from './ui/Ribbon';
@@ -14,6 +17,13 @@ export function App() {
   useHotkeys();
   useAutoVoxelize();
   useWindowDrop(setDropping);
+  useEffect(() => {
+    void loadAbout();
+  }, []);
+  const name = useStore((s) => s.project.name);
+  useEffect(() => {
+    document.title = name && name !== 'untitled' ? `${name} - top-op` : 'top-op';
+  }, [name]);
   return (
     <div className="app">
       <TitleBar />
@@ -31,6 +41,7 @@ export function App() {
       </div>
       <StatusBar />
       <ContextMenu />
+      <Dialogs />
     </div>
   );
 }

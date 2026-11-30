@@ -109,6 +109,10 @@ export interface PreviewState {
 export interface Notice {
   kind: 'info' | 'warn' | 'error';
   text: string;
+  /** technical original (server wording, field paths), shown behind the notice's Details toggle */
+  details?: string | null;
+  /** offered as a Retry button (e.g. after the connection to the engine was lost) */
+  retry?: () => void;
 }
 
 /** What the last export download said: `warning` = `X-Topop-Warnings` (the file was still saved), `error` = nothing saved. */

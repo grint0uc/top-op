@@ -47,12 +47,14 @@ dependencies = [
     "matplotlib",
     "mcp",
     "lxml",  # trimesh needs it to read 3MF uploads
+    "cryptography",  # verifies signed licence keys
 ]
 
 [project.optional-dependencies]
 accel = ["embreex"]
 step = ["cadquery-ocp>=7.8"]  # STEP import via the OCC kernel only (~65 MB wheel)
 examples = ["cadquery>=2.5"]  # regenerate examples/bracket.step (pulls vtk etc., dev only)
+desktop = ["pywebview>=5"]  # native window for `topop app` / `topop-app`; falls back to the browser
 
 [project.urls]
 Homepage = "https://github.com/grint0uc/top-op"
@@ -62,6 +64,7 @@ Changelog = "https://github.com/grint0uc/top-op/blob/HEAD/CHANGELOG.md"
 
 [project.scripts]
 topop = "topop.cli:main"
+topop-app = "topop.desktop:cli"
 
 [dependency-groups]
 dev = [
@@ -71,6 +74,7 @@ dev = [
     "ruff",
     "openapi-spec-validator",
 ]
+build = ["pyinstaller>=6.10"]  # frozen desktop bundle, see packaging/
 
 [tool.hatch.version]
 path = "topop/__init__.py"

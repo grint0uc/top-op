@@ -49,9 +49,16 @@ def density_to_mesh(
     return mesh
 
 
-def to_stl_bytes(mesh: trimesh.Trimesh) -> bytes:
-    """Binary STL."""
-    return trimesh.exchange.stl.export_stl(mesh)
+def to_stl_bytes(mesh: trimesh.Trimesh, header: str | None = None) -> bytes:
+    """Binary STL; `header` (printable ASCII, cut to 80 bytes, space-padded) replaces the
+    all-zero 80-byte header. A header must not start with "solid" (readers take that for ASCII)."""
+    data = trimesh.exchange.stl.export_stl(mesh)
+    if header is None:
+        return data
+    text = header.encode("ascii", "replace")[:80]
+    if text[:5].lower() == b"solid":
+        raise ValueError('an STL header must not start with "solid"')
+    return text.ljust(80, b" ") + data[80:]
 
 
 def _closed(mesh: trimesh.Trimesh | None) -> bool:

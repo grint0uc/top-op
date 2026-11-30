@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- top-op app icon; packaging/make_icon.py draws the same design into icon.png/.ico/.icns -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="#16213e"/>
+  <g stroke="#f5a623" stroke-width="46" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M176 614 H848"/>
+    <path d="M176 614 L256 430 L400 310 L624 310 L768 430 L848 614"/>
+    <path d="M256 430 L336 614 L400 310 L512 614 L624 310 L688 614 L768 430"/>
+  </g>
+  <g fill="#78b4ff">
+    <path d="M176 634 L112 724 H240 Z"/>
+    <path d="M848 634 L784 724 H912 Z"/>
+  </g>
+</svg>

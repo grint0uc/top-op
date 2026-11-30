@@ -24,7 +24,8 @@ const ctx: {
 
 test.beforeAll(async ({ browser }) => {
   baseURL = String(test.info().project.use.baseURL);
-  page = await (await browser.newContext({ baseURL, viewport: { width: 1360, height: 860 } })).newPage();
+  const storageState = test.info().project.use.storageState; // the welcome dialog was already seen
+  page = await (await browser.newContext({ baseURL, storageState, viewport: { width: 1360, height: 860 } })).newPage();
 });
 
 test.afterAll(async () => {
@@ -59,8 +60,10 @@ test('1. upload bracket.stl: content-hash id, watertight MeshInfo, mesh in the v
 
   // a project without loads/supports is rejected with 422 {detail: "project is not runnable: ..."}; the Run panel says why
   await page.getByTestId('run-start').click();
-  await expect(page.getByTestId('run-error')).toContainText('project is not runnable');
-  await expect(page.getByTestId('run-error')).toContainText('no loads defined');
+  await expect(page.getByTestId('run-error')).toContainText('The study is not ready to run');
+  await expect(page.getByTestId('run-error')).toContainText('There is no force yet');
+  await page.getByTestId('run-error-details-toggle').click();
+  await expect(page.getByTestId('run-error-details')).toContainText('project is not runnable: no loads defined');
   expect(await state(page, (s) => s.run.status)).toBe('idle');
 });
 
@@ -420,7 +423,10 @@ test('9. Load project.json (RunExport): document restored, meshes fetched by id,
   await page.getByTestId('new-project').click();
   await expect.poll(() => state(page, (s) => s.project.loads.length)).toBe(0);
   await page.waitForTimeout(400);
-  await page.evaluate(() => localStorage.clear());
+  await page.evaluate(() => {
+    localStorage.clear();
+    localStorage.setItem('topop.welcome.v1', 'seen'); // a returning user: no first-run dialog
+  });
   await page.reload();
   expect(await state(page, (s) => s.project.loads.length)).toBe(0);
 

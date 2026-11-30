@@ -611,7 +611,7 @@ test.describe('STEP import (mock backend)', () => {
     await expect.poll(() => state(page, (s) => s.hoverFaces.length)).toBe(first.n_faces);
   });
 
-  test('drag-drop takes .stp, and a server answer 400 with the install hint is shown verbatim', async ({ page }) => {
+  test('drag-drop takes .stp, and a server answer 400 is explained in plain words with the install hint under Details', async ({ page }) => {
     await page.goto('/');
     await page.evaluate(() => {
       const dt = new DataTransfer();
@@ -624,8 +624,10 @@ test.describe('STEP import (mock backend)', () => {
     const hint = 'STEP import needs OpenCascade: run `uv sync --extra step` (or `pip install "topop[step]"`) and retry';
     await page.getByTestId('new-project').click();
     await page.getByTestId('mesh-file-input').setInputFiles({ name: 'nostep.step', mimeType: 'application/step', buffer: readFileSync(BRACKET_STEP) });
-    await expect(page.getByTestId('notice')).toHaveText(new RegExp(hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    expect(await state(page, (s) => s.notice!.text)).toBe(hint);
+    await expect(page.getByTestId('notice-text')).toHaveText(/^STEP support is not installed in this copy of top-op\. Export an STL from your CAD/);
+    await page.getByTestId('notice-details-toggle').click();
+    await expect(page.getByTestId('notice-details')).toHaveText(hint);
+    expect(await state(page, (s) => s.notice!.details)).toBe(hint);
     expect(await state(page, (s) => s.notice!.kind)).toBe('error');
     expect(await state(page, (s) => s.project.design_mesh)).toBeNull();
   });

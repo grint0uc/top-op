@@ -1,0 +1,36 @@
+{
+  "name": "beam",
+  "design_mesh": {"path": "cantilever.stl"},
+  "grid": {"elements_along_longest": 30},
+  "material": {"E": 1.0, "nu": 0.3},
+  "params": {"volfrac": 0.3, "penal": 3, "rmin": 1.5, "max_iter": 60},
+  "supports": [
+    {
+      "id": "pin",
+      "name": "left end x=0 (fixed)",
+      "selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]},
+      "fix": [true, true, true]
+    },
+    {
+      "id": "roller",
+      "name": "right end x=60 (vertical only)",
+      "selection": {"kind": "plane", "point": [60, 0, 0], "normal": [1, 0, 0]},
+      "fix": [false, false, true]
+    }
+  ],
+  "loads": [
+    {
+      "id": "mid",
+      "name": "mid-span load on the top face",
+      "selection": {
+        "kind": "normal",
+        "mesh_id": "design",
+        "direction": [0, 0, 1],
+        "angle_deg": 10,
+        "within": [[25, -2, 18], [35, 22, 22]]
+      },
+      "force": [0, 0, -1],
+      "case": 0
+    }
+  ]
+}

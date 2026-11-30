@@ -6,7 +6,7 @@ import { Banner, Btn, Group, Props } from './controls';
 import { DesignTransform } from './DesignTransform';
 import { Sparkline } from './Sparkline';
 
-export const MESH_ACCEPT = '.stl,.step,.stp,model/stl';
+export const MESH_ACCEPT = '.stl,.step,.stp,.3mf,.obj,.ply,model/stl';
 export const IS_MOCK = import.meta.env.VITE_MOCK === '1';
 
 function fileList(f: File): FileList {
@@ -158,7 +158,7 @@ export function FileInputs() {
     <div className="visually-hidden">
       <input
         id="file-mesh"
-        aria-label="Import design body (STL or STEP)"
+        aria-label="Import design body (STL, STEP, 3MF, OBJ or PLY)"
         type="file"
         accept={MESH_ACCEPT}
         data-testid="mesh-file-input"
@@ -236,10 +236,10 @@ export function PartPage() {
       <Group title="Design body" icon="part" testId="group-design">
         {!info && (
           <div className="stack">
-            <p className="dim">No design body yet. Import an STL or STEP file, or drop one anywhere on the window.</p>
+            <p className="dim">No design body yet. Import an STL, STEP, 3MF, OBJ or PLY file, drop one anywhere on the window, or open a sample from Help.</p>
             <div className="row">
               <Btn variant="primary" icon="import" onClick={() => pickFile('mesh')} disabled={busy === 'Upload'} testId="choose-mesh">
-                {busy === 'Upload' ? 'Uploading...' : 'Import STL / STEP'}
+                {busy === 'Upload' ? 'Uploading...' : 'Import a model'}
               </Btn>
             </div>
           </div>

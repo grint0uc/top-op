@@ -1,12 +1,15 @@
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import type { IterationRecord, ParamsSpec } from '../api/client';
+import { explainRunError } from '../api/errors';
 import { startRun, stopRun } from '../state/actions';
 import { designBox } from '../state/derived';
 import { useStore } from '../state/store';
-import { Btn, Field, Group, NumField, OptNumField } from './controls';
+import { Btn, Details, Field, Group, NumField, OptNumField } from './controls';
 import { useFocusHandoff } from './a11y';
 import { Icon } from './icons';
 import { Sparkline, SERIES_COLORS } from './Sparkline';
+import { MATERIALS, UNIT_ORDER, UNITS, matchPreset, presetE, presetYield, short } from '../state/units';
+import { type UnitSystem, useUi } from './uiStore';
 
 type Axis = 'x' | 'y' | 'z';
 const BUILD_DIRS = ['+x', '-x', '+y', '-y', '+z', '-z'] as const;
@@ -77,10 +80,40 @@ export const lastNumber = (hist: readonly IterationRecord[], key: 'stress_max' |
   return null;
 };
 
+/** With a material preset: the stress limit as yield / safety factor, both ways. */
+function SafetyFactor() {
+  const material = useStore((s) => s.project.material);
+  const limit = useStore((s) => s.project.params.stress_limit ?? null);
+  const units = useUi((s) => s.units);
+  const preferred = useUi((s) => s.materialPreset);
+  const preset = matchPreset(material, units, preferred);
+  if (!preset) return null;
+  const yieldS = presetYield(preset, units);
+  const sf = limit ? yieldS / limit : null;
+  return (
+    <div className="stack" data-testid="safety-factor">
+      <Field label="Safety factor on yield" hint={`Sets the stress limit to ${preset.label} yield (${short(yieldS)} ${UNITS[units].stress}) divided by this factor`}>
+        <OptNumField
+          value={sf === null ? null : Math.round(sf * 100) / 100}
+          placeholder="off"
+          testId="p-safety-factor"
+          onChange={(v) => useStore.getState().setParams({ stress_limit: v === null ? null : yieldS / v })}
+        />
+      </Field>
+      <p className="dim" data-testid="p-stress-yield">
+        {limit
+          ? `Limit = ${Math.round((limit / yieldS) * 100)} % of the ${preset.label} yield strength (${short(yieldS)} ${UNITS[units].stress}).`
+          : `${preset.label} yields at ${short(yieldS)} ${UNITS[units].stress}; enter a safety factor to set the stress limit.`}
+      </p>
+    </div>
+  );
+}
+
 export function StudyPage() {
   const params = useStore((s) => s.project.params);
   const { setParams } = useStore.getState();
   const stressOn = params.stress_limit != null;
+  const u = UNITS[useUi((s) => s.units)];
 
   return (
     <>
@@ -102,7 +135,7 @@ export function StudyPage() {
               <option value="mma">{stressOn ? 'mma (forced by stress limit)' : 'mma'}</option>
             </select>
           </Field>
-          <Field label="Stress limit" hint="Von Mises limit in the units of E; empty = no stress constraint">
+          <Field label={`Stress limit [${u.stress}]`} hint={`Von Mises limit in ${u.stress} (the units of E); empty = no stress constraint`}>
             <OptNumField value={params.stress_limit ?? null} placeholder="off" testId="p-stress-limit" onChange={(v) => setParams({ stress_limit: v })} />
           </Field>
           <Field
@@ -112,6 +145,7 @@ export function StudyPage() {
             <NumField value={params.stress_pnorm} min={4} max={256} step={1} testId="p-stress-pnorm" onChange={(v) => setParams({ stress_pnorm: v })} />
           </Field>
         </div>
+        <SafetyFactor />
       </Group>
       <Group title="Manufacturing" icon="overhang">
         <Field label="Overhang build direction" hint="Additive manufacturing: no overhangs steeper than 45 degrees when building along this direction">
@@ -190,19 +224,62 @@ export function StudyPage() {
 
 export function MaterialPage() {
   const material = useStore((s) => s.project.material);
+  const units = useUi((s) => s.units);
+  const preferred = useUi((s) => s.materialPreset);
   const { setMaterial } = useStore.getState();
+  const u = UNITS[units];
+  const preset = matchPreset(material, units, preferred);
   return (
-    <Group title="Isotropic linear elastic" icon="material">
-      <div className="grid2">
-        <Field label="Young's modulus E" hint="Units follow the mesh (e.g. MPa for mm and N)">
-          <NumField value={material.E} min={1e-9} testId="m-e" onChange={(v) => setMaterial({ E: v })} />
+    <>
+      <Group title="Units" icon="domain" testId="group-units">
+        <Field label="Unit system" hint="Labels only: top-op does not convert anything. Enter lengths (the mesh), forces and E in one consistent system">
+          <select className="select" value={units} data-testid="m-units" onChange={(e) => useUi.getState().setUnits(e.target.value as UnitSystem)}>
+            {UNIT_ORDER.map((k) => (
+              <option key={k} value={k}>
+                {UNITS[k].title}
+              </option>
+            ))}
+          </select>
         </Field>
-        <Field label="Poisson's ratio ν">
-          <NumField value={material.nu} min={0} max={0.499} step={0.01} testId="m-nu" onChange={(v) => setMaterial({ nu: v })} />
+        <p className="dim">The mesh must be in {u.length}. Results come back in the same system (stress in {u.stress}, compliance in {u.energy}).</p>
+      </Group>
+      <Group title="Isotropic linear elastic" icon="material">
+        <Field label="Material" hint="Typical datasheet values; check your supplier's. Picking one sets E and ν">
+          <select
+            className="select"
+            value={preset?.id ?? ''}
+            data-testid="m-preset"
+            onChange={(e) => {
+              const m = MATERIALS.find((x) => x.id === e.target.value);
+              useUi.getState().setMaterialPreset(m?.id ?? null);
+              if (m) setMaterial({ E: presetE(m, units), nu: m.nu });
+            }}
+          >
+            <option value="">Custom</option>
+            {MATERIALS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
         </Field>
-      </div>
-      <p className="dim">Compliance and stress scale with E; the optimal layout does not.</p>
-    </Group>
+        <div className="grid2">
+          <Field label={`Young's modulus E [${u.stress}]`} hint={`Stiffness of the material in ${u.stress}`}>
+            <NumField value={material.E} min={1e-9} testId="m-e" onChange={(v) => setMaterial({ E: v })} />
+          </Field>
+          <Field label="Poisson's ratio ν">
+            <NumField value={material.nu} min={0} max={0.499} step={0.01} testId="m-nu" onChange={(v) => setMaterial({ nu: v })} />
+          </Field>
+        </div>
+        {preset ? (
+          <p className="dim" data-testid="m-preset-info">
+            {preset.label}: yield {short(presetYield(preset, units))} {u.stress}, density {preset.density.toLocaleString()} kg/m³.
+          </p>
+        ) : (
+          <p className="dim">Compliance and stress scale with E; the optimal layout does not.</p>
+        )}
+      </Group>
+    </>
   );
 }
 
@@ -221,6 +298,12 @@ export function JobMonitor() {
   const runBtn = useRef<HTMLButtonElement>(null);
   const stopBtn = useRef<HTMLButtonElement>(null);
   useFocusHandoff(active, runBtn, stopBtn);
+  const loads = useStore((s) => s.project.loads);
+  const supports = useStore((s) => s.project.supports);
+  const runError = useMemo(
+    () => (run.error ? explainRunError(run.error, { loads: loads.map((l) => l.name), supports: supports.map((s) => s.name) }) : null),
+    [run.error, loads, supports],
+  );
 
   return (
     <section className="monitor" data-testid="panel-run" aria-label="Job monitor">
@@ -280,10 +363,13 @@ export function JobMonitor() {
             {run.message}
           </p>
         )}
-        {run.error && (
-          <p className="red" data-testid="run-error">
-            {run.error}
-          </p>
+        {runError && (
+          <div className="stack">
+            <p className="red" data-testid="run-error">
+              {runError.text}
+            </p>
+            <Details text={runError.details} testId="run-error-details" />
+          </div>
         )}
       </div>
     </section>

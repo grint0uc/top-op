@@ -71,10 +71,57 @@ folding it into a feature. The grid ordering, DOF numbering, transform layout an
 
 ## Releases (maintainer)
 
-Bump `__version__` in `topop/__init__.py`, rename the "Unreleased" section of `CHANGELOG.md` to the
-version and date, commit, then tag and push: `git tag v0.3.1 && git push origin v0.3.1`. The release
-workflow checks that the tag matches the version, builds the wheel and sdist, and publishes a GitHub
-release with the changelog section as its notes.
+1. **Version and date.** In `topop/__init__.py`, bump `__version__` and set `RELEASE_DATE` to the
+   release day (`YYYY-MM-DD`). Perpetual licence keys are checked against `RELEASE_DATE`, so it must be
+   the real date of the release, not of the last commit, and equal to the date of the version's
+   CHANGELOG heading (step 3; `release.yml` checks this). Keep `web/package.json`'s version in step.
+   Between releases `__version__` is a development version (`0.4.0.dev0`, npm `0.4.0-dev.0`).
+2. **Licence public key.** Check that `PUBLIC_KEYS` in `topop/licensing.py` holds the current public
+   key (and any older ones still in use). With an empty list, no customer key verifies. See
+   [docs/LICENSING_OPS.md](docs/LICENSING_OPS.md).
+3. **Changelog.** Rename the "Unreleased" section of `CHANGELOG.md` to `## [x.y.z] - YYYY-MM-DD` and
+   add a fresh empty "Unreleased" section above it. The release notes are taken from this section.
+4. **Checks.** `make check`, `make e2e`, and `make static-check` if `web/` changed. Optionally
+   `make desktop` for a local bundle and `dist/desktop/top-op/top-op --smoke` (Linux; on macOS
+   `dist/desktop/top-op.app/Contents/MacOS/top-op --smoke`).
+5. **Desktop dry run.** Before the first release with desktop builds, and after any change in
+   `packaging/`, run **Actions > Desktop app > Run workflow** and try the macOS and Windows archives on
+   real machines. The workflow also runs on pull requests that touch `packaging/`,
+   `topop/desktop.py` or `pyproject.toml`.
+6. **Tag.** Commit, then `git tag vX.Y.Z && git push origin vX.Y.Z` (or **Actions > Release > Run
+   workflow** with the tag and branch).
+
+The release workflow (`.github/workflows/release.yml`) checks that the tag matches `__version__`,
+that `RELEASE_DATE` matches the CHANGELOG date and that `PUBLIC_KEYS` is not empty (the desktop jobs
+check it too), builds the wheel and sdist, checks that the wheel ships the built frontend, and
+publishes the GitHub
+release with the changelog section as its notes. In parallel it calls `desktop.yml`, which builds
+macOS arm64 (`.dmg`), Windows x64 (`.zip`) and Linux x64 (`.tar.gz`) bundles, smoke-tests each, and
+attaches them to the same release. A failed desktop build does not hold back the wheel and sdist;
+re-run the desktop jobs and they attach to the existing release.
+
+### Signing secrets
+
+Signing runs only when these repository secrets exist (**Settings > Secrets and variables >
+Actions**). Without them the bundles are built unsigned and the workflow posts an "unsigned" notice.
+Only the signing steps of `desktop.yml` get the values; the install and build steps see just whether
+they exist. Never commit certificates or passwords (`.gitignore` covers `*.pem`, `*.p12`, `*.pfx`); the
+licence signing key (`license_tool.py keygen`) is never a CI secret at all.
+
+| secret | what |
+|---|---|
+| `APPLE_DEVELOPER_ID_P12` | base64 of the "Developer ID Application" certificate with its private key (.p12) |
+| `APPLE_DEVELOPER_ID_PASSWORD` | the .p12 export password |
+| `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | notarisation with `notarytool` (an app-specific password from appleid.apple.com) |
+| `WINDOWS_CERT_PFX` | base64 of the Authenticode code-signing certificate (.pfx) |
+| `WINDOWS_CERT_PASSWORD` | its password |
+
+macOS needs an Apple Developer Program membership. Windows needs a code-signing certificate from a CA
+in .pfx form; certificates that live on a hardware token or a cloud HSM (most EV certificates, Azure
+Trusted Signing) need a different signing step than `packaging/sign_windows.ps1`. The scripts are
+`packaging/sign_macos.sh`, `packaging/notarize_macos.sh` and `packaging/sign_windows.ps1`; details in
+[packaging/README.md](packaging/README.md). Until signing is set up, the README tells users how to get
+past Gatekeeper and SmartScreen on first launch.
 
 By contributing you agree that your contributions are licensed under the
 [PolyForm Noncommercial License 1.0.0](LICENSE), and you grant Luka Virk a perpetual, worldwide,

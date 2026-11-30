@@ -32,3 +32,9 @@ out/
 .idea/
 .vscode/
 lite/screens/
+
+# signing material: licence signing keys (scripts/license_tool.py keygen) and code-signing certificates
+*.pem
+*.p12
+*.pfx
+license.key

@@ -1,0 +1,136 @@
+name: Desktop app
+
+# One-click desktop bundles (PyInstaller onedir + pywebview window, see packaging/): build on each OS,
+# run the frozen app with --smoke, upload .dmg (macOS arm64) / .zip (Windows x64) / .tar.gz (Linux x64).
+# Signing and notarisation run only when the secrets exist; otherwise the bundles are unsigned.
+# release.yml calls this workflow on a tag and attaches the archives to the GitHub release.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "topop/desktop.py"
+      - "topop/samples/**"
+      - "pyproject.toml"
+      - ".github/workflows/desktop.yml"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build"
+        type: string
+        required: false
+        default: ""
+      release:
+        description: "A release build: fail when topop/licensing.py PUBLIC_KEYS is empty"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_LOCKED: "1"
+  UV_PYTHON_PREFERENCE: only-system  # the python.org build from setup-python, not a uv download
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            label: macos-arm64
+          - os: windows-latest
+            label: windows-x64
+          - os: ubuntu-latest
+            label: linux-x64
+    # only booleans at job level: the secret values are set on the signing steps alone, so the
+    # dependency install and the PyInstaller build (third-party code) never see them
+    env:
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_DEVELOPER_ID_P12 != '' }}
+      HAS_APPLE_NOTARY: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+      HAS_WINDOWS_SIGNING: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install (runtime + desktop + STEP + PyInstaller, no dev tools)
+        run: uv sync --no-default-groups --group build --extra desktop --extra step
+
+      - name: Release builds carry the licence public key
+        if: inputs.release
+        run: |
+          uv run --no-sync python -c "from topop.licensing import PUBLIC_KEYS; assert PUBLIC_KEYS, 'PUBLIC_KEYS is empty in topop/licensing.py: no paid key would verify'"
+
+      - name: Build bundle
+        run: uv run --no-sync python packaging/build.py build
+
+      - name: Sign app (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+        run: packaging/sign_macos.sh dist/desktop/top-op.app
+
+      - name: Sign exe (Windows)
+        if: runner.os == 'Windows' && env.HAS_WINDOWS_SIGNING == 'true'
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: ./packaging/sign_windows.ps1 dist/desktop/top-op/top-op.exe
+
+      - name: Smoke test the frozen app
+        run: uv run --no-sync python packaging/build.py smoke --runs 2
+
+      - name: Archive
+        run: uv run --no-sync python packaging/build.py archive
+
+      - name: Sign dmg (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+        run: packaging/sign_macos.sh dist/desktop/top-op-*.dmg
+
+      - name: Notarize and staple dmg (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true' && env.HAS_APPLE_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: packaging/notarize_macos.sh dist/desktop/top-op-*.dmg
+
+      - name: Unsigned build note
+        if: (runner.os == 'macOS' && env.HAS_APPLE_SIGNING != 'true') || (runner.os == 'Windows' && env.HAS_WINDOWS_SIGNING != 'true')
+        run: echo "::notice::${{ matrix.label }} bundle is unsigned (no signing secrets in this run)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: top-op-desktop-${{ matrix.label }}
+          path: |
+            dist/desktop/top-op-*.dmg
+            dist/desktop/top-op-*.zip
+            dist/desktop/top-op-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0  # already compressed
