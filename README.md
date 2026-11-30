@@ -1,7 +1,7 @@
 # top-op
 
 [![CI](https://github.com/grint0uc/top-op/actions/workflows/ci.yml/badge.svg)](https://github.com/grint0uc/top-op/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-orange.svg)](LICENSE)
 
 top-op is a 3D topology optimizer for your own parts. Import an STL (or a STEP file), mark where the
 part is held and where it is pushed, say how much material you want to keep, and it removes the rest:
@@ -230,4 +230,13 @@ And on numpy, scipy, pyamg, trimesh, manifold3d, scikit-image, FastAPI, three.js
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Luka Virk.
+[PolyForm Noncommercial 1.0.0](LICENSE). Copyright 2026 Luka Virk.
+
+Free for personal, hobby, research and education use, and for charities, schools and public bodies.
+You may modify and share it under the same terms. Any commercial use (selling parts designed with it,
+using it at or for a company, offering it as a service, bundling it into a product) needs a separate
+commercial license: open an issue titled "Commercial license" or contact
+[@grint0uc](https://github.com/grint0uc).
+
+Releases up to and including v0.3.0 were published under MIT and stay MIT for those copies.
+Third-party dependencies keep their own licenses.

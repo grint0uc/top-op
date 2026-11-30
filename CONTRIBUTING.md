@@ -76,4 +76,7 @@ version and date, commit, then tag and push: `git tag v0.3.1 && git push origin 
 workflow checks that the tag matches the version, builds the wheel and sdist, and publishes a GitHub
 release with the changelog section as its notes.
 
-By contributing you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing you agree that your contributions are licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE), and you grant Luka Virk a perpetual, worldwide,
+non-exclusive, royalty-free, irrevocable license to use, modify, sublicense and relicense them under
+any terms, including commercial ones.

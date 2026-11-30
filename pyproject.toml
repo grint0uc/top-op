@@ -7,7 +7,7 @@ name = "topop"
 dynamic = ["version"]
 description = "3D topology optimization for your own STL/STEP parts: voxel SIMP core, browser GUI, CLI and MCP server"
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Luka Virk" }]
 keywords = [
