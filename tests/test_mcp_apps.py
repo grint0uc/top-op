@@ -117,7 +117,12 @@ def test_label_workflow_end_to_end(examples_dir, data_dir):
         assert "S1 plane area 1200" in text and "S6 plane area 400 at (60, 10, 10)" in text
         assert "nothing selected yet" in text and f"/viewer?project={pid}" in text
         assert "topop serve" in text
+        assert "did not advertise MCP Apps" not in text
         sc = shown.structured_content
+        assert (
+            sc["client"]["apps"] is True
+            and "io.modelcontextprotocol/ui" in sc["client"]["extensions"]
+        )
         assert sc["project_id"] == pid and sc["run_id"] is None and sc["selection"] == []
         assert sc["counts"]["surfaces"] == 6 and sc["tools"]["state"] == "viewer_state"
         assert len(json.dumps(sc)) < 2_000  # geometry comes from viewer_state, not here
@@ -244,6 +249,8 @@ def test_text_only_client_still_gets_everything(examples_dir):
         shown = await call(client, "show_model")  # defaults to the latest project
         text = shown.content[0].text
         assert pid in text and "S5 plane" in text and "standalone viewer" in text
+        assert "did not advertise MCP Apps" in text  # the AI must not claim the viewer is showing
+        assert shown.structured_content["client"]["apps"] is False
         sel = await data(client, "get_selection")
         assert sel["labels"] == [] and "click" in sel["hint"]
 

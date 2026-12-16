@@ -7,6 +7,7 @@ sees the real message. Tool docstrings are the agent's manual.
 import contextlib
 import functools
 import inspect
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any, Literal
 
 import anyio
 import anyio.to_thread
-from mcp.server.apps import APP_MIME_TYPE, Apps
+from mcp.server.apps import APP_MIME_TYPE, Apps, client_supports_apps
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resources import FunctionResource
@@ -265,9 +266,38 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
     return _round(out)
 
 
+def _log(msg: str) -> None:
+    # stderr only: stdout is the stdio transport. Hosts (e.g. Claude Desktop) keep it in their log.
+    print(f"top-op: {msg}", file=sys.stderr, flush=True)
+
+
+def client_report(ctx: Context | None) -> dict:
+    """What the connected client says about itself, for diagnosing a viewer that doesn't render."""
+    if ctx is None:
+        return {"apps": False}
+    try:
+        params = ctx.session.client_params
+        caps = ctx.client_capabilities
+        info = params.client_info if params else None
+        return {
+            "client": f"{info.name} {info.version}" if info else None,
+            "protocol": ctx.protocol_version,
+            "extensions": sorted((caps.extensions or {}) if caps else {}),
+            "apps": client_supports_apps(ctx),
+        }
+    except (AttributeError, LookupError, RuntimeError, TypeError, ValueError) as exc:
+        return {"apps": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def create_server(session: Session | None = None) -> MCPServer:
     """The MCP server; one `Session` (default store, `TOPOP_DATA_DIR` respected) per process."""
     session = session or Session()
+
+    def _viewer_read() -> str:
+        page = viewer_html()
+        _log(f"resources/read {VIEWER_URI} ({len(page)} chars)")
+        return page
+
     apps = Apps()  # MCP Apps (io.modelcontextprotocol/ui): the inline viewer resource
     apps.add_resource(
         FunctionResource(
@@ -278,7 +308,7 @@ def create_server(session: Session | None = None) -> MCPServer:
             "L#, F#, R#) of a top-op project; click to select.",
             mime_type=APP_MIME_TYPE,
             meta=resource_meta(),
-            fn=viewer_html,  # read on every request: a rebuilt viewer shows up without a restart
+            fn=_viewer_read,  # read on every request: a rebuilt viewer shows up without a restart
         )
     )
     server = MCPServer("top-op", instructions=INSTRUCTIONS, extensions=[apps])
@@ -894,7 +924,10 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool(meta=tool_meta())
     def show_model(
-        project_id: str | None = None, run_id: str | None = None, select: str | None = None
+        project_id: str | None = None,
+        run_id: str | None = None,
+        select: str | None = None,
+        ctx: Context | None = None,
     ) -> CallToolResult:
         """Show the project to the user in the inline viewer (MCP Apps hosts such as Claude Desktop
         and claude.ai render it in the chat) and list its numbered entities: surfaces S#, bodies
@@ -925,6 +958,14 @@ def create_server(session: Session | None = None) -> MCPServer:
         )  # fmt: skip
         if sel["stale"]:
             lines.append(f"selection labels that no longer exist: {', '.join(sel['stale'])}")
+        client = client_report(ctx)
+        _log(f"show_model client={client}")
+        if not client["apps"]:
+            lines.append(
+                "this client did not advertise MCP Apps (io.modelcontextprotocol/ui), so the "
+                "inline viewer will probably NOT appear: tell the user, and offer the standalone "
+                "viewer below"
+            )
         if hint["serve_running"]:
             lines.append(f"standalone viewer: {hint['standalone_url']}")
         else:
@@ -940,6 +981,7 @@ def create_server(session: Session | None = None) -> MCPServer:
             "counts": model.counts(),
             "selection": labels,
             "standalone": hint,
+            "client": client,
             "tools": {
                 "state": "viewer_state",
                 "select": "set_selection",
