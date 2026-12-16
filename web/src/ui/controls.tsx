@@ -1,4 +1,4 @@
-import { type ReactNode, type Ref, useEffect, useRef, useState } from 'react';
+import { type ReactNode, type Ref, useEffect, useId, useRef, useState } from 'react';
 import { Icon, type IconName } from './icons';
 
 /** Property-manager group box (collapsible). Children stay mounted when folded so local input state survives. */
@@ -216,6 +216,24 @@ export function Btn({
       {icon && <Icon name={icon} size={14} />}
       {children}
     </button>
+  );
+}
+
+/** "Details" disclosure for the technical text behind a plain-language message (server wording, field paths). */
+export function Details({ text, testId = 'error-details' }: { text: string | null | undefined; testId?: string }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  if (!text) return null;
+  return (
+    <div className="details">
+      <button type="button" className="details-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} data-testid={`${testId}-toggle`}>
+        <Icon name="chevron" size={10} className="caret" />
+        Details
+      </button>
+      <pre id={id} className="details-text" hidden={!open} data-testid={testId}>
+        {text}
+      </pre>
+    </div>
   );
 }
 

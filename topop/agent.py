@@ -20,6 +20,7 @@ import numpy as np
 import trimesh
 from pydantic import TypeAdapter, ValidationError
 
+from topop import licensing
 from topop.core.export import density_to_mesh, render_png, to_npz_bytes, to_stl_bytes, to_vti_bytes
 from topop.core.optimize import optimize
 from topop.core.problem import IterationInfo
@@ -702,11 +703,12 @@ class Session:
         self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
     ) -> tuple[bytes, list[str]]:
         """(binary STL, warnings). `trim` intersects the surface with the design mesh; if that is
-        impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning."""
+        impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning.
+        The 80-byte header carries the licence notice (`licensing.stl_header`)."""
         rec, (rho, grid, _, _) = self._result(run_id)
         mesh = self._isosurface(rho, grid, threshold, smooth)
         mesh, warnings = self.store.trim_result(rec, mesh) if trim else (mesh, [])
-        return to_stl_bytes(mesh), warnings
+        return to_stl_bytes(mesh, licensing.stl_header()), warnings
 
     def result_stl(
         self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
@@ -799,7 +801,8 @@ class Session:
         smooth: int = 0,
         trim: bool = False,
     ) -> dict[str, Any]:
-        """result.stl, result.png (iso), result.vti, density.npz, run.json into `out_dir`.
+        """result.stl, result.png (iso), result.vti, density.npz, run.json into `out_dir`; the STL
+        header and a `license` field of run.json carry the licence status.
 
         Returns {"files": {name: path}, "errors": {name: why}, "warnings": [..]}; a file that
         cannot be made (e.g. a threshold above every density) is reported, the others are still
@@ -824,7 +827,12 @@ class Session:
             ),
             "result.vti": lambda: self.result_vti(run_id),
             "density.npz": lambda: self.result_npz(run_id),
-            "run.json": lambda: pretty_json(self.export(run_id).model_dump(mode="json")).encode(),
+            "run.json": lambda: pretty_json(
+                {
+                    **self.export(run_id).model_dump(mode="json"),
+                    "license": licensing.license_field(),
+                }
+            ).encode(),
         }
         files: dict[str, str] = {}
         errors: dict[str, str] = {}

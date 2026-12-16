@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import sys
@@ -37,9 +38,19 @@ def _allow_host(host: str) -> None:
     os.environ["TOPOP_ALLOWED_HOSTS"] = f"{extra},{name}" if extra else name
 
 
+def _license_notice() -> None:
+    """One stderr line when this installation is not commercially licensed (never blocks)."""
+    from topop import licensing
+
+    line = licensing.notice()
+    if line:
+        print(line, file=sys.stderr)
+
+
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    _license_notice()
     _allow_host(args.host)  # before the app module reads the allowed hosts
     if args.dev:
         print(
@@ -201,11 +212,64 @@ def _install_sigint(cancel: threading.Event):
         return None
 
 
+def _resolve_case(case: str) -> str:
+    """A case path, or the id of a built-in sample (`topop samples`) when no such file exists."""
+    if Path(case).expanduser().exists():
+        return case
+    from topop.server.routes_examples import SAMPLES, SAMPLES_DIR
+
+    for sample in SAMPLES:
+        if case == sample.id:
+            return str(SAMPLES_DIR / sample.file)
+    return case
+
+
+def _samples(args: argparse.Namespace) -> int:
+    from topop.server.routes_examples import SAMPLES, SAMPLES_DIR
+
+    if args.json:
+        rows = [
+            {"id": s.id, "title": s.title, "description": s.description,
+             "path": str(SAMPLES_DIR / s.file)}
+            for s in SAMPLES
+        ]  # fmt: skip
+        print(json.dumps(rows, indent=1))
+        return 0
+    width = max(len(s.id) for s in SAMPLES)
+    for s in SAMPLES:
+        print(f"{s.id:<{width}}  {s.title}: {s.description}")
+        print(f"{'':<{width}}  {SAMPLES_DIR / s.file}")
+    print(f"\nrun one with `topop run {SAMPLES[0].id}` (or copy its JSON and edit it)")
+    return 0
+
+
+def _diagnostics(args: argparse.Namespace) -> int:
+    from topop.server.routes_meta import diagnostics
+
+    data = diagnostics()
+    if args.json:
+        print(json.dumps(data, indent=1))
+        return 0
+
+    def walk(obj: object, prefix: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                walk(v, f"{prefix}{k}.")
+        else:
+            print(f"{prefix[:-1]:<28} {obj}")
+
+    walk(data)
+    print("\n(`--json` for a bug report: no key, no licensee name, home folder shown as ~)")
+    return 0
+
+
 def _run(args: argparse.Namespace) -> int:
     from topop.agent import ProjectInvalid, Session
     from topop.server.store import NotFoundError
 
     t0 = time.perf_counter()
+    _license_notice()
+    args.case = _resolve_case(args.case)
     session = Session()
     try:
         project = session.load_case(args.case)
@@ -329,7 +393,7 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
     except MemoryError as exc:
         _err("run", f"out of memory while writing the results: {exc}")
         return EXIT_MEMORY
-    written = result["files"]
+    written = result["files"]  # result.stl and run.json carry the licence status (agent.py)
     for name, why in result["errors"].items():
         _err("run", f"{name} not written: {why}")
     for why in result["warnings"]:
@@ -396,6 +460,7 @@ def _run_files(target: str) -> tuple[Path, Path]:
 
 def _struts(args: argparse.Namespace) -> int:
 
+    from topop import licensing
     from topop.agent import ProjectInvalid, Session, pretty_json
     from topop.core.export import from_npz_bytes, to_stl_bytes
     from topop.server.routes_struts import strut_json, struts_png
@@ -433,9 +498,11 @@ def _struts(args: argparse.Namespace) -> int:
     out = Path(args.out).expanduser() if args.out else run_json.parent
     try:
         out.mkdir(parents=True, exist_ok=True)
-        (out / "struts.stl").write_bytes(to_stl_bytes(result.mesh))
+        st = licensing.status()
+        (out / "struts.stl").write_bytes(to_stl_bytes(result.mesh, licensing.stl_header(st)))
         (out / "struts.png").write_bytes(struts_png(result, design))
-        (out / "struts.json").write_text(pretty_json(strut_json(result)) + "\n")
+        report = {**strut_json(result), "license": licensing.license_field(st)}
+        (out / "struts.json").write_text(pretty_json(report) + "\n")
     except OSError as exc:
         _err("struts", f"could not write to {out}: {exc}")
         return 1
@@ -462,6 +529,73 @@ def _struts(args: argparse.Namespace) -> int:
     print(f"wall time   {time.perf_counter() - t0:.1f} s")
     print(f"files       {out}/ : {', '.join(STRUT_FILES)}")
     return 0
+
+
+# ---- license / app ------------------------------------------------------------------------------
+
+
+def format_license(st: dict) -> str:
+    lines = [f"status      {st['status']}", f"            {st['message']}"]
+    if st.get("licensee"):
+        lines.append(f"licensee    {st['licensee']}")
+    if st.get("plan"):
+        lines.append(f"plan        {st['plan']}, {st['seats']} seat(s), {st['kind']}")
+    if st.get("expires"):
+        lines.append(f"expires     {st['expires']}")
+    if st.get("updates_until"):
+        lines.append(f"updates     until {st['updates_until']}")
+    if st.get("license_id"):
+        lines.append(f"licence id  {st['license_id']}")
+    if st.get("source"):
+        from topop import licensing
+
+        where = "TOPOP_LICENSE_KEY" if st["source"] == "env" else str(licensing.key_file())
+        lines.append(f"key from    {where}")
+    return "\n".join(lines)
+
+
+def _read_key_arg(text: str) -> str:
+    """KEY, `-` (stdin) or the path of a file holding the key."""
+    if text == "-":
+        return sys.stdin.read()
+    if not text.startswith("TOPOP1."):
+        p = Path(text).expanduser()
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="replace")
+    return text
+
+
+def _license(args: argparse.Namespace) -> int:
+    from topop import licensing
+
+    action = args.license_command
+    if action == "status":
+        st = licensing.status()
+        print(json.dumps(st, indent=1) if args.json else format_license(st))
+        return 0
+    if action == "activate":
+        try:
+            st = licensing.activate(_read_key_arg(args.key))
+        except licensing.LicenseError as exc:
+            _err("license", f"invalid licence key: {exc}")
+            return EXIT_INVALID
+        except OSError as exc:
+            _err("license", f"could not save the key to {licensing.key_file()}: {exc.strerror}")
+            return 1
+        print(f"saved to    {licensing.key_file()}")
+        print(format_license(st))
+        return 0
+    removed = licensing.deactivate()
+    print(f"removed {licensing.key_file()}" if removed else "no stored licence key")
+    if os.environ.get("TOPOP_LICENSE_KEY", "").strip():
+        print("note: TOPOP_LICENSE_KEY is still set in the environment and still applies")
+    return 0
+
+
+def _app(args: argparse.Namespace) -> int:
+    from topop.desktop import main as desktop_main
+
+    return desktop_main(port=args.port, smoke=args.smoke)
 
 
 # ---- mcp ----------------------------------------------------------------------------------------
@@ -491,7 +625,11 @@ def build_parser() -> argparse.ArgumentParser:
         "Exit codes: 0 done, 1 failed (also: result.stl could not be written), 2 invalid "
         "case/project/arguments, 3 out of memory, 130 interrupted.",
     )
-    p_run.add_argument("case", metavar="CASE.json")
+    p_run.add_argument(
+        "case",
+        metavar="CASE.json",
+        help="case file, or the id of a built-in sample (topop samples)",
+    )
     p_run.add_argument("--out", metavar="DIR", default=None, help="default: ./<case>-out")
     p_run.add_argument("--max-iter", type=int, default=None, help="override params.max_iter")
     p_run.add_argument(
@@ -586,8 +724,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_struts.set_defaults(func=_struts)
 
+    p_samples = sub.add_parser("samples", help="list the built-in sample projects")
+    p_samples.add_argument("--json", action="store_true", help="machine-readable output")
+    p_samples.set_defaults(func=_samples)
+
+    p_diag = sub.add_parser(
+        "diagnostics",
+        help="support bundle for bug reports (what the GUI's Copy diagnostics gives)",
+    )
+    p_diag.add_argument("--json", action="store_true", help="JSON, to paste into an issue")
+    p_diag.set_defaults(func=_diagnostics)
+
     p_mcp = sub.add_parser("mcp", help="MCP server (stdio) over the same API")
     p_mcp.set_defaults(func=_mcp)
+
+    p_app = sub.add_parser("app", help="desktop app: local server + window/browser")
+    p_app.add_argument(
+        "--port", type=int, default=None, help="default: 8737, or a free port when that is busy"
+    )
+    p_app.add_argument("--smoke", action="store_true", help="start, self-check, exit (CI)")
+    p_app.set_defaults(func=_app)
+
+    p_lic = sub.add_parser(
+        "license",
+        help="commercial licence key: status, activate, deactivate",
+        description="top-op is free for non-commercial use (PolyForm Noncommercial 1.0.0). A "
+        "commercial licence key only removes the non-commercial notices; nothing is ever "
+        "blocked. Plans: https://github.com/grint0uc/top-op/blob/main/PRICING.md",
+    )
+    lic_sub = p_lic.add_subparsers(dest="license_command", required=True)
+    p_status = lic_sub.add_parser("status", help="show the licence status")
+    p_status.add_argument("--json", action="store_true", help="machine-readable output")
+    p_activate = lic_sub.add_parser("activate", help="verify and store a key")
+    p_activate.add_argument("key", metavar="KEY", help="the key, a file holding it, or - (stdin)")
+    lic_sub.add_parser("deactivate", help="remove the stored key")
+    p_lic.set_defaults(func=_license)
 
     return parser
 

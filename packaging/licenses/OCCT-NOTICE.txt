@@ -1,0 +1,12 @@
+Open CASCADE Technology (OCCT), used for STEP import
+
+The STEP-capable desktop bundle contains the shared libraries of Open CASCADE Technology (the libTK*
+files) and the libraries they link against, as shipped unmodified in the cadquery-ocp wheel
+(https://github.com/CadQuery/OCP, Apache-2.0 for the Python bindings).
+
+OCCT is licensed under the GNU Lesser General Public License version 2.1 with the "Open CASCADE
+Exception" (https://dev.opencascade.org/resources/licensing). Its source code is available from
+https://github.com/Open-Cascade-SAS/OCCT. top-op links these libraries dynamically: you may replace
+them with your own build of the same OCCT version (they are separate files inside the bundle).
+
+The full text of the GNU LGPL 2.1 follows in this file (LGPL-2.1.txt).

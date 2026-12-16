@@ -18,7 +18,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from topop import __version__
-from topop.server import routes_meshes, routes_projects, routes_runs, routes_struts
+from topop.server import (
+    routes_examples,
+    routes_meshes,
+    routes_meta,
+    routes_projects,
+    routes_runs,
+    routes_struts,
+)
 from topop.server.jobs import RunManager
 from topop.server.schemas import Selection, WsMessage
 from topop.server.store import Store
@@ -170,6 +177,8 @@ app.include_router(routes_meshes.router)
 app.include_router(routes_projects.router)
 app.include_router(routes_runs.router)
 app.include_router(routes_struts.router)
+app.include_router(routes_meta.router)
+app.include_router(routes_examples.router)
 
 
 @app.get("/api/health", response_model=Health, tags=["meta"])

@@ -3,6 +3,9 @@ name: Release
 # Push a tag like v0.3.0, or run it by hand (Actions > Release > Run workflow) with a tag name and a branch:
 # build the sdist and wheel and publish them as a GitHub release whose notes are the matching
 # "## [0.3.0]" section of CHANGELOG.md. A manual run creates the tag on the chosen branch.
+# The desktop bundles (desktop.yml: macOS .dmg, Windows .zip, Linux .tar.gz; signed only when the
+# signing secrets exist) are built alongside and attached to the same release once it exists; a
+# failed desktop build never holds back the wheel/sdist release.
 on:
   push:
     tags:
@@ -46,6 +49,20 @@ jobs:
             exit 1
           fi
 
+      - name: RELEASE_DATE matches the CHANGELOG.md date of this version
+        run: |
+          version="${TAG#v}"
+          release_date=$(sed -n 's/^RELEASE_DATE = "\([0-9-]*\)".*/\1/p' topop/__init__.py)
+          changelog_date=$(grep -F "## [$version] - " CHANGELOG.md | head -n 1 | sed 's/.* - //')
+          if [ -z "$changelog_date" ] || [ "$release_date" != "$changelog_date" ]; then
+            echo "::error::topop/__init__.py RELEASE_DATE is '$release_date' but CHANGELOG.md has '## [$version] - ${changelog_date:-<missing>}'; perpetual keys are checked against RELEASE_DATE"
+            exit 1
+          fi
+
+      - name: The licence public key is configured
+        run: |
+          uv run --no-dev python -c "from topop.licensing import PUBLIC_KEYS; assert PUBLIC_KEYS, 'PUBLIC_KEYS is empty in topop/licensing.py: no paid key would verify'"
+
       - name: Build sdist and wheel
         run: uv build
 
@@ -76,3 +93,32 @@ jobs:
           files: |
             dist/*.whl
             dist/*.tar.gz
+
+  desktop:
+    uses: ./.github/workflows/desktop.yml
+    with:
+      ref: ${{ inputs.target || github.ref }}
+      release: true
+    secrets: inherit
+
+  desktop-assets:
+    needs: [release, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: top-op-desktop-*
+          path: desktop
+          merge-multiple: true
+
+      - name: List desktop archives
+        run: ls -la desktop
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: |
+            desktop/top-op-*.dmg
+            desktop/top-op-*.zip
+            desktop/top-op-*.tar.gz

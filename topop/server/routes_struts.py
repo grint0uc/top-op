@@ -18,6 +18,7 @@ import trimesh
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from topop import licensing
 from topop.core.export import render_png, to_stl_bytes
 from topop.core.problem import Grid
 from topop.core.struts import StrutParams, StrutResult, generate_struts
@@ -152,8 +153,10 @@ def struts_for_run(
     except ProblemInvalid as exc:
         raise ValueError(str(exc)) from exc
     paths = stored_paths(store, run_id)
-    paths["stl"].write_bytes(to_stl_bytes(result.mesh))
-    paths["json"].write_text(json.dumps({"run_id": run_id, **strut_json(result)}))
+    st = licensing.status()
+    paths["stl"].write_bytes(to_stl_bytes(result.mesh, licensing.stl_header(st)))
+    report = {"run_id": run_id, **strut_json(result), "license": licensing.license_field(st)}
+    paths["json"].write_text(json.dumps(report))
     paths["png"].write_bytes(struts_png(result, design))
     return result, paths
 

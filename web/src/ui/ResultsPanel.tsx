@@ -1,6 +1,6 @@
 import type { MouseEvent } from 'react';
 import { api } from '../api/client';
-import { downloadExport, hideResultMesh, loadResultMesh, resultOptions, setColorByStress, setTrimToCad } from '../state/actions';
+import { downloadExport, exportBaseName, hideResultMesh, loadResultMesh, resultOptions, setColorByStress, setTrimToCad } from '../state/actions';
 import { cssHex } from '../state/derived';
 import { useStore } from '../state/store';
 import { INFERNO } from '../viewport/DensityView';
@@ -134,10 +134,10 @@ export function ResultsPage() {
       </Group>
       <Group title="Export" icon="export">
         <div className="export-row">
-          {link('STL', ready ? api.resultStlUrl(runId, opts) : null, 'download-stl', `${runId}.stl`)}
-          {link('VTI', ready ? api.resultVtiUrl(runId) : null, 'download-vti', `${runId}.vti`)}
-          {link('NPZ', ready ? api.resultNpzUrl(runId) : null, 'download-npz', `${runId}.npz`)}
-          {link('project.json', ready ? api.projectJsonUrl(runId) : null, 'download-project', `${runId}-project.json`)}
+          {link('STL', ready ? api.resultStlUrl(runId, opts) : null, 'download-stl', `${exportBaseName()}.stl`)}
+          {link('VTI', ready ? api.resultVtiUrl(runId) : null, 'download-vti', `${exportBaseName()}.vti`)}
+          {link('NPZ', ready ? api.resultNpzUrl(runId) : null, 'download-npz', `${exportBaseName()}.npz`)}
+          {link('project.json', ready ? api.projectJsonUrl(runId) : null, 'download-project', `${exportBaseName()}-project.json`)}
         </div>
         {!ready && <p className="dim">Exports are available once a run has finished or been stopped.</p>}
         {exportNote && (

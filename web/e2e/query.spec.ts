@@ -134,7 +134,11 @@ test.describe('project import and run handling (mock backend)', () => {
   test('a run that cannot start (422 not runnable) is explained in the Run panel', async ({ page }) => {
     await importBracket(page);
     await page.getByTestId('run-start').click();
-    await expect(page.getByTestId('run-error')).toHaveText('project is not runnable: no loads defined; no supports defined');
+    // in plain words, with the server's wording behind Details
+    await expect(page.getByTestId('run-error')).toHaveText(/^The study is not ready to run\. There is no force yet: .*There is no fixture yet: /);
+    await expect(page.getByTestId('run-error-details')).toBeHidden();
+    await page.getByTestId('run-error-details-toggle').click();
+    await expect(page.getByTestId('run-error-details')).toHaveText('project is not runnable: no loads defined; no supports defined');
     await expect(page.getByTestId('run-status')).toHaveText('idle');
     await expect(page.getByTestId('run-start')).toBeEnabled();
   });
@@ -169,7 +173,7 @@ test.describe('project import and run handling (mock backend)', () => {
     await page.getByTestId('run-start').click();
     await expect.poll(() => state(page, (s) => s.run.history.length)).toBeGreaterThan(1);
 
-    const other = await (await browser.newContext({ baseURL })).newPage();
+    const other = await (await browser.newContext({ baseURL, storageState: test.info().project.use.storageState })).newPage();
     try {
       await importBracket(other);
       await defineBoundaries(other);

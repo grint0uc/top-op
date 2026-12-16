@@ -7,6 +7,7 @@ import {
   addPrimitive,
   addRefPrimitive,
   downloadExport,
+  exportBaseName,
   exportProjectJson,
   hideResultMesh,
   loadResultMesh,
@@ -23,6 +24,7 @@ import { type ToolMode, useStore } from '../state/store';
 import { getViewport } from '../viewport/mount';
 import { useFocusHandoff } from './a11y';
 import { AppMark, Icon, type IconName } from './icons';
+import { HelpMenu } from './HelpDialogs';
 import { IS_MOCK, loadExample, pickFile } from './ImportPanel';
 import { PAGE_TAB, type PageId, type RibbonTab, TAB_PAGE, useUi } from './uiStore';
 
@@ -108,7 +110,14 @@ function ModelTab({ hasDesign }: { hasDesign: boolean }) {
           onClick={() => pickFile('mesh')}
           disabled={busy === 'Upload'}
           testId="rb-import"
-          title="Import a design body (STL or STEP); or drop a file anywhere"
+          title="Import a design body (STL, STEP, 3MF, OBJ or PLY); or drop a file anywhere"
+        />
+        <Cmd
+          icon="example"
+          label="Samples"
+          onClick={() => useUi.getState().setDialog('welcome')}
+          testId="rb-samples"
+          title="Open a ready-to-run sample project (L-bracket, cantilever, beam)"
         />
         {IS_MOCK && (
           <Cmd
@@ -311,7 +320,7 @@ function ResultsTab() {
             label="STL"
             size="sm"
             disabled={!ready}
-            onClick={() => runId && dl('STL', api.resultStlUrl(runId, resultOptions({ threshold, smoothIterations: smooth, trimToCad: trim })), `${runId}.stl`)}
+            onClick={() => runId && dl('STL', api.resultStlUrl(runId, resultOptions({ threshold, smoothIterations: smooth, trimToCad: trim })), `${exportBaseName()}.stl`)}
             testId="rb-export-stl"
           />
           <Cmd
@@ -319,7 +328,7 @@ function ResultsTab() {
             label="VTI"
             size="sm"
             disabled={!ready}
-            onClick={() => runId && dl('VTI', api.resultVtiUrl(runId), `${runId}.vti`)}
+            onClick={() => runId && dl('VTI', api.resultVtiUrl(runId), `${exportBaseName()}.vti`)}
             testId="rb-export-vti"
           />
         </Stack>
@@ -329,7 +338,7 @@ function ResultsTab() {
             label="NPZ"
             size="sm"
             disabled={!ready}
-            onClick={() => runId && dl('NPZ', api.resultNpzUrl(runId), `${runId}.npz`)}
+            onClick={() => runId && dl('NPZ', api.resultNpzUrl(runId), `${exportBaseName()}.npz`)}
             testId="rb-export-npz"
           />
           <Cmd
@@ -337,7 +346,7 @@ function ResultsTab() {
             label="project.json"
             size="sm"
             disabled={!ready}
-            onClick={() => runId && dl('project.json', api.projectJsonUrl(runId), `${runId}-project.json`)}
+            onClick={() => runId && dl('project.json', api.projectJsonUrl(runId), `${exportBaseName()}-project.json`)}
             testId="rb-export-project"
           />
         </Stack>
@@ -428,7 +437,7 @@ export function TitleBar() {
         )}
         {q('save', 'Save the current setup as a project.json (no run)', exportProjectJson, 'export-project', !hasDesign)}
         <span className="qat-sep" />
-        {q('import', 'Import design body (STL / STEP)', () => pickFile('mesh'), 'qat-import', busy === 'Upload')}
+        {q('import', 'Import design body (STL, STEP, 3MF, OBJ, PLY)', () => pickFile('mesh'), 'qat-import', busy === 'Upload')}
       </div>
       <div className="doc-name">
         <Icon name="part" size={14} />
@@ -443,6 +452,7 @@ export function TitleBar() {
         />
       </div>
       <div className="titlebar-right">
+        <HelpMenu />
         {IS_MOCK && (
           <span className="badge" title="Served by web/mock, not the Python server">
             MOCK API

@@ -1,5 +1,5 @@
 import { useStore } from '../state/store';
-import { Banner } from './controls';
+import { Banner, Details } from './controls';
 import { Icon } from './icons';
 import { MissingMeshes } from './ImportPanel';
 
@@ -11,7 +11,28 @@ export function NoticeBar() {
       {notice && (
         <Banner kind={notice.kind} testId="notice" live={false}>
           <Icon name={notice.kind === 'info' ? 'info' : 'warn'} size={14} className="banner-icon" />
-          <span className="grow">{notice.text}</span>
+          <div className="grow stack notice-body">
+            <span data-testid="notice-text">{notice.text}</span>
+            {(notice.retry || notice.details) && (
+              <div className="row wrap">
+                {notice.retry && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="notice-retry"
+                    onClick={() => {
+                      const retry = notice.retry;
+                      useStore.getState().setNotice(null);
+                      retry?.();
+                    }}
+                  >
+                    Retry
+                  </button>
+                )}
+                <Details text={notice.details} testId="notice-details" />
+              </div>
+            )}
+          </div>
           <button type="button" className="banner-close" aria-label="Dismiss the notice" onClick={() => useStore.getState().setNotice(null)}>
             <Icon name="close" size={12} />
           </button>

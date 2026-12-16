@@ -9,6 +9,7 @@ import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
+from topop import licensing
 from topop.core.export import (
     density_to_mesh,
     render_png,
@@ -211,7 +212,7 @@ async def result_stl(
     def work() -> tuple[bytes, list[str]]:
         mesh = density_to_mesh(rho, grid, threshold, smooth)
         mesh, warnings = store.trim_result(rec, mesh) if trim else (mesh, [])
-        return to_stl_bytes(mesh), warnings
+        return to_stl_bytes(mesh, licensing.stl_header()), warnings
 
     try:
         data, warnings = await asyncio.to_thread(work)

@@ -761,6 +761,61 @@ def create_server(session: Session | None = None) -> MCPServer:
         project summary."""
         return _brief(session.load_case(path))
 
+    # ---- meta -----------------------------------------------------------------------------------
+
+    @tool()
+    def about() -> dict:
+        """top-op version, release date and commercial licence status of this installation
+        (status: noncommercial | valid | expired | not_covered | invalid, with plan, licensee,
+        seats, expiry and a message). Without a valid key top-op is for non-commercial use only
+        (PolyForm Noncommercial); nothing is ever blocked. The key itself is never returned."""
+        from topop import RELEASE_DATE, __version__, licensing
+
+        return {
+            "version": __version__,
+            "release_date": RELEASE_DATE,
+            "license": licensing.status(),
+            "pricing_url": licensing.PRICING_URL,
+        }
+
+    @tool()
+    def diagnostics() -> dict:
+        """Support bundle for a bug report, the same JSON as the GUI's "Copy diagnostics" and
+        `topop diagnostics --json`: top-op version, Python, OS, package versions, thread settings,
+        licence plan and status (never the key, the licensee name or the licence id), STEP
+        support, data and config folders (home folder shown as ~)."""
+        from topop.server.routes_meta import diagnostics as support_bundle
+
+        return support_bundle()
+
+    @tool()
+    def list_samples() -> dict:
+        """The built-in sample projects (what the GUI's welcome window offers): id, title,
+        description and the path of the case file. Open one with open_sample(sample_id), or read
+        its case file to learn the case format."""
+        from topop.server.routes_examples import SAMPLES, SAMPLES_DIR
+
+        return {
+            "samples": [
+                {"id": s.id, "title": s.title, "description": s.description,
+                 "path": str(SAMPLES_DIR / s.file)}
+                for s in SAMPLES
+            ]
+        }  # fmt: skip
+
+    @tool()
+    def open_sample(sample_id: str) -> dict:
+        """Open a built-in sample (list_samples) as a new, ready-to-run project, exactly like a
+        sample card in the GUI's welcome window. Returns the project summary; then
+        run(project_id)."""
+        from topop.server.routes_examples import SAMPLES, _open
+
+        for s in SAMPLES:
+            if s.id == sample_id:
+                return _brief(_open(session.store, s))
+        known = ", ".join(s.id for s in SAMPLES)
+        raise ValueError(f"sample {sample_id!r} not found (available: {known})")
+
     return server
 
 

@@ -1,4 +1,5 @@
 // All server calls live here (REST + run WebSocket) so swapping the mock for the real API is mechanical.
+import { type Explained, explainNetwork, explainServerText, explainValidation } from './errors';
 import type { components } from './types.gen';
 
 type Schemas = components['schemas'];
@@ -30,11 +31,19 @@ export type RunStatus = RunInfo['status'];
 export type IterationRecord = Schemas['IterationRecord'];
 export type ProgressMsg = Schemas['ProgressMsg'];
 export type StatusMsg = Schemas['StatusMsg'];
+export type About = Schemas['About'];
+export type LicenseStatus = Schemas['LicenseStatus'];
+export type Diagnostics = Schemas['Diagnostics'];
+export type ExampleInfo = Schemas['ExampleInfo'];
 
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** the server's own wording (pydantic paths, engine text) when `message` was rewritten for the user */
+    readonly details: string | null = null,
+    /** the server's text before rewording (what `errorDetail` gives) */
+    readonly raw: string = message,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -55,14 +64,34 @@ export function errorDetail(detail: unknown, fallback: string): string {
   return detail === undefined ? fallback : JSON.stringify(detail);
 }
 
+/** The error body in plain words (see api/errors.ts); the raw text is kept for the notice's Details toggle. */
+export function explainDetail(status: number, detail: unknown, fallback: string): Explained {
+  if (Array.isArray(detail) && detail.length > 0) return explainValidation(detail);
+  return explainServerText(status, errorDetail(detail, fallback));
+}
+
 async function fail(res: Response): Promise<never> {
-  let detail = res.statusText || `HTTP ${res.status}`;
+  let detail: unknown = undefined;
+  const fallback = res.statusText || `HTTP ${res.status}`;
   try {
-    detail = errorDetail(((await res.json()) as { detail?: unknown }).detail, detail);
+    detail = ((await res.json()) as { detail?: unknown }).detail;
   } catch {
-    // non-JSON error body: keep statusText
+    // non-JSON error body (a plain-text 500): keep statusText
   }
-  throw new ApiError(res.status, detail);
+  const raw = errorDetail(detail, fallback);
+  const { text, details } = explainDetail(res.status, detail, fallback);
+  throw new ApiError(res.status, text, details, raw);
+}
+
+/** fetch(), with a stopped server (TypeError "Failed to fetch") turned into ApiError status 0 and a plain message. */
+export async function request(input: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') throw e;
+    const { text, details } = explainNetwork(e);
+    throw new ApiError(0, text, details, e instanceof Error ? e.message : String(e));
+  }
 }
 
 async function parse<T>(res: Response): Promise<T> {
@@ -73,12 +102,12 @@ async function parse<T>(res: Response): Promise<T> {
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 export async function apiGet<T>(path: string): Promise<T> {
-  return parse<T>(await fetch(path));
+  return parse<T>(await request(path));
 }
 
 export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   return parse<T>(
-    await fetch(path, {
+    await request(path, {
       method: 'POST',
       headers: JSON_HEADERS,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -87,18 +116,22 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export async function apiPut<T>(path: string, body: unknown): Promise<T> {
-  return parse<T>(await fetch(path, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(body) }));
+  return parse<T>(await request(path, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(body) }));
+}
+
+export async function apiDelete<T>(path: string): Promise<T> {
+  return parse<T>(await request(path, { method: 'DELETE' }));
 }
 
 /** multipart/form-data upload, field name `file` (POST /api/meshes). */
 export async function apiUpload<T>(path: string, file: File): Promise<T> {
   const form = new FormData();
   form.append('file', file, file.name);
-  return parse<T>(await fetch(path, { method: 'POST', body: form }));
+  return parse<T>(await request(path, { method: 'POST', body: form }));
 }
 
 export async function apiGetBuffer(path: string): Promise<ArrayBuffer> {
-  const res = await fetch(path);
+  const res = await request(path);
   if (!res.ok) return fail(res);
   return res.arrayBuffer();
 }
@@ -155,12 +188,24 @@ export function parseStress(buf: ArrayBuffer): StressField {
 
 /** Fetches an export so the status and the warnings header are visible (a plain `<a download>` shows neither). */
 async function fetchDownload(url: string): Promise<Download> {
-  const res = await fetch(url);
+  const res = await request(url);
   if (!res.ok) return fail(res);
   return { blob: await res.blob(), warnings: res.headers.get('X-Topop-Warnings') };
 }
 
 export const api = {
+  // meta: version, licence (soft: nothing is ever blocked), support bundle
+  about: () => apiGet<About>('/api/about'),
+  /** 422 ApiError with a readable message for a key that cannot be used; expired / not-covered keys are stored (200). */
+  activateLicense: (key: string) => apiPost<LicenseStatus>('/api/license', { key }),
+  deactivateLicense: () => apiDelete<LicenseStatus>('/api/license'),
+  diagnostics: () => apiGet<Diagnostics>('/api/diagnostics'),
+
+  // built-in sample projects (topop/samples)
+  listExamples: () => apiGet<ExampleInfo[]>('/api/examples'),
+  /** Uploads the sample's meshes and stores a ready-to-run project (mesh ids in place of paths). */
+  openExample: (id: string) => apiPost<Project>(`/api/examples/${enc(id)}/project`),
+
   // meshes
   /** Mesh ids are content hashes: uploading the same bytes again returns the same id. */
   uploadMesh: (file: File) => apiUpload<MeshInfo>('/api/meshes', file),
@@ -190,7 +235,7 @@ export const api = {
   listRuns: () => apiGet<RunInfo[]>('/api/runs'),
   cancelRun: (id: string) => apiPost<RunInfo>(`/api/runs/${enc(id)}/cancel`),
   resultStl: async (id: string, o: ResultOptions): Promise<ResultMesh> => {
-    const res = await fetch(api.resultStlUrl(id, o));
+    const res = await request(api.resultStlUrl(id, o));
     if (!res.ok) return fail(res);
     return { buffer: await res.arrayBuffer(), warnings: res.headers.get('X-Topop-Warnings') };
   },
