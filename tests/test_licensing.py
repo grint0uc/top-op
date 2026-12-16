@@ -8,7 +8,6 @@ import json
 import os
 import stat
 import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -457,19 +456,6 @@ def test_cli_run_and_serve_print_the_notice(signer, capsys, tmp_path, monkeypatc
     licensing.activate(licensing.sign_key(payload(expires="2099-01-01"), signer))
     assert cli("run", tmp_path / "missing.json") == 2
     assert "non-commercial" not in capsys.readouterr().err
-
-
-def test_cli_app_delegates_to_desktop(monkeypatch):
-    calls = []
-
-    def fake_main(port=None, smoke=False):
-        calls.append((port, smoke))
-        return 7
-
-    monkeypatch.setitem(sys.modules, "topop.desktop", types.SimpleNamespace(main=fake_main))
-    assert cli("app") == 7
-    assert cli("app", "--port", 8123, "--smoke") == 7
-    assert calls == [(None, False), (8123, True)]
 
 
 def test_cli_run_stamps_stl_header_and_run_json(examples_dir, signer, tmp_path, capsys):

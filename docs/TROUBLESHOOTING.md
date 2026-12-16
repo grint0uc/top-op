@@ -1,10 +1,12 @@
 # Troubleshooting
 
-Find the message you see, or the symptom. Each entry says what it means and what to do. How to use
-top-op is in [USER_GUIDE.md](USER_GUIDE.md).
+Find the message you see, or the symptom. Each entry says what it means and what to do. Most
+messages reach you through the AI: top-op's tools return them, and Claude (or your MCP client)
+passes them on. How to use top-op is in [USER_GUIDE.md](USER_GUIDE.md).
 
-- [Starting top-op](#starting-top-op)
-- [Importing a part](#importing-a-part)
+- [Installing and starting](#installing-and-starting)
+- [The viewer](#the-viewer)
+- [Opening a part](#opening-a-part)
 - [The study is not ready to run](#the-study-is-not-ready-to-run)
 - [During a run](#during-a-run)
 - [The result looks wrong](#the-result-looks-wrong)
@@ -12,172 +14,235 @@ top-op is in [USER_GUIDE.md](USER_GUIDE.md).
 - [Licence key](#licence-key)
 - [Reporting a problem](#reporting-a-problem)
 
-## Starting top-op
+## Installing and starting
 
-### macOS: "top-op cannot be opened because Apple cannot check it for malicious software"
+### The top-op tools do not show up, or the server "failed to start"
 
-The build you downloaded is not signed by Apple. Open it once like this:
+Every install path starts the server with `uv` (`uvx ... topop mcp`, or `uv run ... topop mcp` in
+the Claude Desktop extension). Check, in a terminal:
 
-1. In Finder, right-click (or Control-click) **top-op** in Applications and choose **Open**.
-2. Click **Open** in the dialog.
+1. `uv --version`. If it is missing, install [uv](https://docs.astral.sh/uv/) and restart your AI
+   client (it reads PATH when it starts).
+2. `git --version` for the Claude Code plugin and the `uvx --from git+...` installs.
+3. `uvx --from git+https://github.com/grint0uc/top-op topop --help`. This downloads and caches
+   everything, so the next start from your AI client is fast. Any error here is the real cause.
 
-If there is no Open button: **System Settings > Privacy & Security**, scroll down, click **Open
-Anyway**. Or in Terminal: `xattr -dr com.apple.quarantine /Applications/top-op.app`.
+### The first start takes minutes, or the client gives up waiting
 
-The macOS build is for Apple silicon (M1 and later). On an Intel Mac, use the Python install in the
-[README](../README.md#power-users-python-install).
+The first start downloads Python (if needed) and the numeric packages (numpy, scipy and others,
+about 360 MB installed). Some clients stop waiting for an MCP server after a while. Run the command
+in step 3 above once in a terminal, then restart the client. Later starts take a few seconds.
 
-### Windows: "Windows protected your PC"
+### Claude Desktop: the extension installs but does not start
 
-SmartScreen warns about apps it has not seen often. Click **More info**, then **Run anyway**.
+The extension runs `uv run --directory <extension folder> --no-dev --frozen topop mcp`. Claude
+Desktop's documentation does not say that it provides `uv` itself, so install
+[uv](https://docs.astral.sh/uv/) and restart Claude Desktop. The extension also needs the network
+on its first start. Claude Desktop warns that the extension is not signed; that is expected.
 
-Unpack the whole `.zip` first, then run `top-op\top-op.exe`. Running it from inside the zip fails.
+### Claude Code plugin: the server starts an old version without `show_model`
 
-### Windows: nothing appears, but top-op is running
+The plugin runs top-op from the GitHub `main` branch (or from the release tag the plugin pins), and
+uv caches what it downloaded. Refresh the cache with
+`uvx --refresh --from git+https://github.com/grint0uc/top-op@main topop --help` and restart Claude
+Code.
 
-The window needs the Microsoft Edge WebView2 runtime, which Windows 10 and 11 normally have. Without
-it, top-op opens your web browser instead and keeps running in the background. Closing the browser
-tab does not stop it. Stop it in Task Manager (end **top-op**), install the WebView2 runtime from
-Microsoft, and start again. What happened is written to `desktop.log` in the data folder
-(`C:\Users\<you>\.cache\topop`).
+### "STEP import needs OpenCascade: run `uv sync --extra step` ..."
 
-### Linux: the app opens my browser, not a window
+This copy of top-op has no STEP component. The Claude Desktop extension and the Claude Code plugin
+never include it. Either export an STL (or OBJ, 3MF) from your CAD, or run the server with the
+extra: in an MCP config, `"args": ["--from", "topop[step] @ git+https://github.com/grint0uc/top-op",
+"topop", "mcp"]`; in a clone, `uv sync --extra step`.
 
-That is expected. The Linux build has no native window. Use top-op in the browser tab it opens.
-Start it from a terminal (`./top-op/top-op`) and press Ctrl+C there to stop it.
+## The viewer
 
-### Linux: "version `GLIBC_2.39' not found"
+### No viewer appears in the chat, only a list of surfaces
 
-The Linux build needs glibc 2.39 or newer (Ubuntu 24.04 or newer, or a distribution of the same age).
-On older systems, use the Python install.
+Your client does not draw MCP Apps (Claude Code in the terminal does not, for example; see the
+[README](../README.md#which-clients-draw-the-inline-viewer)). Everything still works from the text
+list. To see and click the model, run `topop serve` (or
+`uvx --from git+https://github.com/grint0uc/top-op topop serve`) and open the link the AI gives
+you, or <http://127.0.0.1:8000>.
 
-### "Lost connection to the top-op engine. Is it still running?"
+### "top-op viewer is not built"
 
-The GUI cannot reach the engine. In the desktop app, the engine stops when you close the window:
-start top-op again. With `topop serve`, check the terminal: the server may have stopped or crashed.
-Then click **Retry**.
+The viewer page `topop/server/viewer/index.html` is missing from this copy (usually a clone where
+it was deleted or not yet rebuilt). Run `make build` (or `cd web && npm ci && npm run build`). The
+AI can still work with the numbered entities from the text.
+
+### "Could not connect to the chat host: ..."
+
+The viewer could not complete its handshake with your AI client. Ask the AI to show the model again
+(`show_model`). If it keeps happening, use the standalone viewer and report the client and its
+version.
+
+### "Waiting for the model…" does not go away
+
+The viewer opened but got no model from the client. Ask the AI to call `show_model` again.
+
+### "No projects yet. Ask the AI to load a model ..."
+
+The standalone viewer found no projects in its data folder. Either the AI has not loaded a part
+yet, or `topop serve` and the MCP server use different data folders. Both use `~/.cache/topop`
+unless `TOPOP_DATA_DIR` is set. In the Claude Desktop extension, the **Data folder** setting sets
+it. Make both point at the same folder.
+
+### The link the AI gives does not open, or opens the wrong port
+
+The link uses port 8000, or `TOPOP_PORT` if the MCP server has it set. If you started
+`topop serve --port 8001`, open `http://127.0.0.1:8001/viewer?project=...` by hand, or set
+`TOPOP_PORT=8001` in the MCP server's environment so its links match. When `topop serve` is not
+running, the AI's text says how to start it.
 
 ### `topop serve`: "address already in use"
 
-Another program, or another top-op, already uses port 8000. Use a different port:
-`topop serve --port 8001`, then open <http://localhost:8001>. `topop app` uses port 8737, or a free port when 8737 is busy (a second copy of the app then starts
-with fresh GUI settings, because the browser keeps them per port).
+Another program, or another top-op, already uses port 8000. Use another port:
+`topop serve --port 8001` (and see the entry above).
 
-### "Request refused: top-op only accepts requests from this computer"
+### "Invalid host header" or "cross-site request refused" from `topop serve`
 
-top-op answers only pages served from your own computer. Open it at `http://localhost:<port>` or
-`http://127.0.0.1:<port>`, not through another site. If you run `topop serve --host 0.0.0.0` to use it
-from another machine, list the host names that clients use in `TOPOP_ALLOWED_HOSTS` (comma-separated).
+top-op answers only requests addressed to your own computer, and refuses changes requested by pages
+of other sites. Open it at `http://127.0.0.1:<port>`
+or `http://localhost:<port>`. If you run `topop serve --host 0.0.0.0` to use it from another
+machine, list the host names that clients use in `TOPOP_ALLOWED_HOSTS` (comma-separated).
 
-## Importing a part
+### The AI does not see what I clicked
 
-### "top-op opens STL, STEP, 3MF, OBJ and PLY files"
+Say so: "I selected them in the viewer". The AI then calls `get_selection`. The selection is saved
+per project, so it must be the project the AI is working on. Clicks in an old viewer of another
+project go to that project.
 
-The file type is not supported. Export one of those from your CAD. Binary STL or STEP work best.
+### The AI says some selected labels are stale
 
-### "The file holds no triangles top-op can read"
+The selection holds labels that no longer exist: a load or support was removed (the ones after it
+renumber), or a new run numbered its own regions. Click again in the current viewer.
 
-The file is empty, damaged, or not really a mesh. Export it again from your CAD and retry.
+### The inline viewer does not show a change the AI made
 
-### "STEP support is not installed in this copy of top-op"
+The inline viewer loads the model when it opens and follows a run it started showing, but it does
+not notice later changes. Press the reload button (circular arrow) or ask the AI to show the model
+again. The standalone viewer checks every few seconds.
 
-Your copy was installed without the STEP component. Either export an STL from your CAD, or use the
-desktop app (it includes STEP), or add STEP to a Python install:
-`uv tool install "topop[step] @ git+https://github.com/grint0uc/top-op"`, or `uv sync --extra step`
-in a clone.
+### No "Tell Claude" or "Expand" button
 
-### "The file is too large for top-op to accept"
+They appear only when the client offers them (posting a message from the viewer; a larger display
+mode). The standalone viewer has neither. Selecting and saying "I selected them" works everywhere.
 
-Uploads are limited to 200 MB. Simplify the mesh in your CAD (coarser tessellation), or raise the
-limit before starting top-op: `TOPOP_MAX_UPLOAD_MB=500`.
+### "Simplified for display: ..."
 
-### The part imports, but the Design body page says Watertight: no
+The part or result has too many triangles to send to the viewer in one go, so it was thinned out
+for display. The study and the numbers are not affected. Small surfaces can lose their colour patch
+in a heavily simplified view; their labels still exist in the list.
+
+### No R# labels after a run
+
+Regions appear once a run has finished and the viewer has loaded it. Press reload or ask the AI to
+show the model with that run. A run that produced no solid (everything below the density threshold)
+has no regions.
+
+## Opening a part
+
+### "mesh file not found: ..."
+
+The path is wrong, or relative. The top-op server does not run in your folder, so give the full
+path, for example `/home/me/parts/bracket.stl` or `C:\Users\me\parts\bracket.stl`.
+
+### The file type is not accepted, or it holds no triangles
+
+top-op opens STL, OBJ, 3MF and PLY (and STEP with the STEP component). If the file is empty,
+damaged or not a mesh, export it again from your CAD. Binary STL works best.
+
+### `load_mesh` says the mesh is not watertight
 
 The mesh has holes or open edges. top-op still voxelizes it, but thin walls or gaps can come out
-wrong. Repair the mesh in your CAD or a mesh tool, or export it again as a closed solid.
+wrong, and **trim to CAD** will not work. Repair the mesh in your CAD or a mesh tool, or export it
+again as a closed solid.
+
+### A face I care about is part of one big surface
+
+Mesh files (STL and friends) are split into surfaces by angle, so a freeform area can come out as
+one large `other` surface. Describe the part you mean ("the top 10 mm of the wall", "faces pointing
+up near the hole"); the AI can select by direction, plane or region. A STEP file gives exact faces.
 
 ## The study is not ready to run
 
-When you click **Run**, top-op checks the set-up first. The message names your own forces and
-fixtures ("Force 1", "Fixture 1", or the name you gave them).
+`run` checks the set-up first. Engine messages count loads and supports from 0, so "load 0" is L1
+and "support 1" is F2.
 
-### "There is no force yet" / "There is no fixture yet"
+### "project is not runnable: no loads defined" / "no supports defined"
 
-Select faces, then **Boundary Conditions > Force** or **Boundary Conditions > Fixture**. A study needs
-at least one of each.
+A study needs at least one load and one support. Point at the surfaces and say what happens there.
 
-### "The fixtures do not hold the part still: it can still slide or spin"
+### "... supports leave N rigid-body mode(s) free ..."
 
-The fixtures leave the part free to move as a whole. Typical causes: only one direction ticked on a
-single fixture, or a fixture on a single line of nodes. Tick **X**, **Y** and **Z** on one fixture, or
-add a second fixture somewhere else. The CLI says the same thing as "supports leave N rigid-body
-mode(s) free".
+The supports leave the part free to slide or spin as a whole. Typical causes: only one direction
+fixed on a single support, or a support on a single line of nodes. Fix X, Y and Z on one surface,
+or add a second support elsewhere.
 
-### "Fixture N blocks no direction"
+### "support N fixes no DOF" / "supports fix no DOF"
 
-The fixture has X, Y and Z all unticked. Tick at least one.
+A support has X, Y and Z all free. Ask for at least one direction to be fixed.
 
-### "Force N (or Fixture N) touches no grid nodes"
+### "load N resolves to zero nodes" / "support N resolves to zero nodes"
 
-The selected faces lie outside the design space, or the region is smaller than one grid cell. Use
-**Preview nodes** to see what it hits. Reselect it, or raise the resolution
-(**Domain > Resolution**).
+The selection hits no grid point: it lies outside the design space, or is smaller than one grid
+cell. The AI's `voxel_stats` shows how many grid points each load and support hits. Select a larger
+area, or raise the resolution.
 
-### "... reaches into empty space (outside the part or inside a keep-out body)"
+### "... has nodes not attached to active elements"
 
-Part of the selection is in a place with no material. Reselect it, or move the keep-out body away
-from it.
+Part of the selection lies where there is no material (outside the part, or inside a keep-out
+zone). Select differently, or move the keep-out zone away from it.
 
-### "Nothing is left to optimize: keep-in bodies cover the whole part"
+### "no free design elements (everything is passive)"
 
-Keep-in bodies fill the entire design body. Make them smaller or remove one.
+Keep-in and keep-out zones cover the whole part, so nothing is left to optimize. Make a zone
+smaller or remove one ("remove B3").
 
-### "Load case N has no force"
+### "load case N acts only on fixed DOFs (nothing loads the part)" / "load case N has zero total force"
 
-All forces in that case are zero. Enter a non-zero X, Y or Z value.
+The forces of that load case sit only on fixed surfaces, so they go straight into the support, or
+they add up to zero. Move the force away from the support, or free that direction on the support.
 
-### "Load case N pushes only where the part is fixed, so nothing is loaded"
+### "stiffness matrix is singular or badly conditioned: check supports"
 
-The force sits on fixed faces, so it goes straight into the support. Move the force away from the
-fixture, or free that direction on the fixture.
+The equations could not be solved. This almost always means the supports are too weak, even if the
+check above passed. Fix more directions or add another support.
 
-### "The solver could not find a stable answer: the part is not held still"
+### "... GB to voxelize, above the 6.0 GB memory cap; ..." (or a run refused for memory)
 
-The stiffness matrix could not be solved. This almost always means the fixtures are too weak, even
-if the check above passed. Tick more directions or add another fixture.
+The run would need more than 6 GB, so it is refused before it starts. Ask for a lower resolution;
+the message often suggests a value that fits.
 
-### A message about the grid or memory: "... above the 6.0 GB memory cap; lower ..."
+### "N runs are already queued (TOPOP_MAX_QUEUED=4); ..."
 
-The run would need more than 6 GB, so it is refused before it starts. Lower **Elements along longest
-side** on the Domain page. The message often suggests a value that fits.
+One server process runs one study at a time and lets 4 more wait. Wait for one to finish. The limit
+can be raised with `TOPOP_MAX_QUEUED`, but every waiting run holds memory.
 
-### "N runs are already queued"
+### "invalid input: ..."
 
-top-op runs one study at a time and lets 4 more wait. Wait for one to finish, or stop one. The
-limit can be raised with `TOPOP_MAX_QUEUED`, but every waiting run holds memory.
-
-### A field error, for example "Volume to keep (volume fraction) must be less than 1"
-
-A value is out of range. Fix the field it names. Click **Details** to see the original message.
+A value is out of range or misspelt, for example a volume fraction of 1 or more. The text names the
+field. The AI normally fixes this by itself.
 
 ## During a run
 
 ### The run is very slow
 
-Time per iteration grows roughly with the cube of the resolution. Check **Est. time** on the Domain
-page before you run. Do a first run at 30-40 elements along the longest side, then go finer. A stress
-limit and many load cases make each iteration slower.
+Time per iteration grows roughly with the cube of the resolution. Ask for `voxel_stats` (it
+estimates seconds per iteration) before a fine run, and do a first run at 30-40 elements along the
+longest side. A stress limit and many load cases make each iteration slower. The AI's `run` call
+waits until the run ends.
 
-### "The run ran out of memory"
+### "out of memory: ..."
 
-The computer ran out of memory during the run. Lower the resolution (**Domain > Resolution**) and run
-again. Close other large programs. Keep to about 150 000 active elements on a 16 GB machine.
-**Precision: float32** on the Study page (Solver group) saves some memory.
+The computer ran out of memory during the run. Lower the resolution and run again. Close other large
+programs. Keep to about 150 000 active elements on a 16 GB machine. Precision float32 saves some
+memory.
 
 ### The run stops early
 
-It stops when no cell changes by more than **Tolerance** (0.01), or at **Max iterations**. If the
-result still looks unfinished, lower the tolerance or raise the iterations.
+It stops when no cell changes by more than the tolerance (0.01), or at the iteration limit. If the
+result still looks unfinished, ask for more iterations or a lower tolerance.
 
 ### With a stress limit, the peak stress ends above the limit
 
@@ -189,57 +254,58 @@ a little above it. Sharp inner corners overshoot most. Keep a margin. Details in
 
 ### Islands of material that do not connect
 
-Usually the fixtures or forces are not where you think. Check them with **Preview nodes**. Also try a
-higher resolution, a larger **Filter radius rmin**, or more iterations.
+Usually the supports or loads are not where you think. Look at the arrows and pins in the viewer,
+and the node counts in `voxel_stats`. Also try a higher resolution, a larger filter radius, or more
+iterations.
 
 ### Thin features are missing
 
 Anything thinner than about two grid cells disappears in the grid. Raise the resolution. Use a
-keep-in body for features you must keep.
+keep-in zone (or `thicken_region` on a result member) for features you must keep.
 
 ### Stair-stepped surfaces
 
-top-op works on a grid of cubes. Raise **Smoothing iterations** and tick **Trim to CAD** before
-exporting the STL. Higher resolution gives smoother results.
+top-op works on a grid of cubes. Ask for smoothing and **trim to CAD** when exporting. Higher
+resolution gives smoother results.
 
-### Hot spots in the von Mises view at corners and edges
+### The regions do not look like the members I see
 
-Grid stresses are unreliable at surfaces and sharp corners. Use the view to compare areas, not to
-sign off a part. Check the final design in a proper FE tool.
+Regions come from a curve skeleton of the voxel result. They suit bar-like results. Plate-like or
+spongy results split into one long member or many short pieces, and lengths can be off by about one
+cell. Point at the region in the viewer to see what it covers.
+
+### Hot spots in the stress at corners and edges
+
+Grid stresses are unreliable at surfaces and sharp corners. Use them to compare areas, not to sign
+off a part. Check the final design in a proper FE tool.
 
 ### The compliance number is huge or tiny
 
-Compliance scales with 1 / E. With the default E = 1 it has no physical meaning. Pick a material on
-the Material page. Compare compliance only between runs with the same set-up.
+Compliance scales with 1 / E. With the default E = 1 it has no physical meaning. Give the material's
+E in your unit system. Compare compliance only between runs with the same set-up.
 
 ### The result is not symmetric although the part is
 
-Small numerical differences break symmetry. Add a symmetry plane (**Optimize > Symmetry plane**).
+Small numerical differences break symmetry. Ask for a symmetry plane.
 
 ## Projects and files
 
-### "The project's geometry is not loaded. Re-upload ..."
+### The AI cannot find a project or run any more ("... not found")
 
-You opened a project.json whose part the engine no longer has (another computer, or a cleared data
-folder). Click **Fetch from server** first. If that fails, re-upload the same file; every selection
-comes back.
+The data folder was cleared, or the server uses a different one (`TOPOP_DATA_DIR`, or the extension's
+**Data folder** setting). Load the part again, or `load_case` a case file you exported.
 
-### "The top-op engine does not have this mesh / project / run any more"
+### An export fails: "... must be absolute" / "already exists; pass overwrite=true"
 
-The data folder was cleared, or the GUI is talking to a different engine. Re-import the part or
-reopen the project.json.
-
-### I clicked New and lost my set-up
-
-**New** has no confirmation and no undo. Save with **Model > Save project.json** before trying
-something new.
+Export paths must be absolute and end in `.stl` (or `.json` for a case file). An existing file is
+only replaced when you say so.
 
 ### Where are my files?
 
-- Uploaded parts, projects and runs: the data folder, `~/.cache/topop` on every system
-  (`C:\Users\<you>\.cache\topop` on Windows). Set `TOPOP_DATA_DIR` to move it.
+- Loaded parts, projects, runs and the viewer selection: the data folder, `~/.cache/topop` on every
+  system (`C:\Users\<you>\.cache\topop` on Windows). Set `TOPOP_DATA_DIR` to move it.
 - Licence key: `license.key` in the settings folder (see [USER_GUIDE.md](USER_GUIDE.md#licence-key)).
-- Exports: wherever your browser or the desktop window saves downloads.
+- Exports: wherever you told the AI to write them.
 
 ## Licence key
 
@@ -247,7 +313,7 @@ top-op never blocks a feature because of the licence. These messages only change
 
 ### "invalid licence key: this is not a top-op licence key"
 
-What you pasted is not a key. A key starts with `TOPOP1.` and has two dots. Copy the whole key again.
+What you entered is not a key. A key starts with `TOPOP1.` and has two dots. Copy the whole key again.
 
 ### "invalid licence key: the licence key is damaged" / "the licence key signature does not verify"
 
@@ -256,37 +322,39 @@ breaks and spaces do not matter.
 
 ### "invalid licence key: this build of top-op has no licence public key configured"
 
-Your copy was built without the key-checking data, so no key can be verified. Install an official
-release from GitHub Releases.
+Your copy was built without the key-checking data, so no key can be verified. Install from the
+official GitHub repository or release.
 
 ### "licence format version ... is not supported by top-op ...; update top-op"
 
-The key is newer than your top-op. Update top-op.
+The key is newer than your top-op. Update top-op (for uvx installs:
+`uvx --refresh --from git+https://github.com/grint0uc/top-op topop --help`).
 
 ### "... expired on DATE; renew it to keep commercial use"
 
-Your subscription ended. Renew it (see [PRICING.md](../PRICING.md)) and activate the new key.
+Your subscription ended. Renew it (see [PRICING.md](../PRICING.md)) and enter the new key.
 
 ### "... the key covers versions released up to DATE"
 
 You have a perpetual licence, and this version was released after your update period ended. Keep
-using an older version commercially, or renew updates.
+using an older version commercially (pin it with `@vX.Y.Z` in the git URL), or renew updates.
 
-### The key is activated, but status still shows something else
+### The key is activated, but the status still shows something else
 
-If the environment variable `TOPOP_LICENSE_KEY` is set, it wins over the stored key. Remove it, or put
-the new key there. `topop license status` shows where the key comes from (`key from`).
+`TOPOP_LICENSE_KEY` wins over the stored key. The Claude Desktop extension and the Claude Code
+plugin fill that variable from their licence-key setting; an empty setting falls back to the stored
+key. Clear the setting or the variable, or put the new key there. `topop license status` shows where
+the key comes from (`key from`).
 
 ## Reporting a problem
 
-1. Open **Help > About top-op and licence** and click **Copy diagnostics**. It copies versions,
-   operating system, thread settings and licence plan and status. It never includes the key, the
-   licensee name or the licence id, and your home folder is shown as `~`. Without the GUI, run
-   `topop diagnostics` (the same JSON) or call the MCP tool `diagnostics`.
-2. Click **Report a problem**, or open an issue at <https://github.com/grint0uc/top-op/issues>.
-3. Paste the diagnostics, say what you did, and attach the part or the project.json if you can share
-   it.
+1. Ask the AI to run the `diagnostics` tool, or run `topop diagnostics` (`--json` for the raw data).
+   It lists versions, operating system, thread settings, STEP support and licence plan and status.
+   It never includes the key, the licensee name or the licence id, and your home folder is shown as
+   `~`.
+2. Open an issue at <https://github.com/grint0uc/top-op/issues>.
+3. Paste the diagnostics, say which AI client and version you use, what you asked and what happened,
+   and attach the part or an exported case file if you can share it.
 
-From the command line, `topop license status --json` and the `--help` of each command are useful too
-(`license status` does show the licensee: it is for you, not for a public issue).
-The desktop app writes its log to `desktop.log` in the data folder.
+`topop license status --json` and the `--help` of each command are useful too (`license status`
+does show the licensee: it is for you, not for a public issue).

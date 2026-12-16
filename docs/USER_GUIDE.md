@@ -1,235 +1,309 @@
 # top-op user guide
 
 top-op takes a part you already have, keeps the material that carries the loads and removes the
-rest. You tell it three things: where the part is held, where it is pushed, and how much material to
-keep. It gives back a lighter shape as an STL.
+rest. Three things decide the result: where the part is held, where it is pushed, and how much
+material to keep. You tell your AI assistant those three things in plain words. It sets up the
+study with top-op's tools, runs it on your computer and gives back a lighter shape as an STL.
 
-This guide uses the names you see on screen. If something goes wrong, see
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+You never fill in a form. The only screen is a small viewer inside the chat that shows your part
+with numbers on it, so you can say "S3" or click it instead of describing a face in words.
 
-- [Start top-op](#start-top-op)
-- [The screen](#the-screen)
-- [Ten-minute tutorial: the L-bracket sample](#ten-minute-tutorial-the-l-bracket-sample)
+This guide assumes top-op is installed in your AI client (see the
+[README](../README.md#install)). The examples say "Claude", but any MCP client works the same way.
+If something goes wrong, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+- [How a study goes](#how-a-study-goes)
+- [The viewer](#the-viewer)
+- [Five-minute tutorial: the L-bracket sample](#five-minute-tutorial-the-l-bracket-sample)
 - [Your own part, step by step](#your-own-part-step-by-step)
-- [Settings in plain words](#settings-in-plain-words)
+- [What you can ask for](#what-you-can-ask-for)
 - [Reading the results](#reading-the-results)
 - [Exporting and using the result](#exporting-and-using-the-result)
-- [Saving your work](#saving-your-work)
+- [Where your work is kept](#where-your-work-is-kept)
 - [Licence key](#licence-key)
 - [Privacy](#privacy)
 - [Glossary](#glossary)
 
-## Start top-op
+## How a study goes
 
-- **Desktop app:** open top-op like any other app. It starts its engine in the background and
-  opens a window. Closing the window stops the engine. On Linux it opens your web browser instead.
-- **Python install:** run `topop serve` and open <http://localhost:8000>, or run `topop app` to get
-  the same window as the desktop app.
+1. You name a file. Claude loads it and shows it in the viewer with numbered surfaces.
+2. You say which surfaces are held and which are pushed, by clicking them or by number.
+3. Claude proposes the supports and loads with their labels and checks them with you.
+4. Claude runs a quick coarse study. You watch the density form in the viewer.
+5. You talk about the result by its numbered regions and ask for changes. Claude runs again, finer.
+6. Claude exports the STL to a folder you name.
 
-The first time, a **Welcome to top-op** window opens. It offers three samples, **Import your own
-model**, **Open a saved project** and a link to this guide. You can reopen it from
-**Help > Welcome and samples** (the **?** button in the title bar).
+Everything Claude does is a tool call you can see in the chat (`load_mesh`, `add_support`, `run`,
+...). Claude's tools are described in [AGENT.md](AGENT.md).
 
-## The screen
+## The viewer
 
-- **Title bar:** project name (click to rename), quick-access buttons, the **Help** menu (?), the
-  keyboard-shortcut switch and the light/dark theme switch.
-- **Ribbon:** five tabs that follow the workflow: **Model**, **Boundary Conditions**, **Domain**,
-  **Optimize**, **Results**. Picking a tab opens that step's settings.
-- **Feature tree** (left): Design body, Reference bodies, Loads, Supports, Domain / Mesh, Study
-  settings, Material, Results. Click an item to edit it.
-- **Job monitor** (left, below the tree): Run and Stop, progress, compliance, volume and stress.
-- **Viewport** (centre): the 3D view. The view cube turns it.
-- **Property pages** (right): the settings of whatever you picked.
-- **Status bar** (bottom): unit system, active tool, grid size, element count, memory estimate,
-  iteration, compliance, volume, and the licence badge.
+Claude opens the viewer with the `show_model` tool. In a client that supports MCP Apps (see the
+[README](../README.md#which-clients-draw-the-inline-viewer)) it appears in the conversation. In
+other clients, open it in your browser instead: see
+[Without the inline viewer](#without-the-inline-viewer).
 
-Keyboard shortcuts are in **Help > Keyboard shortcuts**. The main ones: `1` rotate view, `2` pick
-faces, `3` paint faces, `4` gizmo, `5` query, `F` fit all, `Esc` clear the selection.
+### What the numbers mean
 
-## Ten-minute tutorial: the L-bracket sample
+| label | what | drawn as |
+|---|---|---|
+| **S1, S2, ...** | surfaces of your part: a flat face, a cylinder (hole, boss, round fillet) or another curved patch. S1 is the largest. The same file always gets the same numbers | coloured patches on the part |
+| **B1, B2, ...** | bodies. B1 is your part (the design space). B2 and up are keep-in zones (always solid) and keep-out zones (always empty) | keep-in and keep-out zones are see-through and hatched |
+| **L1, L2, ...** | loads (forces) Claude added | arrows |
+| **F1, F2, ...** | supports (fixtures) Claude added | pins |
+| **R1, R2, ...** | regions of the optimized result: members (bars, with length and thickness), nodes (where members meet) and blobs (compact lumps). R1 is the longest member | the result, coloured by region |
+
+L# and F# renumber when one is removed (remove L1, and L2 becomes L1). R# numbers belong to one run;
+a new run numbers its own regions.
+
+### Pointing at things
+
+- **Click** a surface, body, arrow, pin or result region to select it. Clicking a number label does
+  the same. Click it again to deselect it.
+- **Shift+click** adds to the selection or removes from it.
+- The bar at the bottom shows what is selected as chips. Each chip has a remove button; **Clear**
+  empties the selection; **Escape** does the same.
+- Hover over anything for a one-line description: a surface's kind, area, normal or radius; a
+  load's size and direction; a region's length and thickness.
+
+Claude reads the selection with its `get_selection` tool, so "this face", "these two" and "the one
+I clicked" work. If your client lets the viewer add context to the chat, the viewer also passes the
+selection on by itself. That never sends a message for you.
+
+**Tell Claude** appears when the client allows the viewer to post a message. It writes "In the
+top-op viewer I selected S1, S9." into the chat (your client may ask you first, or put it in the
+message box for you to send).
+
+### The buttons
+
+| button | what it does |
+|---|---|
+| **Iso**, **Top**, **Front**, **Fit** | camera views; Fit frames everything |
+| **Labels** | show or hide the number labels |
+| **Ghost** | see through the part |
+| **Result** | show the optimized result (after a run) |
+| **Density** | show the density as cubes, with a slider for the threshold (after a run) |
+| reload (circular arrow) | load the model again, for example after Claude changed it |
+| **List** | the numbered entities as a list, grouped by kind. Tab to an entry and press Enter to select it |
+| **Expand** | open the viewer larger (full screen or a side panel), if the client offers it |
+
+Labels on the far side of the part are hidden unless selected; load and support labels always show.
+In the chat the viewer is 480 px tall or less; expanded or in a browser it fills the window. It
+follows the client's light or dark theme.
+
+While a run goes, the viewer shows the iteration count and the density forming, with the part
+ghosted. When the run finishes it loads the result and its R# labels. The inline viewer does not
+notice changes Claude makes later; press reload, or ask Claude to show the model again.
+
+Very large parts are simplified for display in the chat ("Simplified for display" appears). The
+numbers and the study are not affected.
+
+### Without the inline viewer
+
+Every `show_model` call also returns the complete numbered list as text, so Claude and you can work
+from that alone. To see and click the model, start the web viewer next to your AI client:
+
+```
+topop serve        # or: uvx --from git+https://github.com/grint0uc/top-op topop serve
+```
+
+and open the link Claude shows (`http://127.0.0.1:8000/viewer?project=...`), or
+<http://127.0.0.1:8000> for the most recently changed project. Clicks there are saved where Claude
+reads them. The page checks every few seconds for runs Claude starts and for selections Claude makes.
+It has no Tell Claude button: type "I selected them" in the chat instead.
+
+`result_preview` and `preview_mesh` also give Claude PNG pictures it can show you.
+
+## Five-minute tutorial: the L-bracket sample
 
 The L-bracket is a wall bracket. Its base plate is bolted down, the top of the wall is pushed
-sideways, and a cable slot through the plate must stay open.
+sideways, and a cable slot through the plate must stay open. The numbers below are what top-op
+really shows for it.
 
-1. **Open the sample.** In the Welcome window, click **L-bracket**. (Later: **Model > Samples**.)
-   The part loads with one force, one fixture and one keep-out body already set, and the Study page
-   opens.
-2. **Look at the set-up.** In the feature tree, open **Loads**: "wall outer face (x=0), z>=45".
-   Open **Supports**: "plate bottom (facet 0)", fixed in X, Y and Z. Open **Reference bodies**: the
-   keep-out box over the slot. Click any item to see it highlighted in the viewport.
-3. **Check the grid.** Click **Domain > Voxelize**. The Domain page shows the grid, the cell size,
-   the number of active elements, and estimates for memory and time per iteration. This sample uses
-   40 elements along the longest side, which is a good draft size.
-4. **Run.** Click **Optimize > Run** (or **Run** in the Job monitor). The density updates live in
-   the viewport. Compliance should drop quickly and then flatten. The sample stops after 40
-   iterations. **Stop** ends a run early and keeps what it has.
-5. **Look at the result.** Open the **Results** tab. Move **Density threshold** to see which cells
-   count as solid. Click **Result mesh** to build the smooth surface. Tick **Trim to CAD** to cut the
-   result to the original outer surfaces, so the bolt face and the wall face stay flat.
-6. **Export.** Click **Results > Export > STL**. The file is named after the project, the volume
-   kept and the date, for example `L-bracket_30pct_2026-11-30.stl`.
+1. **Open the sample.** Say:
 
-The other two samples are a **Cantilever beam** (clamped at one end, loaded at the tip) and a
-**Simply supported beam** (a fixed end, a roller and a load at mid-span).
+   > Open the top-op L-bracket sample and show it to me.
+
+   Claude calls `open_sample("bracket")` and `show_model`. You see 13 surfaces. S1 is the underside
+   of the base plate, S3 the outer face of the wall, S9 the Ø12 hole through the wall and S10-S13
+   the four Ø6 bolt holes. The sample is already set up: F1 fixes S1 in X, Y and Z; L1 pushes
+   100 N in +X on the upper part of the outer wall face (a direction-and-box selection, not a whole
+   surface, so it shows "on normal"); B2 is the keep-out cable slot.
+
+2. **Check it.**
+
+   > How big is the grid, and how long will it take?
+
+   Claude calls `voxel_stats`: 42 x 32 x 32 cells of 2 mm, 9 340 active elements, about 0.3 s per
+   iteration, no warnings. 40 elements along the longest side is a good draft size.
+
+3. **Run.**
+
+   > Run it.
+
+   The sample stops after 40 iterations (about 14 s on the shared 4-core machine these docs were written on). In the
+   viewer the density forms live. Compliance falls from about 2.5 million to about 108 000 and
+   flattens, and the volume sits at 30 %.
+
+4. **Look at the result.** Claude calls `show_model(run_id=...)`. The result is coloured by region:
+   8 members (R1-R8) and 3 nodes (R9-R11). Click **Density** and move the slider to see which cells
+   count as solid. Ask:
+
+   > Which members carry most of the load? Is anything too thin?
+
+   Claude answers from the region list (R1 is 53 long and about 6.3 thick, R7 is the thinnest at
+   3.7) and can call `result_stress_summary` for the peak stress.
+
+5. **Export.**
+
+   > Export it trimmed to the CAD surface with a little smoothing, to /home/me/parts/bracket.stl.
+
+   Claude calls `export_stl(trim=true, smooth=2)`. Paths must be absolute (the top-op server does
+   not know your current folder).
+
+The other samples are a **cantilever** (clamped at one end, loaded at the tip) and a **simply
+supported beam** (a fixed end, a roller and a load at mid-span).
 
 ## Your own part, step by step
 
-### 1. Model: import the part
+### 1. Open the part
 
-Click **Model > Import**, or drop a file anywhere on the window. top-op opens **STL, STEP, 3MF, OBJ
-and PLY**.
+> Optimize /home/me/parts/mount.stl. It is in millimetres.
 
-- The part you import is the **design body**: the space the optimizer may fill. Import the largest
+top-op opens **STL, OBJ, 3MF and PLY**, and **STEP** when the optional STEP component is installed
+(the Claude Desktop extension and the Claude Code plugin do not include it; see the
+[README](../README.md#other-mcp-clients-uvx)).
+
+- The part you give is the **design space**: the region the optimizer may fill. Give the largest
   shape the final part may occupy, not the part you already designed.
-- Watertight meshes work best. The Design body page shows **Watertight** yes or no.
-- **STEP** gives exact faces: holes come in as cylinders with their radius. STEP needs the STEP
-  component; the desktop app includes it. If it is missing, export an STL from your CAD instead.
-- **Move / rotate** and **Reset pose** under **Design body** place the part. Place it before you
-  add forces and fixtures.
+- Watertight meshes work best. `load_mesh` says whether the mesh is watertight.
+- **STEP** gives exact surfaces: every B-rep face is one S#, and holes come in as cylinders with
+  their radius.
+- Give the full path. The top-op server does not run in your current folder.
 
-### 2. Boundary Conditions: where it is held and where it is pushed
+### 2. Say where it is held and where it is pushed
 
-First select faces, then turn the selection into a force or a fixture.
+Look at the numbered surfaces and click or name them:
 
-Ways to select (ribbon **Select** group):
+> *(clicks S4, S5, S6 and S7)* These four holes are bolted. Push down on S2 with 500 N.
 
-- **Pick faces** (`2`): click a face. Shift+click grows it over the flat region around it.
-  Ctrl/Cmd+click removes a face.
-- **Paint faces** (`3`): drag over faces. Ctrl/Cmd-drag erases.
-- **Query** (`5`): select without clicking.
-  - **Normal**: every surface face pointing in a direction, within an angle, optionally inside a box.
-  - **Plane**: the grid nodes on a plane. Useful when there is no face exactly where you need one.
-  - **Facets**: flat (and cylindrical) face groups from the part's facet table, largest first.
-  Click **Select** to use the query.
-- **Region** (box, sphere, cylinder): everything inside a shape you place with the gizmo.
+Claude reads your selection, then proposes the set-up with labels before adding it:
 
-Then, in the **Define** group:
+> F1 fixes S4-S7 in X, Y and Z; L1 pushes 500 N in -Z on S2. OK?
 
-- **Force**: a load on the selection. Enter the **total** force in X, Y and Z. It is spread over the
-  selected area; you do not divide it yourself.
-- **Fixture**: a support. Tick the directions that are blocked: **X**, **Y**, **Z**. All three ticked
-  is a clamp or a bolted face. Unticked directions may slide; that is a roller.
-
-**Preview nodes** (in **Check**, or on each item's page) shows which grid points the selection really
-hits. Use it when a face is small or thin: a selection that hits no grid points cannot carry a load.
+After `add_support` and `add_load`, the viewer shows the new arrows and pins, and Claude reports how
+many grid points each one hit.
 
 Rules that matter:
 
-- The fixtures must hold the part completely still. A single roller lets it slide or spin, and the
-  run is refused. One fully fixed face is usually enough.
-- Do not put a force on a fixed face. The force goes straight into the support and loads nothing.
-- **Load case**: forces with the same case number act together. Forces in different cases are
-  separate situations (for example, "pushed left" and "pushed right"). The optimizer finds one shape
-  that works for all cases.
+- **Supports** block movement in X, Y and Z, or only some of them. All three is a clamp or a bolted
+  face. A support with some directions free is a roller (it may slide).
+- The supports must hold the part completely still. A single roller lets it slide or spin, and the
+  run is refused.
+- **Forces** are the total force on the surface. top-op spreads it over the surface; you do not
+  divide it yourself.
+- Do not put a force on a fixed surface. It goes straight into the support and loads nothing.
+- **Load cases**: forces in the same case act together. Forces in different cases are separate
+  situations ("pushed left" and "pushed right"); the optimizer finds one shape that works for all
+  of them. Say "as a separate load case".
+- For a place no surface covers ("the top 10 mm of the wall", "every face pointing up"), describe
+  it. Claude can select by direction, by plane, or by a box, sphere or cylinder region.
 
-### 3. Domain: resolution and keep-in / keep-out
+### 3. Keep-in and keep-out zones
 
-**Domain > Resolution** opens the Resolution page.
+- **Keep-out**: no material inside. For bolt access, cable paths, clearance for moving parts.
+- **Keep-in**: always solid. For bosses, mounting pads and faces you must keep.
 
-- **Elements along longest side**: how fine the grid is. This is the biggest speed knob. Start at
-  30-40 for a first look and go to 60-100 for the final run. Time and memory grow roughly with the
-  cube of this number.
-- **Padding (cells)**: empty cells around the part. Leave it at 1.
-- **Voxelize** shows the real grid, cell size h, active elements, **Est. memory** and **Est. time**
-  per iteration. A warning appears when the run gets large. Keep to about 150 000 active elements on
-  a 16 GB machine.
+A zone is a mesh: give Claude an STL of the zone and say where it goes ("keep this cylinder clear",
+"/home/me/parts/clearance.stl is a keep-out"). It becomes the next B#. After a run you can also lock
+a result member: "keep R3 and make it 2 mm thicker" (`thicken_region`), or forbid material where a
+member was ("no material where R5 is"). Claude cannot yet make a box, sphere or cylinder zone from
+numbers alone; it needs a mesh file for that.
 
-**Reference bodies** are extra shapes that force material in or out:
+Keep-in and keep-out cells do not count towards the volume you keep. "Remove B2" deletes a zone.
 
-- **Keep-out**: no material inside. Use it for bolt access, cable paths, clearance for moving parts.
-- **Keep-in**: always solid. Use it for bosses, mounting pads and faces you must keep.
+### 4. Resolution and checks
 
-Add one with **Reference STL** (any mesh) or **Keep-out box / sphere / cylinder**, then place it with
-the gizmo (`4`; `G` move, `R` rotate, `S` scale) or with the pose fields. Change **Type** on the
-Reference body page to switch between keep-in and keep-out. Keep-in and keep-out cells do not count
-towards the volume you keep.
+Resolution is the number of cells along the longest side of the part. It is the biggest speed
+knob: time and memory grow roughly with its cube. Claude starts at 30-40 for a first look and goes
+to 60-100 for the final run. `voxel_stats` reports the grid, the cell size, the number of active
+elements, memory and time estimates, and warnings. Keep to about 150 000 active elements on a 16 GB
+machine.
 
-### 4. Optimize: settings and Run
+### 5. Run
 
-**Optimize > Settings** opens the Study page; **Optimize > Material** opens the Material page. The
-next section explains each setting. Then click **Run**.
+> Run a quick coarse study first.
 
-During the run the Job monitor shows the iteration, compliance (C), volume (V) and, when a stress
-limit is set, the peak stress and whether the limit is met. One run runs at a time; more runs wait in
-a queue.
+One run runs at a time. While it runs, the viewer shows its progress. Claude's `run` call waits
+until the run ends before Claude answers, so start coarse and check the time estimate first. A good run shows compliance falling and then
+flattening, with the volume at your volume fraction.
 
-### 5. Results: look, check, export
+### 6. Talk about the result
 
-See [Reading the results](#reading-the-results) and
-[Exporting and using the result](#exporting-and-using-the-result).
+Refer to the result by its region numbers:
 
-## Settings in plain words
+> R2 looks thin. Why is there nothing between R4 and R6? Make it mirror-symmetric and run again at
+> 70 elements.
 
-Defaults are in brackets. If you are unsure, keep the default.
+Claude can list all regions with length, thickness and neighbours (`list_entities`), describe one in
+detail (`describe_entity`), give the peak stress and where it is (`result_stress_summary`), and
+show PNG views (`result_preview`).
 
-### Material page
+### 7. Export
 
-- **Unit system** [mm · N · MPa]: labels only. top-op converts nothing. Your mesh, your forces and E
-  must all be in the system you pick. A part modelled in mm with forces in N needs E in MPa.
-- **Material**: presets for Steel S235 and S355, Aluminium 6061-T6, Titanium Ti-6Al-4V, PLA, PETG
-  and Nylon PA12. Picking one sets E and ν in the chosen unit system. These are typical datasheet
-  values; check your supplier's.
-- **Young's modulus E** [1]: stiffness. E scales the compliance and the displacements. It does not
-  change the shape top-op finds, and it does not change the stress (stress depends on the forces,
-  the geometry and ν). With the default of 1, the compliance number has no physical meaning. Pick a
-  material to get real compliance values and the safety-factor helper.
-- **Poisson's ratio ν** [0.3].
+> Export it to /home/me/parts/mount_opt.stl, trimmed to the CAD surface.
 
-### Study page
+See [Exporting and using the result](#exporting-and-using-the-result).
 
-**Objective and constraints**
+## What you can ask for
 
-- **Volume fraction** [0.3]: the share of the design body to keep. 0.3 keeps 30 % and removes 70 %.
-  0.2-0.4 is the usual range. Lower is lighter but thinner and less stiff.
-- **Optimizer** [oc]: oc is fast and fine for most studies. mma handles a stress limit. top-op picks
-  mma by itself when you set a stress limit.
-- **Stress limit** [off]: a maximum von Mises stress, in the stress unit of the unit system (force
-  per length squared, for example MPa = N/mm²). Use it when a stiff shape still has a hot spot. Runs
-  with a stress limit take longer. Technical background: [STRESS.md](STRESS.md).
-- **Safety factor on yield**: shown when a material preset is picked. It sets the stress limit to
-  yield divided by the factor. A factor of 2 on S235 sets the limit to 117.5 MPa.
-- **Stress p-norm (final)** [64]: how strictly the peak is tracked. Leave it.
-- **Symmetry planes**: mirror the design across a plane through the middle (or at a position you
-  type). The result is exactly symmetric. Use it when the part and loads are symmetric and you want
-  the result to be too. **Optimize > Symmetry plane** adds one.
+Defaults are in brackets. If you are unsure, keep the default; Claude knows the sensible ranges.
 
-**Manufacturing**
+**Amount of material and material**
 
-- **Overhang build direction** [none]: for 3D printing. The result has no overhang steeper than 45
-  degrees when built in this direction. It shapes the part; it does not add support structures.
+- **Volume fraction** [0.3]: the share of the design space to keep. 0.3 keeps 30 %. 0.2-0.4 is the
+  usual range. Lower is lighter but thinner and less stiff.
+- **Young's modulus E** [1] and **Poisson's ratio** [0.3]: "the material is aluminium, E = 69 000
+  MPa". E scales the compliance and displacements; it does not change the shape top-op finds or the
+  stress. top-op converts no units: mesh, forces and E must be in one consistent system (mm, N and
+  MPa go together). With the default E = 1 the compliance number has no physical meaning.
 
-**SIMP and filter**
+**Design rules**
 
-- **Penalization p** [3]: pushes cells to be fully solid or empty. Leave it.
-- **Filter radius rmin** [2 cells]: the thinnest member. Larger gives fewer, thicker members. It is
-  counted in cells, so the same value gives thicker members at a lower resolution.
-- **Heaviside projection** [off]: a crisper solid/empty result. It can need more iterations.
-- **Continuation** [off]: raises p from 1 to its final value over the first 20 iterations. It can
-  avoid a poor early layout.
+- **Stress limit** [off]: "keep von Mises below 150 MPa". Uses the mma optimizer and takes longer.
+  The limit applies to a smoothed peak, so the real peak can end slightly above it; keep a margin.
+  Background: [STRESS.md](STRESS.md).
+- **Symmetry**: "make it symmetric about the middle in Y". The result is exactly mirror-symmetric.
+  Loads, supports and the part should be symmetric too.
+- **Overhang / build direction** [none]: "it will be printed upright, +Z". The result has no
+  overhang steeper than 45 degrees in that direction. It shapes the part; it does not add support
+  structures.
+- **Struts**: "turn the result into round struts". Builds a truss of round bars from the result and
+  checks it by FE against the original result.
 
-**Convergence**
+**Fine-tuning** (rarely needed)
 
-- **Max iterations** [100]: the run stops here at the latest. 40-100 is typical.
-- **Tolerance** [0.01]: the run stops early when no cell changes by more than this.
-- **Move limit** [0.2]: how much a cell may change per iteration. Leave it.
-- **Density frame every** [1]: how often the viewport updates.
-
-**Solver** (closed by default): **Linear solver** [auto] and **Precision** [float64]. Leave them.
-float32 uses less memory on very large runs.
+- **Filter radius** [2 cells]: the thinnest member. Larger gives fewer, thicker members. Counted in
+  cells, so it gives thicker members at a lower resolution.
+- **Max iterations** [100] and **tolerance** [0.01]: the run stops at the iteration limit, or when
+  no cell changes by more than the tolerance.
+- **Penalization** [3], **move limit** [0.2], **Heaviside projection** [off] (crisper result, more
+  iterations), **continuation** [off] (eases in the penalization over 20 iterations), **solver**
+  [auto], **precision** [float64; float32 saves memory on very large runs].
 
 ## Reading the results
 
-- **Density view**: every cell has a density between 0 (empty) and 1 (solid). Cells in between are
-  "grey". **Density threshold** sets which cells count as solid in the view and the export [0.5].
-- **Von Mises**: colours the cells by stress. Turn it on with **Results > Von Mises**. Use it to find
-  hot spots, not as a final stress check: voxel surfaces are stair-stepped, so stresses at sharp
-  inner corners and at surfaces come out too high or too low.
-- **Compliance (C)**: how much the part gives under the load. Lower means stiffer. It is in force x
-  length (for example N·mm). Compare it only between runs with the same part, forces and fixtures.
-- **Volume (V)**: the share of material kept. It should end at your volume fraction.
-- A good run shows compliance falling and then flattening. If the result looks like scattered
-  islands, the fixtures or forces are probably wrong, or the resolution is too low.
+- **Density**: every cell has a density between 0 (empty) and 1 (solid). The threshold [0.5] sets
+  which cells count as solid in the view and in the export.
+- **Regions**: the result split into members, nodes and blobs, with lengths and thicknesses in your
+  mesh units. They are measured from the voxel result, so expect about one cell of error. Regions
+  suit bar-like results; a plate-like result shows up as one long member or many short pieces.
+- **Compliance**: how much the part gives under the load. Lower means stiffer. Compare it only
+  between runs with the same part, forces, supports and resolution.
+- **Von Mises stress**: one number per cell. Use it to find hot spots, not as a final stress check:
+  voxel surfaces are stair-stepped, so stresses at sharp inner corners come out too high or too low.
+- Scattered islands of material usually mean the supports or forces are not where you think, or
+  the resolution is too low.
 
 top-op gives a **design proposal**, not a certified analysis. Rebuild the shape in CAD and check it
 in your usual FE tool before it carries a real load. How accurate the numbers are is documented in
@@ -237,40 +311,37 @@ in your usual FE tool before it carries a real load. How accurate the numbers ar
 
 ## Exporting and using the result
 
-**Results > Export** (and the Export group on the Results page):
+Ask for:
 
-- **STL**: the result surface. **Smoothing iterations** rounds off the voxel steps; **Trim to CAD**
-  intersects the result with your original part, so mounting faces and holes stay exact. Use both
-  for printing.
-- **VTI**: density and stress for [ParaView](https://www.paraview.org).
-- **NPZ**: the raw density array, for your own scripts.
-- **project.json**: the full set-up with the run record, to reopen later, or to re-run with
-  `topop run` on the same computer (it refers to the part stored in the data folder).
+- **STL**: the result surface. **Smoothing** (0-10 passes) rounds off the voxel steps but shrinks
+  thin members. **Trim to CAD** intersects the result with your original part, so mounting faces
+  and hole walls stay exact (it needs a watertight part). Use both for printing.
+- **All files** into a folder: `result.stl`, `result.png`, `result.vti` (density and stress for
+  [ParaView](https://www.paraview.org)), `density.npz` (raw arrays for your own scripts) and
+  `run.json` (the set-up and run, which `topop run run.json` re-runs).
+- **The set-up as a case file** (`export_case`), to re-run later with `topop run` or reopen with
+  `load_case`.
 
-Exports become available when a run has finished or been stopped.
+Paths must be absolute. An existing file is only replaced if you say so.
 
-**Into a slicer** (PrusaSlicer, Cura, Bambu Studio, ...): load the STL directly. Use **Trim to
-CAD** and a few smoothing iterations.
+**Into a slicer** (PrusaSlicer, Cura, Bambu Studio, ...): load the STL directly, trimmed and lightly
+smoothed.
 
-**Into CAD** (Fusion, SolidWorks, Onshape, FreeCAD, ...): the STL is a triangle mesh, not a solid with
-faces. Most teams use it as a reference: import it next to the original part and model the final
-shape over it with ordinary features. Converting the mesh straight into a solid works in some tools
-(for example Fusion's mesh-to-BRep, SolidWorks' mesh import as a solid body) but gives a heavy,
-faceted body.
+**Into CAD** (Fusion, SolidWorks, Onshape, FreeCAD, ...): the STL is a triangle mesh, not a solid
+with faces. Most teams use it as a reference: import it next to the original part and model the
+final shape over it with ordinary features. Converting the mesh straight into a solid works in some
+tools but gives a heavy, faceted body.
 
-## Saving your work
+## Where your work is kept
 
-- The GUI keeps the current project in the browser (or the desktop window) between sessions. It
-  holds one project at a time. The browser keeps it per address: the desktop app always uses
-  port 8737, so it finds the project again; a second copy started while the first runs gets another
-  port and starts empty, and so does `topop serve` on a different `--port`.
-- **Model > New** clears the project at once. There is no confirmation and no undo. **Delete** and
-  **Backspace** remove the active force, fixture or reference body at once, too.
-- **Model > Save project.json** saves the set-up to a file. **Model > Open project.json** loads it
-  again. If the engine no longer has the part, top-op asks you to re-upload the same file; every
-  selection comes back.
-- Uploaded parts, projects and runs are stored in the data folder: `~/.cache/topop` on every
-  operating system (on Windows, `C:\Users\<you>\.cache\topop`). Set `TOPOP_DATA_DIR` to move it.
+- Loaded parts, projects, runs and the viewer selection live in the data folder, `~/.cache/topop`
+  on every system (`C:\Users\<you>\.cache\topop` on Windows). Set `TOPOP_DATA_DIR` to move it; the
+  Claude Desktop extension has a **Data folder** setting for it.
+- Projects stay there between conversations. In a new chat, say "list my top-op projects" or
+  "show the bracket project again".
+- The standalone viewer (`topop serve`) and the CLI use the same folder by default, so they see
+  the projects Claude made.
+- There is no undo. Removing a load, support or zone takes effect at once; Claude can add it again.
 
 ## Licence key
 
@@ -279,29 +350,31 @@ sell) needs a commercial licence; see [PRICING.md](../PRICING.md). To buy one, o
 [GitHub issue](https://github.com/grint0uc/top-op/issues) titled "Commercial license" or contact
 [@grint0uc](https://github.com/grint0uc).
 
-Without a key, every feature works. The status bar shows **Non-commercial use**, and the command line
-prints one notice line.
+Without a key, every feature works. top-op says it is the non-commercial edition in three places:
+"non-commercial use" in the header of every STL it exports, the `about` tool, and one line on the
+terminal from `topop run` and `topop serve`.
 
-To enter a key you bought:
+To enter a key you bought (it starts with `TOPOP1.`; line breaks and spaces do not matter), use any
+one of these:
 
-1. Open **Help > About top-op and licence**.
-2. Paste the key (it starts with `TOPOP1.`) into **Enter a licence key**. Line breaks and spaces in a
-   pasted key do not matter.
-3. Click **Activate**.
+- **Claude Desktop extension**: the extension's setting **Commercial licence key (optional)** in
+  Claude Desktop's extension settings.
+- **Claude Code plugin**: the plugin's `licence_key` option (marked sensitive, so Claude Code keeps
+  it in its credential store).
+- **Any install, from a terminal**:
 
-The status bar then shows your plan and name, for example **Pro · Demo Co**. **Remove licence key**
-deletes it from this computer.
+  ```
+  topop license activate KEY      # KEY can also be a file path, or - to read from stdin
+  topop license status            # what this computer has
+  topop license deactivate        # remove the stored key
+  ```
 
-From the command line:
+  If `topop` is not on your PATH, use `uvx --from git+https://github.com/grint0uc/top-op topop
+  license activate KEY`.
+- **An MCP config**: set the environment variable `TOPOP_LICENSE_KEY`.
 
-```
-topop license status            # what this computer has
-topop license activate KEY      # KEY can also be a file path, or - to read from stdin
-topop license deactivate        # remove the stored key
-```
-
-The key is checked on your computer. Nothing is sent anywhere. It is stored in `license.key` in the
-top-op settings folder:
+The key is checked on your computer. Nothing is sent anywhere. `topop license activate` stores it in
+`license.key` in the top-op settings folder:
 
 | system | folder |
 |---|---|
@@ -309,53 +382,60 @@ top-op settings folder:
 | macOS | `~/Library/Application Support/top-op` |
 | Linux | `$XDG_CONFIG_HOME/top-op`, or `~/.config/top-op` |
 
-For servers and scripts you can set the key in the environment variable `TOPOP_LICENSE_KEY` instead.
-It wins over the stored file.
+`TOPOP_LICENSE_KEY` (and the extension or plugin setting, which fills it) wins over the stored file.
+An empty setting falls back to the stored file. Ask Claude "what is top-op's licence status?" to
+check: it calls `about`.
 
-What the statuses mean (status bar badge, then `topop license status`):
-
-| badge | CLI status | meaning |
-|---|---|---|
-| Non-commercial use | `noncommercial` | no key; free for non-commercial use only |
-| Pro · Demo Co (your plan and name) | `valid` | the key covers this version; commercial use is fine |
-| Licence expired | `expired` | the subscription ended; renew to keep commercial use |
-| Licence: newer version | `not_covered` | a perpetual key whose update period ended before this version was released. Keep using an earlier version commercially, or renew updates |
-| Licence key invalid | `invalid` | the key is damaged or not a top-op key; copy it again |
+| status | meaning |
+|---|---|
+| `noncommercial` | no key; free for non-commercial use only |
+| `valid` | the key covers this version; commercial use is fine |
+| `expired` | the subscription ended; renew to keep commercial use |
+| `not_covered` | a perpetual key whose update period ended before this version was released. Keep using an earlier version commercially, or renew updates |
+| `invalid` | the key is damaged or not a top-op key; copy it again |
 
 top-op keeps working in every case. Only the notice changes.
 
-With a valid key, every STL top-op exports (the GUI's STL download, the strut STL, MCP
-`export_stl` / `export_files`, `topop run`, `topop struts`) carries your licensee name in its 80-byte
-header, and `run.json` / `struts.json` carry it in their `license` field. Without one they say
-"non-commercial use". **Copy diagnostics** and `topop diagnostics` leave the licensee name and the
-licence id out, so a bug report never shows them.
+With a valid key, every STL top-op exports carries your licensee name in its 80-byte header, and
+`run.json` / `struts.json` carry it in their `license` field. `topop diagnostics` and the
+`diagnostics` tool leave the licensee name and the licence id out, so a bug report never shows them.
 
 ## Privacy
 
-Your parts never leave your computer. top-op has no account, no cloud and no telemetry. The engine
-listens only on your own computer (127.0.0.1).
+Your parts stay on your computer. top-op has no account, no cloud and no telemetry. The viewer
+makes no network requests; in the chat it only talks to your client, which passes its requests to
+the local top-op server. `topop serve` listens only on your own computer (127.0.0.1).
 
-The one network request: the desktop app asks GitHub whether a newer release exists, so that
-**Help > About** can say "Update available". It sends nothing about you or your parts. Set the
-environment variable `TOPOP_UPDATE_CHECK=0` to turn it off. `topop serve` does not check unless you
-set `TOPOP_UPDATE_CHECK=1`.
+Installing and the first start download top-op and its Python packages (from GitHub and PyPI).
+After that, top-op itself makes no network requests, except that `GET /api/about` asks GitHub for
+the latest release if you set `TOPOP_UPDATE_CHECK=1`.
+
+Your AI client is a separate matter: what you type, and what top-op's tools return (file paths,
+surface lists, numbers), goes to the AI model as part of the conversation, and so does any PNG
+from `preview_mesh` or `result_preview`. The geometry the viewer draws is passed to the viewer as
+structured tool data, which the MCP Apps specification says clients do not add to the model's
+context.
 
 ## Glossary
 
-- **Design body**: the space top-op may put material in.
-- **Reference body**: an extra shape that is a keep-in (always solid) or keep-out (always empty).
-- **Force / load**: a push or pull on a set of faces, given as a total vector.
-- **Fixture / support**: faces that are held. Each of X, Y, Z can be blocked or free.
-- **Roller**: a fixture with some directions free, so the part can slide along it.
-- **Rigid-body motion**: sliding or spinning of the whole part. The fixtures must prevent all of it.
+- **Design space**: the space top-op may put material in (B1, the part you give).
+- **Keep-in / keep-out zone**: an extra body (B2 and up) that is always solid or always empty.
+- **Surface (S#)**: a group of flat or cylindrical faces of the part, or one exact face of a STEP
+  file.
+- **Force / load (L#)**: a push or pull on a set of surfaces, given as a total vector.
+- **Support / fixture (F#)**: surfaces that are held. Each of X, Y, Z can be blocked or free.
+- **Roller**: a support with some directions free, so the part can slide along it.
+- **Rigid-body motion**: sliding or spinning of the whole part. The supports must prevent all of it.
 - **Load case**: a group of forces that act at the same time.
+- **Region (R#)**: a piece of the optimized result: a member (bar), a node (a joint) or a blob.
 - **Voxel / cell / element**: one small cube of the grid. top-op works on these, not on your
   triangles.
 - **Resolution**: the number of cells along the longest side of the part.
-- **Volume fraction**: the share of the design body that is kept.
+- **Volume fraction**: the share of the design space that is kept.
 - **Density**: per cell, 0 = empty, 1 = solid.
 - **Compliance**: the work done by the forces; lower means stiffer.
 - **Von Mises stress**: one number per cell that combines all stress components; compare it with
   the material's yield strength.
 - **SIMP**: the method top-op uses (Solid Isotropic Material with Penalization).
-- **Facet**: a group of flat or cylindrical faces of the part, listed in the facet table.
+- **MCP / MCP App**: the protocol AI clients use to call tools, and its extension that lets a tool
+  show a small web page (the viewer) in the chat.

@@ -23,7 +23,7 @@ and rotates keys. Customers do not need this page; they read
 - `seats` is printed, not enforced.
 - A key cannot be revoked. Once issued, it verifies in every release that trusts its signing key.
 
-The tool is `scripts/license_tool.py`. It is not shipped in the wheel or the desktop app. Run it from
+The tool is `scripts/license_tool.py`. It is not shipped in the wheel, the Claude extension or the plugin. Run it from
 a clone with `uv run python scripts/license_tool.py ...`.
 
 ## 1. Create the signing key (once)
@@ -156,4 +156,4 @@ Old releases keep trusting the leaked key; that cannot be changed after the fact
 | `TOPOP_LICENSE_KEY` | a key given in the environment; wins over the stored file |
 | `TOPOP_LICENSE_PUBKEY` | comma-separated public keys that replace `PUBLIC_KEYS` (testing only) |
 | `TOPOP_CONFIG_DIR` | where `license.key` lives (default: the per-OS settings folder) |
-| `TOPOP_UPDATE_CHECK` | `1` lets `/api/about` ask GitHub for the latest release; the desktop app sets it unless it is already set |
+| `TOPOP_UPDATE_CHECK` | `1` lets `/api/about` ask GitHub for the latest release; off unless set |

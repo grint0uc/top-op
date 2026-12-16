@@ -20,6 +20,7 @@ import numpy as np
 import trimesh
 from pydantic import TypeAdapter, ValidationError
 
+from topop import entities as ent
 from topop import licensing
 from topop.core.export import density_to_mesh, render_png, to_npz_bytes, to_stl_bytes, to_vti_bytes
 from topop.core.optimize import optimize
@@ -37,7 +38,7 @@ from topop.server.build import (
     resolve_project_selections,
     resolve_sel,
 )
-from topop.server.jobs import iteration_record
+from topop.server.jobs import density_frame, iteration_record
 from topop.server.routes_runs import DESIGN_RGB, PREVIEW_SMOOTH, RESULT_RGB
 from topop.server.routes_struts import (
     StrutRequest,
@@ -193,51 +194,6 @@ def _rewrite_selection_meshes(body: ProjectIn, remap: Mapping[str, str]) -> None
             item.selection.mesh_id = remap[mid]
 
 
-def _unit(v: np.ndarray) -> list[float]:
-    n = float(np.linalg.norm(v))
-    return (v / n).tolist() if n > 0 else [0.0, 0.0, 0.0]
-
-
-def _place_facets(
-    facets: Sequence[dict], labels: np.ndarray, world: trimesh.Trimesh, m: np.ndarray
-) -> list[dict]:
-    """Facet rows of the raw mesh with their geometry in world space (`m`: the 4x4 placement).
-
-    Ids, n_faces and kind stay (facet ids are always those of the raw mesh); area and bbox come
-    from the facet's world triangles (exact); centroid, normal and axis are mapped; a radius is
-    scaled by the transform across the axis (exact for rotations and uniform scale).
-    """
-    lin = m[:3, :3]
-    normal_map = np.linalg.inv(lin).T
-    order = np.argsort(labels, kind="stable")
-    sorted_labels = labels[order]
-    out = []
-    for f in facets:
-        lo, hi = np.searchsorted(sorted_labels, [f["id"], f["id"] + 1])
-        tris = order[lo:hi]
-        row = dict(f)
-        if tris.size:
-            xyz = world.vertices[world.faces[tris]].reshape(-1, 3)
-            row["area"] = float(world.area_faces[tris].sum())
-            row["bbox"] = [xyz.min(0).tolist(), xyz.max(0).tolist()]
-        row["centroid"] = (lin @ np.asarray(f["centroid"], dtype=float) + m[:3, 3]).tolist()
-        if any(f["normal"]):
-            row["normal"] = _unit(normal_map @ np.asarray(f["normal"], dtype=float))
-        if f.get("axis") is not None:
-            axis = np.asarray(f["axis"], dtype=float)
-            row["axis"] = _unit(lin @ axis)
-            if f.get("radius") is not None:  # mean stretch of two directions across the axis
-                u = np.cross(axis, [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0])
-                u /= np.linalg.norm(u)
-                v = np.cross(axis, u)
-                stretch = (np.linalg.norm(lin @ u) + np.linalg.norm(lin @ v)) / 2
-                row["radius"] = float(f["radius"] * stretch)
-        elif f.get("radius") is not None:  # sphere
-            row["radius"] = float(f["radius"] * abs(np.linalg.det(lin)) ** (1 / 3))
-        out.append(row)
-    return out
-
-
 # ---- session ----------------------------------------------------------------------------------
 
 
@@ -302,15 +258,23 @@ class Session:
                 labels = raw.metadata.get(META_FACE_TO_FACET)
                 if labels is None:
                     labels = compute_facets(raw, angle)[1]
-                shown = _place_facets(shown, np.asarray(labels), world, m)
+                shown = ent.place_facets(shown, np.asarray(labels), world, m)
                 volume = None if info.volume is None else abs(float(world.volume))
                 info = info.model_copy(update={"bbox": world.bounds.tolist(), "volume": volume})
+        # S# (viewer surface label) = facet id + 1 at the angle the entities use; STEP: always
+        labelled = info.source == "step" or angle == ent.FACET_ANGLE
         return {
             "mesh": info.model_dump(),
             **frame,
             "angle_deg": angle,
             "n_facets_total": total,
-            "facets": [FacetInfo(**f).model_dump() for f in shown],
+            "facets": [
+                {
+                    **FacetInfo(**f).model_dump(),
+                    **({"label": f"S{int(f['id']) + 1}"} if labelled else {}),
+                }
+                for f in shown
+            ],
         }
 
     @staticmethod
@@ -586,10 +550,14 @@ class Session:
             with rec.lock:
                 rec.info.status = "running"
 
+            active = built.active
+
             def callback(info: IterationInfo, rho: np.ndarray) -> bool:
                 record = iteration_record(info)
+                frame = density_frame(info.it, rho, active)  # live preview (run_progress)
                 with rec.lock:
                     rec.info.history.append(record)
+                    rec.latest_frame, rec.latest_frame_it = frame, int(info.it)
                 if progress is not None:
                     progress(record)
                 return not self._cancelled(rec, cancel)
@@ -844,6 +812,203 @@ class Session:
                 errors[name] = str(exc)
         return {"files": files, "errors": errors, "warnings": warnings}
 
+    # ---- numbered entities (S#, B#, L#, F#, R#; see topop.entities) ---------------------------
+
+    def default_project(self) -> Project:
+        """The most recently updated project (LookupError if there is none)."""
+        projects = self.store.list_projects()
+        if not projects:
+            raise NotFoundError("there are no projects yet: load a mesh and create one first")
+        return max(projects, key=lambda p: p.updated_at)
+
+    def entities(
+        self,
+        project_id: str,
+        run_id: str | None = None,
+        anchors: bool = True,
+        regions: bool = True,
+    ) -> ent.EntityModel:
+        return ent.build_entities(self.store, project_id, run_id, anchors=anchors, regions=regions)
+
+    def label_selection(self, project_id: str, labels: str | Sequence[str]) -> Any:
+        """Surface labels ('S3', 'S3,S5-S7') -> the facets selection they stand for."""
+        model = self.entities(project_id, anchors=False, regions=False)
+        return ent.surface_selection(model, labels)
+
+    def item_id(self, project_id: str, kind: str, value: str) -> str:
+        """`value` as a load/support/reference-model id: an existing id is kept, a label (L2, F1,
+        B3) is translated. kind: loads | supports | ref_models."""
+        project = self.store.get_project(project_id)
+        items = getattr(project, kind)
+        if any(x.id == value for x in items):
+            return value
+        prefix = {"loads": "L", "supports": "F", "ref_models": "B"}[kind]
+        if re.fullmatch(rf"[{prefix}{prefix.lower()}]\d+", value.strip()):
+            model = self.entities(project_id, anchors=False, regions=False)
+            row = model.lookup(value, {prefix})[0]
+            if prefix == "B":
+                if row["role"] == "design":
+                    raise ValueError(f"{row['label']} is the design part, not a reference model")
+                return row["ref_id"]
+            return row["id"]
+        return value  # unknown: the remove call reports the existing ids
+
+    def remove_labels(self, project_id: str, labels: str | Sequence[str]) -> dict:
+        """Remove loads (L#), supports (F#) and reference bodies (B#, not B1) in one edit.
+        Returns what was removed; the labels after them renumber."""
+        model = self.entities(project_id, anchors=False, regions=False)
+        rows = model.lookup(labels, {"L", "F", "B"})
+        if any(r["label"][0] == "B" and r["role"] == "design" for r in rows):
+            raise ValueError("B1 is the design part; it cannot be removed")
+        loads = {r["id"] for r in rows if r["label"][0] == "L"}
+        supports = {r["id"] for r in rows if r["label"][0] == "F"}
+        refs = {r["ref_id"] for r in rows if r["label"][0] == "B"}
+
+        def fn(body: ProjectIn) -> None:
+            body.loads = [x for x in body.loads if x.id not in loads]
+            body.supports = [x for x in body.supports if x.id not in supports]
+            body.ref_models = [x for x in body.ref_models if x.id not in refs]
+
+        project = self._edit(project_id, fn)[0]
+        removed = [
+            {"label": r["label"], "id": r.get("ref_id") or r.get("id"), "kind": r["label"][0]}
+            for r in rows
+        ]
+        return {"project": project, "removed": removed}
+
+    def thicken_region(
+        self,
+        project_id: str,
+        labels: str | Sequence[str],
+        extra: float = 0.0,
+        mode: str = "keep_in",
+        run_id: str | None = None,
+        name: str = "",
+    ) -> dict:
+        """Lock result regions (R#) as a passive body: keep_in = forced solid, grown by `extra`
+        (world units, >= 0) and clipped to the design domain; keep_out = forced void (e.g. to
+        remove a member). The region mask is meshed (marching cubes) and added as a reference
+        model, so it survives grid changes (re-voxelized like any reference body)."""
+        if mode not in ("keep_in", "keep_out"):
+            raise ValueError(f"mode must be keep_in or keep_out, got {mode!r}")
+        if not np.isfinite(extra) or extra < 0:
+            raise ValueError(f"extra must be >= 0 (world units), got {extra}")
+        from topop.core.regions import region_keep_in
+
+        model = self.entities(project_id, run_id, anchors=False)
+        rows = model.lookup(labels, {"R"})
+        grid, run = model.run_grid, model.run_id
+        if grid is None or run is None:
+            raise ValueError("no finished run with result regions; run the optimization first")
+        res = self.store.run_result(self.store.get_run(run))
+        if res is None:
+            raise ValueError(f"run {run} has no density result")
+        active = res[2]
+        mask = np.zeros(grid.shape, dtype=bool)
+        for row in rows:
+            mask |= region_keep_in(
+                model.region_objs, int(row["region_id"]), float(extra) / grid.h, active=active
+            )
+        if not mask.any():
+            raise ValueError("the regions cover no element of the design domain")
+        mesh = density_to_mesh(mask.astype(np.float32), grid, 0.5, 0)
+        tag = ent.compress_labels([r["label"] for r in rows]).replace(", ", "+")
+        info = self.store.add_mesh(to_stl_bytes(mesh), f"{tag}-run-{run}.stl")
+        label = name or f"{tag} of run {run}" + (f" +{extra:g}" if extra else "")
+        ref = self.add_ref_model(
+            project_id, RefModel(id="", name=label, mesh_id=info.id, mode=mode)
+        )
+        project = self.store.get_project(project_id)
+        index = next(i for i, r in enumerate(project.ref_models) if r.id == ref.id)
+        n = int(mask.sum())
+        notes = []
+        if 0 < extra < grid.h:
+            notes.append(
+                f"extra {extra:g} is less than one voxel (h = {grid.h:g}): the region was not "
+                "grown; use extra >= h to add a layer"
+            )
+        return {
+            "notes": notes,
+            "ref_model": ref,
+            "body": f"B{index + 2}",
+            "regions": [r["label"] for r in rows],
+            "run_id": run,
+            "mode": mode,
+            "extra": float(extra),
+            "n_voxels": n,
+            "volume": n * grid.h**3,
+            "mesh_id": info.id,
+        }
+
+    def add_zone(
+        self,
+        project_id: str,
+        kind: str,
+        center: Sequence[float],
+        size: Sequence[float],
+        mode: str = "keep_out",
+        axis: Sequence[float] | None = None,
+        name: str = "",
+    ) -> dict:
+        """A box / sphere / cylinder keep_in (forced solid) or keep_out (forced void) zone, added
+        as a reference body (a new B#). World coordinates. box: size = 3 side lengths (axis
+        aligned); sphere: size = [radius]; cylinder: size = [radius, height] along `axis`
+        (default +Y). Stored as a unit primitive (CLAUDE.md conventions) + a transform."""
+        if mode not in ("keep_in", "keep_out"):
+            raise ValueError(f"mode must be keep_in or keep_out, got {mode!r}")
+        c = _finite_vec(center, 3, "center")
+        want = {"box": 3, "sphere": 1, "cylinder": 2}
+        if kind not in want:
+            raise ValueError(f"kind must be box, sphere or cylinder, got {kind!r}")
+        dims = _finite_vec(size, want[kind], "size")
+        if (dims <= 0).any():
+            raise ValueError(f"size must be > 0, got {dims.tolist()}")
+        if axis is not None and kind != "cylinder":
+            raise ValueError("axis applies to cylinders only (boxes are axis aligned)")
+        rot = np.eye(3)
+        if kind == "cylinder" and axis is not None:
+            rot = _rotation_y_to(_finite_vec(axis, 3, "axis"))
+        if kind == "box":
+            scale = dims
+        elif kind == "sphere":
+            scale = np.repeat(dims[0], 3)
+        else:
+            scale = np.array([dims[0], dims[1], dims[0]])
+        m = np.eye(4)
+        m[:3, :3] = rot @ np.diag(scale)
+        m[:3, 3] = c
+        info = self.store.add_mesh(to_stl_bytes(_unit_primitive(kind)), f"unit-{kind}.stl")
+        label = name or f"{mode.replace('_', '-')} {kind}"
+        ref = self.add_ref_model(
+            project_id,
+            RefModel(id="", name=label, mesh_id=info.id, mode=mode, transform=m.T.ravel().tolist()),
+        )
+        project = self.store.get_project(project_id)
+        index = next(i for i, r in enumerate(project.ref_models) if r.id == ref.id)
+        return {"ref_model": ref, "body": f"B{index + 2}", "kind": kind, "mode": mode}
+
+    def selection(self, project_id: str) -> dict:
+        """What the viewer has selected (labels + entity rows; `stale` = labels that vanished)."""
+        return ent.selection_details(self.store, project_id)
+
+    def set_selection(
+        self,
+        project_id: str,
+        labels: str | Sequence[str],
+        run_id: str | None = None,
+        source: str = "viewer",
+    ) -> dict:
+        ent.write_selection(self.store, project_id, labels, run_id, source)
+        return self.selection(project_id)
+
+    def viewer_state(
+        self, project_id: str, run_id: str | None = None, max_bytes: int = ent.DEFAULT_MAX_BYTES
+    ) -> dict:
+        return ent.viewer_state(self.store, project_id, run_id, max_bytes)
+
+    def run_progress(self, run_id: str, max_cells: int = ent.DEFAULT_PREVIEW_CELLS) -> dict:
+        return ent.run_progress(self.store, run_id, max_cells)
+
     # ---- case files ---------------------------------------------------------------------------
 
     def load_case(self, path: str | os.PathLike) -> Project:
@@ -898,3 +1063,34 @@ __all__ = [
     "parse_selection",
     "pretty_json",
 ]
+
+
+def _finite_vec(v: Sequence[float], n: int, what: str) -> np.ndarray:
+    a = np.asarray(v, dtype=float).ravel()
+    if a.shape != (n,) or not np.isfinite(a).all():
+        raise ValueError(f"{what} must be {n} finite numbers, got {list(v)!r}")
+    return a
+
+
+def _rotation_y_to(axis: np.ndarray) -> np.ndarray:
+    """Rotation taking +Y to `axis` (Rodrigues)."""
+    n = float(np.linalg.norm(axis))
+    if n == 0:
+        raise ValueError("axis must not be zero")
+    a, y = axis / n, np.array([0.0, 1.0, 0.0])
+    v, c = np.cross(y, a), float(y @ a)
+    if c < -1 + 1e-12:  # -Y: half turn about X
+        return np.diag([1.0, -1.0, -1.0])
+    k = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + k + k @ k / (1 + c)
+
+
+def _unit_primitive(kind: str) -> trimesh.Trimesh:
+    """Unit box (side 1, centred), sphere (radius 1), cylinder (radius 1, height 1, axis Y)."""
+    if kind == "box":
+        return trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    if kind == "sphere":
+        return trimesh.creation.icosphere(subdivisions=3, radius=1.0)
+    cyl = trimesh.creation.cylinder(radius=1.0, height=1.0, sections=48)  # axis Z
+    cyl.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    return cyl

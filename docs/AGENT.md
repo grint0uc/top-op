@@ -1,10 +1,15 @@
-# Driving top-op from a Claude session
+# Driving top-op as an AI agent
 
-Everything the GUI does is reachable headless: through the MCP server (`topop mcp`, interactive) or
-the CLI (`topop describe`, `topop run`, `topop struts`, scripted). Both sit on `topop/agent.py` (`Session`) and share
-`TOPOP_DATA_DIR` (default `~/.cache/topop`) with `topop serve`, so a run made here can be opened in the GUI.
+top-op is used through its MCP server (`topop mcp`, stdio): the agent does every step with tools,
+and the user steers by pointing at numbered entities in an inline viewer (an MCP App) or by naming
+them. The CLI (`topop describe`, `topop run`, `topop struts`) is the scripted equivalent. Both sit
+on `topop/agent.py` (`Session`) and share `TOPOP_DATA_DIR` (default `~/.cache/topop`) with
+`topop serve`, which also serves the standalone viewer.
 
 ## Setup
+
+Install paths for users (Claude Desktop extension, Claude Code plugin, uvx for other clients) are in
+the [README](../README.md#install). For development, from a clone:
 
 ```
 claude mcp add top-op -- uv run --directory /path/to/top-op topop mcp
@@ -12,28 +17,95 @@ claude mcp add top-op -- uv run --directory /path/to/top-op topop mcp
 
 After `uv tool install "git+https://github.com/grint0uc/top-op"` (or pipx), `claude mcp add top-op -- topop mcp` is enough.
 Equivalent `.mcp.json` entry: `{"mcpServers": {"top-op": {"command": "uv", "args": ["run", "--directory", "/path/to/top-op", "topop", "mcp"]}}}`.
-Optional `"env": {"TOPOP_DATA_DIR": "/some/dir"}` keeps projects somewhere else. A running `topop serve` on the
-same data dir picks up projects and finished runs made here (and the other way round) without a restart.
+Environment: `TOPOP_DATA_DIR` (projects elsewhere), `TOPOP_LICENSE_KEY` (commercial key),
+`TOPOP_PORT` (the port `topop serve` uses, for the standalone-viewer links `show_model` prints;
+default 8000). A running `topop serve` on the same data dir picks up projects, finished runs and
+the viewer selection made here (and the other way round) without a restart. With the Claude Code
+plugin, tool names are prefixed `mcp__plugin_top-op_top-op__`.
 
-## The loop: describe, select, run, look
+The server has 42 tools: 39 for the model and 3 viewer-only tools (below). The server instructions
+(`INSTRUCTIONS` in `topop/mcp_server.py`) and the plugin's skill
+(`plugin/skills/topology-optimization/SKILL.md`) give the model the workflow.
 
-1. `load_mesh(path)` gives a `mesh_id`; `describe_mesh(mesh_id)` prints the bbox and a facet table
-   (id, area, kind, normal or axis+radius, centroid, bbox of every face group, largest first). `preview_mesh` is the picture.
-   That table is in the mesh file's own coordinates (`"frame": "mesh"`). Once the project gives the mesh a
-   `design_transform`, use `describe_mesh(mesh_id, project_id=...)` (`"frame": "world"`; `mesh_id` may also be
-   `"design"` or `"ref:<id>"`): the same facet ids with normals, centroids, bboxes, axes and radii in world space.
-2. `create_project(name, design_mesh_id, elements_along_longest=30..40)`, then `add_support` and `add_load`
-   with selections (below). Each call returns how many grid nodes the selection resolved to: 0 means it missed.
-3. `voxel_stats(project_id)`: grid size, `n_active`, memory/time estimate, warnings, node counts per load/support.
-4. `run(project_id, max_iter=5)` as a smoke test, then the real run. Compliance should fall and flatten, volume
-   should sit at `volfrac`, `change` should drop below `tol` (0.01).
-5. `result_preview(run_id)` (orange = result, grey = original). Try `view` `iso`, `+x`, `+y`, `+z`. Adjust
-   (`set_params`, `set_grid`, `add_ref_model`, move a load), `run` again, then `export_stl(run_id, path)`.
-   Export paths (`export_stl`, `export_files`, `export_case`) must be **absolute** (the MCP server's working
-   directory is not yours) and end in `.stl` / `.json`; an existing file is only replaced with `overwrite=true`.
+## Numbered entities
 
-CLI equivalent: `topop describe part.stl --png part.png`, write a case file, `topop run case.json --out out/`
-(writes `result.stl`, `result.png`, `result.vti`, `density.npz`, `run.json`; `run.json` re-runs with `topop run`).
+| label | entity | numbering |
+|---|---|---|
+| `S1, S2, ...` | surfaces of the design mesh (`plane`, `cylinder`, `sphere`, `other`) | `S<n>` = facet id `n-1` of `describe_mesh` at the default 5 degrees: ranked by area, largest first, identical for the same mesh in every session. STEP: the B-rep faces in `describe_mesh` order |
+| `B1, B2, ...` | bodies: `B1` the design, `B2..` the reference models (`keep_in` / `keep_out`) in project order | positional |
+| `L1, ...` / `F1, ...` | loads / supports in project order | positional: removing one renumbers the ones after it |
+| `R1, R2, ...` | regions of a finished run (`topop/core/regions.py`): `member` (length, thickness), `node` (junction), `blob` | per run: longest member first; the latest finished run unless `run_id` is given |
+
+Label arguments accept lists and ranges, any case: `"S3, s5-S7"`, `"S5-7"`, `["R1-2"]`. An unknown
+label is an error that lists what exists ("unknown label S9: surfaces are S1-S6").
+
+## The loop: show, point, set up, run, discuss
+
+1. `load_mesh(path)` (absolute path; or `open_sample(id)` / `load_case(path)`) gives a `mesh_id`;
+   `create_project(name, design_mesh_id, elements_along_longest=30..40)`.
+2. `show_model(project_id)`: opens the viewer in MCP Apps hosts and returns, as text, every entity
+   (surfaces with kind, area, centroid, normal or radius and axis; bodies; loads; supports;
+   regions), the current selection and the standalone-viewer URL. Show the model before setting up
+   loads and after every change worth seeing.
+3. Ask which surfaces are held and loaded. The user clicks them or names them. `get_selection()`
+   returns the clicked labels with their entity rows, `source` (`viewer` | `ai`) and `stale` labels
+   (removed loads, renumbered regions). Call it whenever the user says "this" or "these".
+4. `add_support(project_id, target="S1")`, `add_load(project_id, target="S3", force=[100,0,0])`
+   (exactly one of `target` or `selection`; raw selections below cover places no surface does).
+   Each returns its label (`F1`, `L1`) and how many grid nodes it resolved to: 0 means it missed.
+   Confirm back by label. `remove_entities(project_id, "L1,F2,B3")` removes by label.
+5. `voxel_stats(project_id)`: grid size, `n_active`, memory/time estimate, warnings, node counts per
+   load/support.
+6. `run(project_id, max_iter=5)` as a smoke test, then the real run (it blocks until done and sends
+   one progress notification per iteration). Compliance should fall and flatten, volume should sit
+   at `volfrac`, `change` should drop below `tol` (0.01).
+7. `show_model(run_id=...)` shows the result coloured by region and lists `R#` with length,
+   thickness and neighbours. `list_entities(project_id, kind="regions", polylines=true)` and
+   `describe_entity(project_id, "R2")` give details; `result_preview(run_id, view=...)` renders PNGs
+   (`iso`, `+x` .. `-z`); `result_stress_summary(run_id)` gives the peak stress and its location.
+8. Adjust and re-run: `set_params`, `set_grid`, `set_material`, `add_ref_model`,
+   `add_zone(project_id, "box"|"sphere"|"cylinder", center, size, mode="keep_out"|"keep_in")` (a
+   primitive keep-out / keep-in zone in world coordinates, a new `B#`), or
+   `thicken_region(project_id, "R2", extra=..., mode="keep_in"|"keep_out")`, which turns result
+   regions into a new reference body `B#` (keep_in: grown by `extra` world units and clipped to the
+   domain; keep_out: forbids material there). `extra` below one voxel `h` does not grow the region
+   (the result says so).
+9. `export_stl(run_id, path, trim=true)` or `export_files(run_id, directory)`. Export paths
+   (`export_stl`, `export_files`, `export_case`) must be **absolute** (the MCP server's working
+   directory is not yours) and end in `.stl` / `.json`; an existing file is only replaced with
+   `overwrite=true`.
+
+Without the inline viewer (Claude Code's terminal and other text-only clients) the same loop works
+from `show_model`'s text; the user can open the standalone viewer at the printed URL after starting
+`topop serve`, and their clicks reach `get_selection` through the shared data dir.
+
+## The viewer (MCP App)
+
+- Resource `ui://topop/viewer.html`, mimeType `text/html;profile=mcp-app`, `_meta.ui.prefersBorder`
+  true, no `csp` and no `domain`. The HTML is `topop/server/viewer/index.html` (one self-contained
+  file, no network requests), read on every request; a placeholder page is served if it is missing.
+- `show_model` carries `_meta.ui.resourceUri` (and the deprecated flat `ui/resourceUri`). Its
+  `structuredContent` is `{project_id, run_id, project_name, counts, selection, standalone,
+  tools}`; the geometry is not in it.
+- Viewer-only tools (`_meta.ui.visibility: ["app"]`; hosts hide them from the model, but a client
+  without MCP Apps lists them): `viewer_state(project_id, run_id?, max_bytes)` (meshes, per-triangle
+  S# / R#, entities, selection, decimated to fit `max_bytes`), `set_selection(project_id, labels)`,
+  `run_progress(run_id, max_cells)` (status plus a coarse density preview). The model never needs
+  them.
+- The viewer pushes the selection to the model with `ui/update-model-context` when the host offers
+  it (never starts a turn) and sends `ui/message` only when the user clicks "Tell Claude".
+- The selection is stored in `<TOPOP_DATA_DIR>/selections/<project_id>.json`, so `topop mcp` and
+  `topop serve` share it.
+- REST mirror (standalone viewer): `GET /api/projects/{id}/entities?run_id=&kind=`,
+  `GET|PUT /api/projects/{id}/selection` (body `{labels, run_id?}`; bad label -> 422),
+  `GET /api/projects/{id}/viewer-state?run_id=&max_bytes=`, `GET /api/runs/{id}/progress`,
+  `GET /viewer?project=<id>&run=<id>`.
+
+## The CLI
+
+`topop describe part.stl --png part.png` (facet table: the same order as S#), write a case file,
+`topop run case.json --out out/` (writes `result.stl`, `result.png`, `result.vti`, `density.npz`,
+`run.json`; `run.json` re-runs with `topop run`).
 Exit codes: 0 done, 1 failed (also when `result.stl` could not be written, e.g. no density above `--threshold`;
 the other files are still written), 2 invalid case, project or flags (`--threshold` must be in (0, 1], `--smooth`
 >= 0; issues printed), 3 out of memory, 130 interrupted. Overrides for the
@@ -43,6 +115,15 @@ table gains `stress_max` (and `constraint` with a limit); the summary names the 
 whether the constraint ended satisfied.
 `export_case` / `load_case` convert between a project and a case file (`examples/*.json`: a `ProjectIn` whose
 meshes are `path`s relative to the file; selections may use `"mesh_id": "design"`).
+
+## Facet tables (`describe_mesh`)
+
+`describe_mesh(mesh_id)` prints the bbox and a facet table (id, the viewer label `S<id+1>` at the
+default angle, area, kind, normal or axis+radius, centroid, bbox of every face group, largest first); `preview_mesh` is the picture. That table is in
+the mesh file's own coordinates (`"frame": "mesh"`). Once the project gives the mesh a
+`design_transform`, use `describe_mesh(mesh_id, project_id=...)` (`"frame": "world"`; `mesh_id` may
+also be `"design"` or `"ref:<id>"`): the same facet ids with normals, centroids, bboxes, axes and
+radii in world space. `list_entities` always reports surfaces in world space.
 
 ## Selections (loads, supports; coordinates in the mesh's own units, world space)
 
@@ -59,10 +140,10 @@ design from `describe_mesh(mesh_id, project_id=...)`.
 | box | `{"kind":"box","min":[..],"max":[..]}` or `{"kind":"box","center":[..],"size":[sx,sy,sz]}` |
 | sphere | `{"kind":"sphere","center":[..],"radius":r}` |
 | cylinder | `{"kind":"cylinder","center":[..],"radius":r,"height":h,"axis":"z"}` axis x, y, z or a vector |
-| faces | `{"kind":"faces","face_ids":[..]}` raw triangle ids, GUI only |
+| faces | `{"kind":"faces","face_ids":[..]}` raw triangle ids; avoid (`describe_entity` lists a surface's triangles) |
 
 `mesh_id` defaults to `"design"` (`"ref:<id>"` names a reference model). Primitives pick the surface grid nodes inside
-them. Canonical primitive form (what is stored, what the GUI writes): `transform` = 16 floats **column-major**
+them. Canonical primitive form (what is stored): `transform` = 16 floats **column-major**
 (three.js `Matrix4.toArray()`, translation in elements 12..14) and `size`; box = unit cube scaled by `size`, sphere radius
 = `size[0]`, cylinder axis = local **Y** with radius `size[0]`, height `size[1]`. Force is the total vector, split over the nodes.
 
@@ -76,7 +157,8 @@ fillets) or `other` (curved, normal 0). A hole is therefore the `cylinder` facet
 units, so a Ø12 hole has `radius` 6; in `examples/bracket.stl` that is facet 8, and the four Ø6 holes have radius 3):
 `{"kind":"facets","facet_ids":[8]}` selects its wall, e.g. as a bolt support or a pin load. Use `axis` and `centroid` to tell
 holes of equal radius apart. `facet_faces(mesh_id, facet_id)` returns the triangle ids of a facet
-(what the GUI highlights; the `faces` selection takes them, but `facets` does the same server-side).
+(the `faces` selection takes them, but `facets` does the same server-side). With a project, `target="S9"` is the same as
+`{"kind":"facets","facet_ids":[8]}`.
 
 ## Design rules: symmetry, stress, overhang (`set_params`)
 

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "top-op",
+  "displayName": "top-op topology optimisation",
+  "version": "0.4.0-dev.0",
+  "description": "3D topology optimisation from the chat: open an STL/STEP part, point at numbered surfaces (S1, S2, ...), let Claude set up loads and supports, optimise on your machine and export STL.",
+  "author": {
+    "name": "grint0uc",
+    "url": "https://github.com/grint0uc"
+  },
+  "homepage": "https://github.com/grint0uc/top-op",
+  "repository": "https://github.com/grint0uc/top-op",
+  "documentationUrl": "https://github.com/grint0uc/top-op#readme",
+  "supportUrl": "https://github.com/grint0uc/top-op/issues",
+  "license": "LicenseRef-PolyForm-Noncommercial-1.0.0",
+  "icon": "./.claude-plugin/icon.png",
+  "keywords": [
+    "topology-optimization",
+    "generative-design",
+    "fea",
+    "simp",
+    "cad",
+    "stl",
+    "step",
+    "3d-printing",
+    "mcp"
+  ],
+  "network": {
+    "hosts": [
+      "github.com",
+      "codeload.github.com",
+      "release-assets.githubusercontent.com",
+      "pypi.org",
+      "files.pythonhosted.org"
+    ]
+  },
+  "userConfig": {
+    "licence_key": {
+      "type": "string",
+      "title": "Commercial licence key (optional)",
+      "description": "A TOPOP1.… key for commercial use. Leave empty for non-commercial use, or when the key is already stored with `topop license activate`. Nothing is blocked without a key.",
+      "required": false,
+      "sensitive": true,
+      "default": ""
+    }
+  }
+}

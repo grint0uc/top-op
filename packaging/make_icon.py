@@ -1,6 +1,8 @@
-"""Draw the app icon (packaging/icon.svg is the same design) into icon.png / .ico / .icns.
+"""Draw the icon (packaging/icon.svg is the same design) for the extension bundle and the plugin.
 
 uv run python packaging/make_icon.py   (needs only Pillow, which matplotlib already pulls in)
+Writes packaging/mcpb/icon.png (Claude Desktop extension) and plugin/.claude-plugin/icon.png
+(Claude Code plugin), both 512x512 PNG: the size both directories ask for.
 """
 
 from __future__ import annotations
@@ -10,6 +12,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
+OUT = [HERE / "mcpb" / "icon.png", HERE.parent / "plugin" / ".claude-plugin" / "icon.png"]
+OUT_SIZE = 512
 SIZE = 1024
 BG = (22, 33, 62, 255)
 STRUT = (245, 166, 35, 255)
@@ -49,12 +53,11 @@ def draw(size: int = SIZE) -> Image.Image:
 
 
 def main() -> None:
-    big = draw(SIZE)
-    big.save(HERE / "icon.png")
-    big.save(HERE / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64),
-                                       (128, 128), (256, 256)])  # fmt: skip
-    big.save(HERE / "icon.icns")
-    print("wrote", ", ".join(f"icon.{e}" for e in ("png", "ico", "icns")))
+    img = draw(OUT_SIZE)
+    for path in OUT:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(path, optimize=True)
+        print("wrote", path.relative_to(HERE.parent))
 
 
 if __name__ == "__main__":

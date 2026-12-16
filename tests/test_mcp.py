@@ -23,7 +23,9 @@ EXPECTED_TOOLS = {
     "set_params", "set_grid", "set_material", "add_load", "add_support", "add_ref_model",
     "remove_load", "remove_support", "remove_ref_model", "voxel_stats", "resolve_selection", "run",
     "get_run", "cancel_run", "result_preview", "export_stl", "export_files", "export_case",
-    "load_case", "facet_faces", "result_stress_summary",
+    "load_case", "facet_faces", "result_stress_summary", "show_model", "list_entities",
+    "describe_entity", "get_selection", "thicken_region", "remove_entities", "viewer_state",
+    "set_selection", "run_progress", "add_zone",
 }  # fmt: skip
 SUPPORT = {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}
 TIP = {"kind": "normal", "direction": [0, 0, 1], "within": [[48, -4, 16], [64, 24, 24]]}

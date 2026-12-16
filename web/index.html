@@ -3,12 +3,58 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>top-op</title>
-    <meta name="description" content="top-op: topology optimization for your own parts" />
+    <meta name="color-scheme" content="light dark" />
+    <title>top-op viewer</title>
+    <meta name="description" content="top-op: numbered model viewer shared between you and your AI assistant" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect x='2' y='2' width='20' height='20' rx='4' fill='%230a66d8'/><path d='M6 18 12 6l6 12' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round' stroke-linecap='round'/><path d='M8.7 13h6.6' stroke='%23fff' stroke-width='1.8' stroke-linecap='round'/></svg>" />
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <div id="app" class="app" data-state="loading" data-testid="viewer">
+      <header class="bar">
+        <h1 class="title"><strong>top-op</strong> <span id="title" class="sub"></span></h1>
+        <span class="grp" role="group" aria-label="Camera">
+          <button type="button" data-view="iso" title="Isometric view">Iso</button>
+          <button type="button" data-view="top" title="View from the top">Top</button>
+          <button type="button" data-view="front" title="View from the front">Front</button>
+          <button type="button" id="b-fit" title="Fit everything in view">Fit</button>
+        </span>
+        <span class="grp" role="group" aria-label="Show">
+          <button type="button" id="t-labels" aria-pressed="true" title="Show number labels">Labels</button>
+          <button type="button" id="t-ghost" aria-pressed="false" title="See through the design part">Ghost</button>
+          <button type="button" id="t-result" aria-pressed="false" hidden title="Show the optimized result (R# regions)">Result</button>
+          <button type="button" id="t-density" aria-pressed="false" hidden title="Show the density field as voxels">Density</button>
+        </span>
+        <span class="grp end" role="group" aria-label="Model">
+          <button type="button" id="b-refresh" class="icon" aria-label="Reload the model" title="Reload the model">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" id="b-list" aria-pressed="false" aria-controls="list" title="List of numbered entities">List</button>
+          <button type="button" id="b-full" hidden title="Expand the viewer">Expand</button>
+        </span>
+      </header>
+      <main class="stage">
+        <div class="view" id="view">
+          <canvas id="canvas" role="img" aria-label="3D view of the model; numbered entities are listed in the entity list"></canvas>
+          <div id="labels" class="labels" aria-hidden="true"></div>
+          <div id="tip" class="tip" role="tooltip" hidden></div>
+          <div id="notice" class="notice" role="status" hidden></div>
+          <div id="progress" class="progress" role="status" hidden></div>
+          <div id="density" class="slider" hidden>
+            <label for="thr">Density &ge; <output id="thr-out" for="thr">0.50</output></label>
+            <input type="range" id="thr" min="0.05" max="0.95" step="0.05" value="0.5" />
+          </div>
+        </div>
+        <nav id="list" class="list" aria-label="Numbered entities" hidden></nav>
+      </main>
+      <footer class="sel">
+        <span class="sel-title" id="sel-title">Selected</span>
+        <ul id="chips" class="chips" aria-labelledby="sel-title"></ul>
+        <span id="sel-empty" class="hint">Click a surface, or a number, to point at it.</span>
+        <button type="button" id="b-clear" hidden>Clear</button>
+        <button type="button" id="b-tell" class="primary" hidden>Tell Claude</button>
+        <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

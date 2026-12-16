@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "top-op": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/grint0uc/top-op@main", "topop", "mcp"],
+      "env": {
+        "TOPOP_LICENSE_KEY": "${user_config.licence_key}"
+      }
+    }
+  }
+}
