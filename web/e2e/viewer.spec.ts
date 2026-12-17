@@ -14,7 +14,7 @@ test('/ redirects to the viewer, which opens the newest project', async ({ page,
   await page.goto('/');
   await expect(page).toHaveURL(/\/viewer$/);
   await waitReady(page);
-  await expect(page.locator('#title')).toHaveText(/^· \S/);
+  await expect(page.locator('#title')).toHaveText(/^\S/);
   expect(await page.evaluate(() => window.__topopViewer!.state!.project_id)).toMatch(/^[0-9a-f]+$/);
 });
 
@@ -30,15 +30,30 @@ test('numbered entities: labels, list, bodies, loads and supports', async ({ pag
   // the list (open at this width) has every kind the project has
   const list = page.getByRole('navigation', { name: 'Numbered entities' });
   await expect(list.getByRole('heading', { name: /^Surfaces \(\d+\)$/ })).toBeVisible();
-  await expect(list.getByRole('button', { name: /^B2 keep-out zone/ })).toBeVisible();
+  await expect(list.getByRole('button', { name: /^B2 Keep-out zone/ })).toBeVisible();
   await expect(list.getByRole('button', { name: /^L1 / })).toBeVisible();
-  await expect(list.getByRole('button', { name: /^F1 fixed/ })).toBeVisible();
+  await expect(list.getByRole('button', { name: /^F1 Fixed/ })).toBeVisible();
+  // a feature tree on the left: Parts > B1 + Surfaces, collapsible
+  expect((await list.boundingBox())!.x).toBeLessThan((await page.locator('#view').boundingBox())!.x);
+  await expect(list.getByRole('heading', { name: 'Parts (1)' })).toBeVisible();
+  const surfaces = list.getByRole('button', { name: /^Surfaces \(\d+\)$/ });
+  await surfaces.click();
+  await expect(surfaces).toHaveAttribute('aria-expanded', 'false');
+  await expect(list.getByRole('button', { name: /^S1 / })).toBeHidden();
+  await surfaces.click();
+  await expect(list.getByRole('button', { name: /^S1 / })).toBeVisible();
+  // reference tags sit beside their anchor on a leader line, not on top of it
+  await expect(page.locator('#labels .ld[data-label="L1"]')).toBeVisible();
+  const tag = (await page.locator('.lbl[data-label="L1"]').boundingBox())!;
+  const l1 = await anchorPoint(page, 'L1');
+  const covers = l1.x >= tag.x && l1.x <= tag.x + tag.width && l1.y >= tag.y && l1.y <= tag.y + tag.height;
+  expect(covers).toBe(false);
   // hover shows a tooltip with the entity's description
   await page.getByRole('button', { name: 'Labels' }).click(); // labels off: the anchor point is the canvas itself
   const s2 = await anchorPoint(page, 'S2');
   await page.mouse.move(s2.x, s2.y);
   await expect(page.getByRole('tooltip')).toContainText('S2');
-  await expect(page.getByRole('tooltip')).toContainText('plane surface');
+  await expect(page.getByRole('tooltip')).toContainText('Plane · area');
 });
 
 test('clicking selects: canvas pick, shift-add, chips, clear; the server has the selection', async ({ page, request }) => {
@@ -96,6 +111,11 @@ test('keyboard: Tab through the entity list, Enter toggles, the change is announ
   await expect.poll(() => serverSelection(request, p.id)).toEqual(['S3', 'S4']);
   await page.keyboard.press('Escape');
   await expect(page.locator('#chips .chip')).toHaveCount(0);
+  // arrow keys walk the tree; Left on a row goes to its group heading
+  await page.keyboard.press('ArrowUp');
+  await expect(s3).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.getByRole('button', { name: /^Surfaces \(\d+\)$/ })).toBeFocused();
 });
 
 test('a selection made by the AI (show_model select=...) shows up', async ({ page, request }) => {
@@ -159,6 +179,12 @@ for (const scheme of ['light', 'dark'] as const) {
     const axe = await new AxeBuilder({ page }).analyze();
     expect(axe.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
     expect(await contrastIssues(page)).toEqual([]);
+    // flat CAD tags: no shadow, no pill radius
+    expect(
+      await page.evaluate(() =>
+        [...document.querySelectorAll('.lbl')].every((e) => getComputedStyle(e).boxShadow === 'none' && parseFloat(getComputedStyle(e).borderTopLeftRadius) <= 3),
+      ),
+    ).toBe(true);
   });
 }
 
@@ -170,6 +196,17 @@ test('compact size (600 x 450): list becomes a drawer, nothing overflows', async
   await expect(page.getByRole('navigation', { name: 'Numbered entities' })).toBeHidden();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
+  // a live run fills the status bar (selection, density slider, run text): it still fits
+  await page.locator('.lbl[data-label="L1"]').click();
+  const footerOverflow = await page.evaluate(() => {
+    document.getElementById('density')!.hidden = false;
+    const pr = document.getElementById('progress')!;
+    pr.hidden = false;
+    pr.textContent = 'Optimizing 40/100 · C 1234';
+    const f = document.querySelector('footer')!;
+    return f.scrollWidth > f.clientWidth;
+  });
+  expect(footerOverflow).toBe(false);
   await page.getByRole('button', { name: 'List' }).click();
   await expect(page.getByRole('navigation', { name: 'Numbered entities' })).toBeVisible();
   expect((await visibleLabels(page)).length).toBeGreaterThan(2);

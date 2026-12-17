@@ -3,6 +3,7 @@ import * as THREE from 'three';
 
 export interface Palette {
   accent: number;
+  pickLine: number;
   hover: number;
   base: number;
   edge: number;
@@ -19,6 +20,7 @@ export interface Palette {
 // green keep-in, black keep-out. Red is also the UI accent (styles.css).
 export const PALETTE: Palette = {
   accent: 0xffc700, // picked = yellow
+  pickLine: 0xb38b00, // its outline: dark yellow (styles.css --pick-line)
   hover: 0xffe266,
   base: 0xbcdcf7, // the part: light blue
   edge: 0x2b3a4a,
@@ -41,11 +43,14 @@ export function surfaceColor(n: number, out = new THREE.Color()): THREE.Color {
   return out.setHSL(206 / 360, 0.8, 0.86 + dl, THREE.SRGBColorSpace);
 }
 
-/** Result regions: blue-to-violet hues only (no green, yellow or red, which mean something else). */
+/** Result regions: muted steel blues in three lightness steps (yellow, red, green, black and the dark support blue
+ *  mean something else). Neighbours differ mostly in lightness; the tags and the tree name them. */
+const REGION_L = [0.5, 0.63, 0.76];
+
 export function regionColor(n: number, out = new THREE.Color()): THREE.Color {
   if (n <= 0) return out.set(PALETTE.resultBase);
-  const h = (200 + ((n * GOLDEN) % 1) * 120) / 360;
-  return out.setHSL(h, 0.55, n % 2 ? 0.5 : 0.64, THREE.SRGBColorSpace);
+  const h = (200 + ((n * GOLDEN) % 1) * 16) / 360;
+  return out.setHSL(h, 0.22, REGION_L[n % 3]!, THREE.SRGBColorSpace);
 }
 
 export function mix(a: THREE.Color, hex: number, t: number): THREE.Color {

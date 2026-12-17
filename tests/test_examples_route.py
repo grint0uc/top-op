@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,7 +21,7 @@ def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize(
-    "name", ["bracket.stl", "cantilever.stl", "bracket.json", "cantilever.json"]
+    "name", ["bracket.stl", "bracket_base.stl", "cantilever.stl", "bracket.json", "cantilever.json"]
 )
 def test_samples_are_copies_of_examples(examples_dir: Path, name: str):
     assert (SAMPLES_DIR / name).read_bytes() == (examples_dir / name).read_bytes()
@@ -33,7 +34,7 @@ def test_list(api: TestClient):
     assert [r["id"] for r in rows] == [s.id for s in SAMPLES] == ["bracket", "cantilever", "beam"]
     bracket = rows[0]
     assert bracket["title"] == "L-bracket"
-    assert (bracket["n_loads"], bracket["n_supports"], bracket["n_ref_models"]) == (1, 1, 1)
+    assert (bracket["n_loads"], bracket["n_supports"], bracket["n_ref_models"]) == (1, 1, 3)
     assert all(r["n_loads"] >= 1 and r["n_supports"] >= 1 and r["description"] for r in rows)
 
 
@@ -86,3 +87,23 @@ def test_sample_runs(api: TestClient):
         time.sleep(0.1)
     assert info["status"] == "done", info.get("error")
     assert len(info["history"]) == 3
+
+
+def test_bracket_keeps_its_loaded_and_fixed_faces_solid(tmp_path: Path):
+    from topop.agent import Session
+    from topop.core.voxelize import node_element_count
+    from topop.server.build import resolve_project_selections
+    from topop.server.schemas import ProjectIn
+
+    session = Session(tmp_path)
+    body = ProjectIn.model_validate_json((SAMPLES_DIR / "bracket.json").read_text())
+    pid = session.create_project(session._materialize(body, SAMPLES_DIR)).id
+    project, domain = session._domain(pid)
+    loads, supports, warnings, errors = resolve_project_selections(project, domain)
+    assert not warnings and not errors
+    kept = node_element_count(domain.passive == 1).ravel() > 0
+    for nodes in [*loads, *supports]:
+        assert len(nodes) and kept[nodes].all()
+    # the base skin keeps the bolt holes and the keep-out slot open
+    bottom = int(np.argmax((domain.passive == 1).any(axis=(0, 1))))
+    assert (domain.active[:, :, bottom] == domain.active[:, :, bottom + 1]).all()

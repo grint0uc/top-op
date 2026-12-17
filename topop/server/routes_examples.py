@@ -33,7 +33,7 @@ SAMPLES: tuple[_Sample, ...] = (
         "bracket",
         "L-bracket",
         "Wall bracket bolted down by its plate and pushed sideways at the top of the wall; "
-        "a cable slot through the plate is kept free.",
+        "a cable slot through the plate is kept free, the fixed and loaded faces are kept solid.",
         "bracket.json",
     ),
     _Sample(

@@ -3,53 +3,59 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <title>top-op viewer</title>
-    <meta name="description" content="top-op: numbered model viewer shared between you and your AI assistant" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect x='2' y='2' width='20' height='20' rx='4' fill='%230a66d8'/><path d='M6 18 12 6l6 12' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round' stroke-linecap='round'/><path d='M8.7 13h6.6' stroke='%23fff' stroke-width='1.8' stroke-linecap='round'/></svg>" />
+    <meta name="color-scheme" content="light" />
+    <title>top-op</title>
+    <meta name="description" content="top-op model viewer" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M1.5 13h13M1.5 13L5 6.5h6l3.5 6.5M5 6.5 8 13l3-6.5' fill='none' stroke='%23e0201b' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
   </head>
   <body>
     <div id="app" class="app" data-state="loading" data-testid="viewer">
       <header class="bar">
-        <h1 class="title"><strong>top-op</strong> <span id="title" class="sub"></span></h1>
-        <span class="grp" role="group" aria-label="Camera">
-          <button type="button" data-view="iso" title="Isometric view">Iso</button>
-          <button type="button" data-view="top" title="View from the top">Top</button>
-          <button type="button" data-view="front" title="View from the front">Front</button>
-          <button type="button" id="b-fit" title="Fit everything in view">Fit</button>
+        <button type="button" id="b-list" class="tb" aria-pressed="false" aria-controls="list" aria-label="List" title="Feature tree" data-icon="list"></button>
+        <h1 class="doc"><span class="brand"><svg class="mark" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M1.5 13h13M1.5 13L5 6.5h6l3.5 6.5M5 6.5 8 13l3-6.5" fill="none" stroke="#e0201b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg><span class="brand-t">top-op</span></span><span id="title" class="doc-name"></span></h1>
+        <span class="sep" aria-hidden="true"></span>
+        <span class="grp" role="group" aria-label="View">
+          <button type="button" class="tb" data-view="iso" aria-label="Isometric view" title="Isometric" data-icon="iso"></button>
+          <button type="button" class="tb" data-view="top" aria-label="Top view" title="Top" data-icon="top"></button>
+          <button type="button" class="tb" data-view="front" aria-label="Front view" title="Front" data-icon="front"></button>
+          <button type="button" class="tb" data-view="right" aria-label="Right view" title="Right" data-icon="right"></button>
+          <button type="button" class="tb" id="b-fit" aria-label="Fit" title="Zoom to fit" data-icon="fit"></button>
         </span>
-        <span class="grp" role="group" aria-label="Show">
-          <button type="button" id="t-labels" aria-pressed="true" title="Show number labels">Labels</button>
-          <button type="button" id="t-ghost" aria-pressed="false" title="See through the design part">Ghost</button>
-          <button type="button" id="t-result" aria-pressed="false" hidden title="Show the optimized result (R# regions)">Result</button>
-          <button type="button" id="t-density" aria-pressed="false" hidden title="Show the density field as voxels">Density</button>
+        <span class="sep" aria-hidden="true"></span>
+        <span class="grp" role="group" aria-label="Display">
+          <button type="button" class="tb" id="t-labels" aria-pressed="true" aria-label="Labels" title="Reference tags" data-icon="labels"></button>
+          <button type="button" class="tb" id="t-ghost" aria-pressed="false" aria-label="Ghost" title="Translucent part" data-icon="ghost"></button>
+          <button type="button" class="tb" id="t-result" aria-pressed="false" aria-label="Result" title="Result regions (R#)" hidden data-icon="result"></button>
+          <button type="button" class="tb" id="t-density" aria-pressed="false" aria-label="Density" title="Density voxels" hidden data-icon="density"></button>
         </span>
-        <span class="grp end" role="group" aria-label="Model">
-          <button type="button" id="b-refresh" class="icon" aria-label="Reload the model" title="Reload the model">
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          </button>
-          <button type="button" id="b-list" aria-pressed="false" aria-controls="list" title="List of numbered entities">List</button>
-        </span>
+        <span class="grow"></span>
+        <button type="button" id="b-refresh" class="tb" aria-label="Reload the model" title="Reload" data-icon="refresh"></button>
       </header>
+      <div id="runbar" class="runbar" aria-hidden="true" hidden><i></i></div>
       <main class="stage">
+        <nav id="list" class="tree" aria-label="Numbered entities" hidden></nav>
         <div class="view" id="view">
-          <canvas id="canvas" role="img" aria-label="3D view of the model; numbered entities are listed in the entity list"></canvas>
+          <canvas id="canvas" role="img" aria-label="3D view of the model. Entities are listed in the feature tree."></canvas>
           <div id="labels" class="labels" aria-hidden="true"></div>
+          <svg id="triad" class="triad" viewBox="-28 -28 56 56" aria-hidden="true"></svg>
           <div id="tip" class="tip" role="tooltip" hidden></div>
           <div id="notice" class="notice" role="status" hidden></div>
-          <div id="progress" class="progress" role="status" hidden></div>
-          <div id="density" class="slider" hidden>
-            <label for="thr">Density &ge; <output id="thr-out" for="thr">0.50</output></label>
-            <input type="range" id="thr" min="0.05" max="0.95" step="0.05" value="0.5" />
-          </div>
         </div>
-        <nav id="list" class="list" aria-label="Numbered entities" hidden></nav>
       </main>
       <footer class="sel">
-        <span class="sel-title" id="sel-title">Selected</span>
-        <ul id="chips" class="chips" aria-labelledby="sel-title"></ul>
-        <span id="sel-empty" class="hint">Click a surface, or a number, to point at it.</span>
-        <button type="button" id="b-clear" hidden>Clear</button>
+        <span class="sel-title" id="sel-title">Selection</span>
+        <div id="field" class="field">
+          <ul id="chips" class="chips" aria-labelledby="sel-title"></ul>
+          <span id="sel-empty" class="none">None</span>
+        </div>
+        <button type="button" id="b-clear" class="link" hidden>Clear</button>
+        <span class="grow"></span>
+        <div id="density" class="slider" hidden>
+          <label for="thr">Density &ge; <output id="thr-out" for="thr">0.50</output></label>
+          <input type="range" id="thr" min="0.05" max="0.95" step="0.05" value="0.5" />
+        </div>
+        <span id="progress" class="progress" role="status" hidden></span>
+        <span id="measure" class="measure"></span>
         <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       </footer>
     </div>

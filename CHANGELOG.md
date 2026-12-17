@@ -7,6 +7,8 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+- L-bracket sample: the fixed plate bottom (2.5 mm skin, `bracket_base.stl`, bolt holes kept open) and the loaded wall patch are keep-in zones (B3, B4), so the result always keeps material where it is held and pushed. With a result shown, keep-in zones draw as outlines only.
+- Viewer restyled as a CAD Part Studio: icon toolbar, feature tree on the left (Parts > Surfaces, Bodies, Loads, Supports, Regions; foldable, arrow keys), S#/L#/F#/R# tags beside their entity on leader lines, a selection field and measurements in the status bar, flat load/support glyphs, desaturated blue result regions, an X/Y/Z triad.
 - Viewer colours: white page, light-blue part, red loads, dark-blue supports (load/support surfaces are painted), yellow picks, green keep-in, black keep-out; red UI accent; one light theme, no gradients.
 - The viewer now opens in your browser (started by `show_model`) instead of inline in the chat.
 - Removed the MCP Apps plumbing: the `ui://topop/viewer.html` resource, the viewer-only tools

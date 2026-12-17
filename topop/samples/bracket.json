@@ -8,6 +8,19 @@
       "path": "cantilever.stl",
       "mode": "keep_out",
       "transform": [0.25, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 22, 25, -5, 1]
+    },
+    {
+      "id": "base_skin",
+      "name": "fixed plate bottom, 2.5 mm skin (keep in)",
+      "path": "bracket_base.stl",
+      "mode": "keep_in"
+    },
+    {
+      "id": "load_pad",
+      "name": "loaded wall face, 2.5 mm pad (keep in)",
+      "path": "cantilever.stl",
+      "mode": "keep_in",
+      "transform": [0.041666666666666664, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0.8, 0, 0, 0, 44, 1]
     }
   ],
   "grid": {"elements_along_longest": 40},

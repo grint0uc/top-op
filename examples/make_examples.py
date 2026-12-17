@@ -1,4 +1,8 @@
-"""Generate examples/cantilever.stl, bracket.stl and bracket.step (units: mm, min corner at origin).
+"""Generate examples/cantilever.stl, bracket.stl, bracket_base.stl and bracket.step (units: mm, min
+corner at origin).
+
+bracket_base.stl is the bottom 2.5 mm of the bracket plate, bolt holes included: the sample keeps it
+solid so the fixed face always stays material.
 
 bracket.step is the same part as bracket.stl plus a 3 mm fillet on the inner plate-wall edge; it
 needs cadquery (`uv sync --extra examples`) and is skipped without it.
@@ -62,6 +66,12 @@ def make_bracket() -> trimesh.Trimesh:
     return trimesh.boolean.difference([body, *cutters], engine="manifold")
 
 
+def make_bracket_base() -> trimesh.Trimesh:
+    return trimesh.boolean.intersection(
+        [make_bracket(), box((80, 60, 2.5), (0, 0, 0))], engine="manifold"
+    )
+
+
 def make_bracket_step() -> cq.Workplane:
     plate = cq.Workplane("XY").box(80, 60, 10, centered=False)
     wall = cq.Workplane("XY").box(10, 60, 60, centered=False)
@@ -99,6 +109,7 @@ def write(mesh: trimesh.Trimesh, name: str) -> None:
 if __name__ == "__main__":
     write(make_cantilever(), "cantilever.stl")
     write(make_bracket(), "bracket.stl")
+    write(make_bracket_base(), "bracket_base.stl")
     if cq is None:
         print("bracket.step skipped: cadquery is not installed (uv sync --extra examples)")
     else:
