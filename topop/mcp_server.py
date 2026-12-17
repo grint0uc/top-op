@@ -15,10 +15,8 @@ from typing import Any, Literal
 
 import anyio
 import anyio.to_thread
-from mcp.server.apps import APP_MIME_TYPE, Apps
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.resources import FunctionResource
 from mcp_types import CallToolResult, TextContent
 from pydantic import ValidationError
 
@@ -42,14 +40,7 @@ from topop.server.schemas import (
     SupportSpec,
     SymmetrySpec,
 )
-from topop.server.ui_resource import (
-    VIEWER_URI,
-    open_standalone,
-    resource_meta,
-    standalone_hint,
-    tool_meta,
-    viewer_html,
-)
+from topop.server.ui_resource import open_standalone, standalone_hint
 
 INSTRUCTIONS = """\
 top-op: 3D topology optimization (voxel SIMP compliance minimisation). You do all the work through
@@ -277,27 +268,9 @@ def create_server(session: Session | None = None) -> MCPServer:
     """The MCP server; one `Session` (default store, `TOPOP_DATA_DIR` respected) per process."""
     session = session or Session()
 
-    def _viewer_read() -> str:
-        page = viewer_html()
-        _log(f"resources/read {VIEWER_URI} ({len(page)} chars)")
-        return page
+    server = MCPServer("top-op", instructions=INSTRUCTIONS)
 
-    apps = Apps()  # MCP Apps (io.modelcontextprotocol/ui): the inline viewer resource
-    apps.add_resource(
-        FunctionResource(
-            uri=VIEWER_URI,
-            name="top-op viewer",
-            title="top-op model viewer",
-            description="Numbered surfaces, bodies, loads, supports and result regions (S#, B#, "
-            "L#, F#, R#) of a top-op project; click to select.",
-            mime_type=APP_MIME_TYPE,
-            meta=resource_meta(),
-            fn=_viewer_read,  # read on every request: a rebuilt viewer shows up without a restart
-        )
-    )
-    server = MCPServer("top-op", instructions=INSTRUCTIONS, extensions=[apps])
-
-    def tool(extra: str = "", meta: dict | None = None):
+    def tool(extra: str = ""):
         def deco(fn: Callable) -> Callable:
             doc = inspect.cleandoc(fn.__doc__ or "")
             server.add_tool(
@@ -305,7 +278,6 @@ def create_server(session: Session | None = None) -> MCPServer:
                 name=fn.__name__,
                 description=f"{doc}\n\n{extra}" if extra else doc,
                 structured_output=False,
-                meta=meta,
             )
             return fn
 
@@ -891,13 +863,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         project summary."""
         return _brief(session.load_case(path))
 
-    # ---- numbered entities and the inline viewer ------------------------------------------------
-
-    def _app_result(payload: dict, summary: str) -> CallToolResult:
-        """Viewer-facing result: the payload as structuredContent, a one-line text for the rest."""
-        return CallToolResult(
-            content=[TextContent(type="text", text=summary)], structured_content=payload
-        )
+    # ---- numbered entities and the viewer -------------------------------------------------------
 
     def _project_for(project_id: str | None, run_id: str | None) -> str:
         if project_id:
@@ -950,18 +916,13 @@ def create_server(session: Session | None = None) -> MCPServer:
                          f"{hint['standalone_url']}")  # fmt: skip
         structured = {
             "project_id": pid,
-            # a live run: the viewer shows the part now and follows the run with run_progress
+            # a live run: the viewer shows the part now and follows the run
             "run_id": model.live_run_id or model.run_id,
             "project_name": project.name,
             "counts": model.counts(),
             "selection": labels,
             "standalone": hint,
             "browser": browser,
-            "tools": {
-                "state": "viewer_state",
-                "select": "set_selection",
-                "progress": "run_progress",
-            },
         }
         return CallToolResult(
             content=[TextContent(type="text", text="\n".join(lines))],
@@ -1021,7 +982,7 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def get_selection(project_id: str | None = None) -> dict:
-        """What the user has selected in the viewer (inline or standalone): labels in click order,
+        """What the user has selected in the viewer: labels in click order,
         each with its entity row (geometry, ids), when it was set and by whom (viewer | ai), and
         `stale` labels that no longer exist (a load was removed, a new run renumbered R#). Call it
         whenever the user says "this", "these", "the one I clicked". project_id defaults to the
@@ -1053,40 +1014,6 @@ def create_server(session: Session | None = None) -> MCPServer:
         grid changes. Returns the body label, ref_model, n_voxels and volume; re-run afterwards."""
         out = session.thicken_region(project_id, regions, extra, mode, run_id, name)
         return {**out, "ref_model": _dump(out["ref_model"])}
-
-    # viewer-only tools: called by the inline viewer through the host; hosts hide them from you
-
-    @tool(meta=tool_meta(["app"]))
-    def viewer_state(
-        project_id: str, run_id: str | None = None, max_bytes: int = ent.DEFAULT_MAX_BYTES
-    ) -> CallToolResult:
-        """Viewer only (the model never needs this): everything the viewer draws, in
-        structuredContent: meshes (base64 float32 positions / uint32 indices, per-triangle S# on
-        the design), the result iso-surface with per-triangle R#, entities and selection, at most
-        ~max_bytes (decimated if needed)."""
-        state = session.viewer_state(project_id, run_id, max_bytes)
-        summary = (
-            f"viewer state of project {project_id}: {len(state['meshes'])} meshes, result "
-            f"{'yes' if state['result'] else 'no'}, {state['budget']['bytes']} bytes"
-        )
-        return _app_result(state, summary)
-
-    @tool(meta=tool_meta(["app"]))
-    def set_selection(
-        project_id: str, labels: list[str] | str, run_id: str | None = None
-    ) -> CallToolResult:
-        """Viewer only: replace the selection with these labels ([] clears it). The AI reads it
-        with get_selection."""
-        out = session.set_selection(project_id, labels, run_id, source="viewer")
-        shown = ent.compress_labels(out["labels"]) if out["labels"] else "nothing"
-        return _app_result(out, f"selection of project {project_id}: {shown}")
-
-    @tool(meta=tool_meta(["app"]))
-    def run_progress(run_id: str, max_cells: int = ent.DEFAULT_PREVIEW_CELLS) -> CallToolResult:
-        """Viewer only: status and iteration info of a run plus a coarse density preview (u8,
-        base64) for live updates while it runs."""
-        out = session.run_progress(run_id, max_cells)
-        return _app_result(out, f"run {run_id}: {out['status']}, iteration {out['iteration']}")
 
     # ---- meta -----------------------------------------------------------------------------------
 

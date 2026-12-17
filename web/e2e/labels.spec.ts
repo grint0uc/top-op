@@ -25,7 +25,7 @@ test('toggleLabel: click replaces or deselects, shift adds or removes', () => {
   expect(toggleLabel(['S1', 'S2'], 'S1', true)).toEqual(['S2']);
 });
 
-test('base64 decoding of the little-endian arrays viewer_state sends', () => {
+test('base64 decoding of the little-endian arrays GET viewer-state sends', () => {
   const f = new Float32Array([1.5, -2, 3.25]);
   const u = new Uint32Array([0, 7, 4294967295]);
   const enc = (a: ArrayBufferView) => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64');

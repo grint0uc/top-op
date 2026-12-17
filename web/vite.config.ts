@@ -2,9 +2,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { resolve } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 
-// The viewer ships as ONE self-contained HTML file: MCP Apps hosts load a single ui:// resource and the default
-// host CSP allows inline scripts and styles but no network. Outputs (committed, checked by `make static-check`):
-//   <out>/viewer/index.html   the viewer (MCP App resource ui://topop/viewer.html and GET /viewer)
+// The viewer ships as ONE self-contained HTML file (no asset requests; its only network use is the REST API).
+// Outputs (committed, checked by `make static-check`):
+//   <out>/viewer/index.html   the viewer (GET /viewer)
 //   <out>/static/index.html   what `topop serve` shows at /: a redirect to /viewer
 // <out> is ../topop/server unless TOPOP_BUILD_OUT says otherwise (static-check builds into a temp dir).
 const OUT = resolve(process.env.TOPOP_BUILD_OUT ?? resolve(import.meta.dirname, '../topop/server'));

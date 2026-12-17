@@ -73,7 +73,7 @@ function hatchMaterial(hex: number): THREE.ShaderMaterial {
   });
 }
 
-/** Indexed geometry from a viewer_state mesh part. */
+/** Indexed geometry from a viewer-state mesh part. */
 function indexedGeometry(part: MeshPart): THREE.BufferGeometry {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(b64f32(part.positions), 3));

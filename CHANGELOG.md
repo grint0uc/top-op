@@ -8,6 +8,9 @@ and API format). The release workflow uses the section of the tagged version as 
 ## [Unreleased]
 
 - The viewer now opens in your browser (started by `show_model`) instead of inline in the chat.
+- Removed the MCP Apps plumbing: the `ui://topop/viewer.html` resource, the viewer-only tools
+  `viewer_state`, `set_selection` and `run_progress` (the viewer uses the REST routes), the
+  `@modelcontextprotocol/ext-apps` SDK and the "Tell Claude" button. 39 tools.
 
 top-op is now an AI plugin. An AI assistant does every step through the MCP server, and the user
 points at numbered entities in a small viewer in the browser. The CAD-style workbench GUI of 0.3.0

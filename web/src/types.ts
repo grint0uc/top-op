@@ -1,5 +1,4 @@
-// Payload shapes of the numbered-entity tools (topop/entities.py). The MCP tools (show_model, viewer_state,
-// set_selection, run_progress) and their REST mirror (topop/server/routes_entities.py) return the same JSON.
+// Payload shapes of the numbered-entity REST routes (topop/server/routes_entities.py, built in topop/entities.py).
 
 export type Vec3 = [number, number, number];
 export type BBox = [Vec3, Vec3];
@@ -143,15 +142,11 @@ export interface RunProgress {
   density: DensityPreview | null;
 }
 
-/** structuredContent of the show_model tool. */
-export interface ShowModel {
+/** The project (and run) the viewer shows: from the /viewer URL, or the most recently changed project. */
+export interface ModelRef {
   project_id: string;
   run_id: string | null;
   project_name?: string;
-  counts?: Record<string, number>;
-  selection?: string[];
-  standalone?: { standalone_url: string; serve_running: boolean; how?: string };
-  tools?: { state?: string; select?: string; progress?: string };
 }
 
 export const ACTIVE_RUN = new Set(['queued', 'running']);

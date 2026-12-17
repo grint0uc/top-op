@@ -28,15 +28,15 @@ static-check:
 
 # What .github/workflows/ci.yml runs after the toolchain setup (needs `make install` and the Playwright browser, which
 # `playwright install` provides in CI; never run here): lint (ruff + web typecheck), fast tests on 2 threads,
-# committed-frontend check, both Playwright projects.
+# committed-frontend check, the Playwright suite.
 ci:
 	$(MAKE) lint
 	TOPOP_THREADS=2 $(MAKE) test-fast
 	$(MAKE) static-check
 	$(MAKE) e2e
 
-# One self-contained HTML file, topop/server/viewer/index.html (the MCP App resource ui://topop/viewer.html and
-# `topop serve`'s /viewer), plus topop/server/static/index.html (a redirect from / to /viewer). Both are committed.
+# One self-contained HTML file, topop/server/viewer/index.html (served at /viewer by `topop serve` and by the
+# MCP server's show_model), plus topop/server/static/index.html (a redirect from / to /viewer). Both are committed.
 build:
 	cd web && npm run build
 
@@ -47,7 +47,7 @@ dev:
 	wait
 
 # Playwright against `uv run topop serve` on :8765 with a fresh data dir, using the BUILT viewer (`make build` first):
-# standalone page, MCP Apps bridge inside a fake host page, label unit tests. Never runs `playwright install`.
+# the viewer page and label unit tests. Never runs `playwright install`.
 e2e:
 	cd web && npx playwright test --trace off
 

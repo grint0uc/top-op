@@ -301,7 +301,7 @@ and checks the time and memory estimates that `voxel_stats` reports against what
 ```
 topop/
   cli.py          serve | run | describe | struts | samples | diagnostics | mcp | license
-  mcp_server.py   the MCP tools (model tools, viewer-only tools)
+  mcp_server.py   the MCP tools and server instructions
   agent.py        headless Session shared by the CLI and the MCP server
   entities.py     numbered entities S#/B#/L#/F#/R#, label parsing, shared viewer selection
   licensing.py    offline Ed25519 licence keys (soft: notices only, never blocks)
@@ -311,7 +311,7 @@ topop/
   server/         FastAPI app (contract: schemas.py -> OpenAPI)
     viewer/       the built viewer: one self-contained index.html (committed, shipped in the wheel)
     static/       index.html redirecting / to /viewer
-web/              viewer source (TypeScript, three.js, MCP Apps SDK), Playwright specs (e2e/)
+web/              viewer source (TypeScript, three.js; REST client), Playwright specs (e2e/)
 plugin/           Claude Code plugin (MCP server config, skill); marketplace in .claude-plugin/
 packaging/        Claude Desktop extension (.mcpb) manifest, builder and icon
 lite/             top-op lite, the in-browser single-page version
@@ -331,7 +331,7 @@ make lint          ruff check + format check + web typecheck
 make check         lint + test-fast (run before committing)
 make build         the viewer into topop/server/viewer/index.html (commit the result)
 make dev           API with reload on :8000 and the Vite dev server
-make e2e           Playwright: standalone viewer on a real server, MCP Apps bridge in a fake host
+make e2e           Playwright: the viewer against a real server, label unit tests
 make static-check  the committed viewer build equals a fresh build
 make mcpb          Claude Desktop extension into dist/mcpb/ (validate, pack, smoke test)
 make plugin        validate the Claude Code plugin and marketplace (needs the claude CLI)
@@ -358,8 +358,8 @@ builds on:
 - M. Langelaar, "An additive manufacturing filter for topology optimization of print-ready designs",
   *Structural and Multidisciplinary Optimization* 55, 871-883 (2017): the overhang filter.
 
-And on numpy, scipy, pyamg, trimesh, manifold3d, scikit-image, FastAPI, the MCP Python SDK and the
-MCP Apps SDK, three.js and OpenCascade (through cadquery-ocp).
+And on numpy, scipy, pyamg, trimesh, manifold3d, scikit-image, FastAPI, the MCP Python SDK,
+three.js and OpenCascade (through cadquery-ocp).
 
 ## License
 

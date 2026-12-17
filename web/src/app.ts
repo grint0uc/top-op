@@ -1,27 +1,21 @@
-// The viewer controller: loads the viewer payload through the transport, owns the selection (shared with the AI
-// through set_selection, and pushed into the model context where the host supports it), the hover state, the
-// entity list, the chip row and the live-run polling.
+// The viewer controller: loads the viewer payload over the REST API, owns the selection (shared with the AI through
+// PUT /api/projects/{id}/selection; the AI reads it with get_selection), the hover state, the entity list, the chip
+// row and the live-run polling.
 import { compressLabels, KIND_NAMES, KIND_ORDER, kindOf, num, sortLabels, toggleLabel } from './labels';
+import type { Api } from './rest';
 import { Scene3D, type StandardView } from './scene/Scene3D';
-import type { DisplayMode, HostContextLite, Transport } from './transport/types';
-import { ACTIVE_RUN, type RunProgress, type ShowModel, type ViewerState } from './types';
+import { ACTIVE_RUN, type ModelRef, type RunProgress, type ViewerState } from './types';
 import { brief, describe, indexEntities, type Row } from './ui/info';
 import { LabelLayer } from './ui/LabelLayer';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-/** Payload budgets. Inline, tool results travel through the chat host, which may cap their size (Claude documents
- *  ~150k characters for model-visible results); standalone they come straight from localhost. */
-const BUDGET = {
-  host: { state: 140_000, cells: 20_000 },
-  standalone: { state: 3_000_000, cells: 60_000 },
-};
-const INLINE_H = 480;
+/** Payload budgets (everything comes straight from localhost). */
+const BUDGET = { state: 3_000_000, cells: 60_000 };
 const POLL_MS = 900;
 
 export interface ViewerDebug {
   ready: boolean;
-  transport: string;
   state: ViewerState | null;
   selection: () => string[];
   /** client-space point of a label's 3D anchor (and whether its overlay label is drawn) */
@@ -43,7 +37,7 @@ declare global {
 export class ViewerApp {
   private readonly scene: Scene3D;
   private readonly labels: LabelLayer;
-  private model: ShowModel | null = null;
+  private model: ModelRef | null = null;
   private state: ViewerState | null = null;
   private rows = new Map<string, Row>();
   private selection: string[] = [];
@@ -55,12 +49,10 @@ export class ViewerApp {
   private liveRun: string | null = null;
   private lastSelStamp: string | null = null;
   private loading: Promise<void> | null = null;
-  private displayMode: DisplayMode = 'inline';
-  private readonly budget: { state: number; cells: number };
+  private readonly budget = BUDGET;
   private readonly debug: ViewerDebug;
 
-  constructor(private readonly transport: Transport) {
-    this.budget = BUDGET[transport.kind === 'host' ? 'host' : 'standalone'];
+  constructor(private readonly api: Api) {
     this.scene = new Scene3D($<HTMLCanvasElement>('canvas'));
     this.labels = new LabelLayer($('labels'), this.scene, (l, add) => this.toggle(l, add), (l, at) => this.hover(l, at));
     this.scene.onFrame = () =>
@@ -72,7 +64,6 @@ export class ViewerApp {
       });
     this.debug = {
       ready: false,
-      transport: transport.kind,
       state: null,
       selection: () => [...this.selection],
       point: (label) => {
@@ -92,33 +83,39 @@ export class ViewerApp {
     this.bindUi();
   }
 
+  /** /viewer?project=<id>[&run=<id>] (show_model opens that URL); no project: the most recently changed one. */
   async start(): Promise<void> {
+    const dark = matchMedia('(prefers-color-scheme: dark)');
+    this.applyTheme(dark.matches);
+    dark.addEventListener('change', (e) => this.applyTheme(e.matches));
+    this.notice('Waiting for the model…', 'loading');
+    const q = new URLSearchParams(location.search);
+    let project = q.get('project');
     try {
-      await this.transport.start({
-        onModel: (m) => void this.show(m),
-        onHostContext: (c) => this.applyHostContext(c),
-        onNotice: (t) => this.notice(t, this.state ? 'info' : 'empty'),
-      });
+      project ??= (await this.api.listProjects())[0]?.id ?? null;
     } catch (e) {
-      this.notice(`Could not connect to the chat host: ${errText(e)}`, 'empty');
+      this.notice(`Could not reach the top-op server: ${errText(e)}`, 'empty');
       return;
     }
-    if (this.transport.kind === 'standalone') this.watchStandalone();
-    const tell = $('b-tell');
-    const host = this.transport.hostName();
-    tell.textContent = host && /claude/i.test(host) ? 'Tell Claude' : 'Tell the AI';
-    $('b-full').hidden = !this.transport.canFullscreen();
-    if (!this.model) this.notice('Waiting for the model…', 'loading');
+    if (!project) {
+      this.notice('No projects yet. Ask the AI to load a model (e.g. "load the cantilever example"), then reload.', 'empty');
+      return;
+    }
+    let name: string | undefined;
+    try {
+      name = await this.api.projectName(project);
+    } catch {
+      // the viewer-state request reports a missing project properly
+    }
+    this.watch();
+    await this.show({ project_id: project, run_id: q.get('run'), ...(name ? { project_name: name } : {}) });
   }
 
   // ------------------------------------------------------------------ loading
-  private async show(m: ShowModel): Promise<void> {
-    const sameProject = this.model?.project_id === m.project_id;
+  private async show(m: ModelRef): Promise<void> {
     this.model = m;
     if (m.project_name) $('title').textContent = `· ${m.project_name}`;
     await this.reload(m.run_id ?? null);
-    // the selection the AI passed to show_model (select=...) wins over a stale stored one
-    if (m.selection && (m.selection.length || sameProject)) this.applySelection(m.selection.filter((l) => this.rows.has(l)));
   }
 
   private reload(runId: string | null = this.state?.run_id ?? this.model?.run_id ?? null): Promise<void> {
@@ -129,9 +126,9 @@ export class ViewerApp {
       try {
         // a run still going has no result yet: show the part now, follow the run, load the result when it is done
         let progress: RunProgress | null = null;
-        if (runId) progress = await this.transport.runProgress(runId, this.budget.cells).catch(() => null);
+        if (runId) progress = await this.api.runProgress(runId, this.budget.cells).catch(() => null);
         const live = !!progress && ACTIVE_RUN.has(progress.status);
-        const st = await this.transport.viewerState(m.project_id, live ? null : runId, this.budget.state);
+        const st = await this.api.viewerState(m.project_id, live ? null : runId, this.budget.state);
         this.applyState(st);
         if (live && runId) this.followRun(runId, progress!);
       } catch (e) {
@@ -193,7 +190,7 @@ export class ViewerApp {
     const tick = async (p?: RunProgress) => {
       if (this.liveRun !== runId) return;
       try {
-        p ??= await this.transport.runProgress(runId, this.budget.cells);
+        p ??= await this.api.runProgress(runId, this.budget.cells);
       } catch (e) {
         this.progress(`Run ${runId}: ${errText(e)}`);
         this.pollTimer = window.setTimeout(() => void tick(), POLL_MS * 3);
@@ -221,26 +218,23 @@ export class ViewerApp {
     el.textContent = text ?? '';
   }
 
-  /** Standalone only: follow runs the AI starts and selections it sets (two processes share the data dir). */
-  private watchStandalone(): void {
-    const t = this.transport;
+  /** Follow runs the AI starts and selections it sets (`topop serve` and `topop mcp` may share the data dir). */
+  private watch(): void {
     const tick = async () => {
       const m = this.model;
       if (m && document.visibilityState === 'visible') {
         try {
-          if (t.latestRun && !this.liveRun) {
-            const r = await t.latestRun(m.project_id);
+          if (!this.liveRun) {
+            const r = await this.api.latestRun(m.project_id);
             if (r && r.id !== this.state?.run_id) {
               if (ACTIVE_RUN.has(r.status)) this.followRun(r.id);
               else if (r.status === 'done') await this.reload(r.id);
             }
           }
-          if (t.getSelection) {
-            const s = await t.getSelection(m.project_id);
-            if (s.updated_at && s.updated_at !== this.lastSelStamp) {
-              this.lastSelStamp = s.updated_at;
-              if (s.source === 'ai') this.applySelection(s.labels.filter((l) => this.rows.has(l)));
-            }
+          const s = await this.api.getSelection(m.project_id);
+          if (s.updated_at && s.updated_at !== this.lastSelStamp) {
+            this.lastSelStamp = s.updated_at;
+            if (s.source === 'ai') this.applySelection(s.labels.filter((l) => this.rows.has(l)));
           }
         } catch {
           // server restarting: try again next tick
@@ -256,7 +250,7 @@ export class ViewerApp {
     this.setSelection(toggleLabel(this.selection, label, add));
   }
 
-  /** A user change: draw it, then tell the server (and the host's model context) shortly after. */
+  /** A user change: draw it, then tell the server shortly after. */
   private setSelection(labels: string[]): void {
     this.applySelection(labels);
     clearTimeout(this.sendTimer);
@@ -283,39 +277,10 @@ export class ViewerApp {
     const labels = [...this.selection];
     const run = this.state?.run_id ?? null;
     try {
-      const s = await this.transport.setSelection(m.project_id, labels, run);
+      const s = await this.api.setSelection(m.project_id, labels, run);
       if (seq === this.sendSeq) this.lastSelStamp = s.updated_at;
     } catch (e) {
       this.notice(`Could not share the selection: ${errText(e)}`, 'info', 6000);
-    }
-    if (this.transport.canPushContext()) {
-      try {
-        await this.transport.pushContext(this.contextText(labels), { project_id: m.project_id, run_id: run, selection: labels });
-      } catch {
-        // optional channel; the AI still reads the selection with get_selection
-      }
-    }
-  }
-
-  private contextText(labels: string[]): string {
-    const m = this.model!;
-    if (!labels.length) return `top-op viewer (project ${m.project_id}): nothing selected.`;
-    const lines = labels.slice(0, 20).map((l) => {
-      const r = this.rows.get(l);
-      return `${l}: ${r ? describe(r) : 'unknown'}`;
-    });
-    if (labels.length > 20) lines.push(`… and ${labels.length - 20} more`);
-    return `top-op viewer (project ${m.project_id}${this.state?.run_id ? `, run ${this.state.run_id}` : ''}): the user selected ${compressLabels(labels)}.\n${lines.join('\n')}`;
-  }
-
-  private async tell(): Promise<void> {
-    if (!this.selection.length) return;
-    clearTimeout(this.sendTimer);
-    await this.sendSelection(); // the AI can look the labels up with get_selection
-    try {
-      await this.transport.tell(`In the top-op viewer I selected ${compressLabels(this.selection)}.`);
-    } catch (e) {
-      this.notice(errText(e), 'info', 5000);
     }
   }
 
@@ -432,16 +397,6 @@ export class ViewerApp {
     $('b-refresh').addEventListener('click', () => void this.reload(null));
     $('b-list').addEventListener('click', () => this.setList($('list').hidden));
     $('b-clear').addEventListener('click', () => this.setSelection([]));
-    $('b-tell').addEventListener('click', () => void this.tell());
-    $('b-full').addEventListener('click', async () => {
-      const want: DisplayMode = this.displayMode === 'fullscreen' ? 'inline' : 'fullscreen';
-      try {
-        const got = await this.transport.requestDisplayMode(want);
-        if (got) this.setDisplayMode(got);
-      } catch (e) {
-        this.notice(errText(e), 'info', 4000);
-      }
-    });
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.selection.length && !(e.target instanceof HTMLInputElement)) this.setSelection([]);
     });
@@ -464,7 +419,7 @@ export class ViewerApp {
     const run = this.state?.run_id;
     if (on && fetch && run && !this.liveRun) {
       try {
-        const p = await this.transport.runProgress(run, this.budget.cells);
+        const p = await this.api.runProgress(run, this.budget.cells);
         this.scene.setDensity(p.density);
         if (!p.density) this.notice('No density field stored for this run.', 'info', 4000);
       } catch (e) {
@@ -545,7 +500,6 @@ export class ViewerApp {
     const any = this.selection.length > 0;
     $('sel-empty').hidden = any;
     $('b-clear').hidden = !any;
-    $('b-tell').hidden = !any || !this.transport.canTell();
   }
 
   private announce(text: string): void {
@@ -567,26 +521,9 @@ export class ViewerApp {
     $('notice').hidden = true;
   }
 
-  // ------------------------------------------------------------------ host context
-  private applyHostContext(c: HostContextLite): void {
-    if (c.theme) {
-      document.documentElement.dataset.theme = c.theme;
-      this.scene.setTheme(c.theme === 'dark');
-    }
-    if (c.displayMode) this.setDisplayMode(c.displayMode);
-    if (c.availableDisplayModes) $('b-full').hidden = !c.availableDisplayModes.includes('fullscreen') || this.transport.kind !== 'host';
-    const dim = c.containerDimensions;
-    if (dim) {
-      const h = dim.height ?? Math.min(INLINE_H, dim.maxHeight ?? INLINE_H);
-      document.documentElement.style.setProperty('--app-h', `${Math.max(300, Math.round(h))}px`);
-    }
-  }
-
-  private setDisplayMode(mode: DisplayMode): void {
-    this.displayMode = mode;
-    document.documentElement.classList.toggle('mode-fullscreen', mode === 'fullscreen');
-    $('b-full').textContent = mode === 'fullscreen' ? 'Collapse' : 'Expand';
-    if (mode === 'fullscreen' && window.innerWidth >= 760) this.setList(true);
+  private applyTheme(dark: boolean): void {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    this.scene.setTheme(dark);
   }
 }
 

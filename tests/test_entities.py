@@ -1,5 +1,5 @@
 """Numbered entities (topop.entities): label grammar, deterministic numbering, regions, the shared
-selection, viewer payloads, and the REST mirror the standalone viewer uses."""
+selection, viewer payloads, and the REST API the browser viewer uses."""
 
 from __future__ import annotations
 
@@ -250,16 +250,18 @@ def test_selection_round_trip_and_stale_labels(tmp_path, examples_dir):
     pid = _project(session, examples_dir / "cantilever.stl")
     _setup_cantilever(session, pid)
     assert session.selection(pid)["labels"] == []
-    out = session.set_selection(pid, "S6, S5, L1")
+    ent.write_selection(session.store, pid, "S6, S5, L1", source="viewer")
+    out = session.selection(pid)
     assert out["labels"] == ["S6", "S5", "L1"] and out["source"] == "viewer"
     assert [r["label"] for r in out["entities"]] == ["S6", "S5", "L1"]
     with pytest.raises(ent.LabelError, match="unknown label S42"):
-        session.set_selection(pid, "S42")
+        ent.write_selection(session.store, pid, "S42", source="viewer")
     assert session.selection(pid)["labels"] == ["S6", "S5", "L1"]  # a failed write keeps it
     session.remove_labels(pid, "L1")
     again = Session(tmp_path).selection(pid)  # another process reads the same file
     assert again["labels"] == ["S6", "S5", "L1"] and again["stale"] == ["L1"]
-    assert session.set_selection(pid, [])["labels"] == []
+    ent.write_selection(session.store, pid, [], source="viewer")
+    assert session.selection(pid)["labels"] == []
 
 
 # ---- viewer payloads ------------------------------------------------------------------------------
@@ -267,7 +269,7 @@ def test_selection_round_trip_and_stale_labels(tmp_path, examples_dir):
 
 def test_viewer_state_arrays_decode(solved):
     session, pid, rid = solved
-    state = session.viewer_state(pid)
+    state = ent.viewer_state(session.store, pid)
     assert state["version"] == ent.VIEWER_STATE_VERSION and state["run_id"] == rid
     (design,) = state["meshes"]
     assert design["id"] == "B1" and design["role"] == "design" and not design["decimated"]
@@ -288,8 +290,8 @@ def test_viewer_state_arrays_decode(solved):
 
 def test_viewer_state_respects_the_size_cap(solved):
     session, pid, _ = solved
-    full = session.viewer_state(pid)
-    small = session.viewer_state(pid, max_bytes=15_000)
+    full = ent.viewer_state(session.store, pid)
+    small = ent.viewer_state(session.store, pid, max_bytes=15_000)
     assert small["budget"]["bytes"] <= 15_000 < full["budget"]["bytes"]
     assert small["budget"]["notes"]  # says what was decimated / dropped
     if small["result"] is not None:
@@ -309,7 +311,7 @@ def test_decimate_keeps_face_attributes_aligned():
 
 def test_run_progress_preview(solved):
     session, _, rid = solved
-    out = session.run_progress(rid, max_cells=1_000)
+    out = ent.run_progress(session.store, rid, max_cells=1_000)
     assert out["status"] == "done" and out["iteration"] == out["last"]["it"] == 20
     d = out["density"]
     data = _decode(d["data"], "<u1")
@@ -327,13 +329,13 @@ def test_live_frames_are_kept_during_a_session_run(tmp_path, examples_dir):
     def progress(record) -> None:
         if record.it == 3:
             rid = session.list_runs()[-1].id
-            seen.append(session.run_progress(rid))
+            seen.append(ent.run_progress(session.store, rid))
 
     session.run(pid, progress=progress, max_iter=4)
     assert seen and seen[0]["status"] == "running" and seen[0]["density"]["it"] == 3
 
 
-# ---- REST mirror ----------------------------------------------------------------------------------
+# ---- REST API -------------------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -362,7 +364,7 @@ def test_rest_entities_selection_viewer_state(api, tmp_path, examples_dir):
     assert put.status_code == 200, put.text
     assert put.json()["labels"] == ["S5", "R1"] and put.json()["run_id"] == rid
     assert session.selection(pid)["labels"] == ["S5", "R1"]  # the AI sees the viewer's clicks
-    session.set_selection(pid, "S6", source="ai")
+    ent.write_selection(session.store, pid, "S6", source="ai")
     assert api.get(f"/api/projects/{pid}/selection").json()["labels"] == ["S6"]
     bad = api.put(f"/api/projects/{pid}/selection", json={"labels": "S77"})
     assert bad.status_code == 422 and "unknown label S77" in bad.json()["detail"]
@@ -425,7 +427,7 @@ def test_a_live_run_id_falls_back_to_the_latest_finished_run(tmp_path, examples_
         if record.it == 2 and not seen:
             rid = session.list_runs()[-1].id
             model = session.entities(pid, rid, anchors=False)
-            state = session.viewer_state(pid, rid)
+            state = ent.viewer_state(session.store, pid, rid)
             seen.append((rid, model, state))
 
     session.run(pid, progress=progress, max_iter=3)

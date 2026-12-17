@@ -22,9 +22,7 @@ function chromiumPath(): string | undefined {
 
 // One project against the real server: `uv run topop serve` on :8765 with a fresh data dir per run (never
 // ~/.cache/topop). It serves the BUILT single-file viewer (topop/server/viewer/index.html, `make build`):
-//   viewer.spec.ts  standalone mode, /viewer?project=<id>, REST transport
-//   bridge.spec.ts  MCP Apps mode: a fake chat host page iframes the same file under the spec's default CSP and
-//                   answers ui/initialize and tools/call (forwarded to the real server)
+//   viewer.spec.ts  the viewer at /viewer?project=<id>, talking to the REST API
 //   labels.spec.ts  unit tests of the label helpers (no browser)
 export const API_PORT = 8765;
 const reuse = process.env.PW_REUSE_SERVER === '1';

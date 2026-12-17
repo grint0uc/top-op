@@ -554,7 +554,7 @@ class Session:
 
             def callback(info: IterationInfo, rho: np.ndarray) -> bool:
                 record = iteration_record(info)
-                frame = density_frame(info.it, rho, active)  # live preview (run_progress)
+                frame = density_frame(info.it, rho, active)  # live preview (/progress)
                 with rec.lock:
                     rec.info.history.append(record)
                     rec.latest_frame, rec.latest_frame_it = frame, int(info.it)
@@ -990,24 +990,6 @@ class Session:
     def selection(self, project_id: str) -> dict:
         """What the viewer has selected (labels + entity rows; `stale` = labels that vanished)."""
         return ent.selection_details(self.store, project_id)
-
-    def set_selection(
-        self,
-        project_id: str,
-        labels: str | Sequence[str],
-        run_id: str | None = None,
-        source: str = "viewer",
-    ) -> dict:
-        ent.write_selection(self.store, project_id, labels, run_id, source)
-        return self.selection(project_id)
-
-    def viewer_state(
-        self, project_id: str, run_id: str | None = None, max_bytes: int = ent.DEFAULT_MAX_BYTES
-    ) -> dict:
-        return ent.viewer_state(self.store, project_id, run_id, max_bytes)
-
-    def run_progress(self, run_id: str, max_cells: int = ent.DEFAULT_PREVIEW_CELLS) -> dict:
-        return ent.run_progress(self.store, run_id, max_cells)
 
     # ---- case files ---------------------------------------------------------------------------
 

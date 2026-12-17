@@ -1,11 +1,10 @@
-/* top-op viewer. Inline in a chat it is a fixed-height card (--app-h); expanded / standalone it fills the window.
-   Host style variables (MCP Apps hostContext.styles) win where they exist; the fallbacks are ours. */
+/* top-op viewer: a browser page that fills the window. */
 :root {
-  --bg: var(--color-background-primary, #ffffff);
-  --bg2: var(--color-background-secondary, #f3f5f8);
-  --fg: var(--color-text-primary, #17202b);
-  --fg2: var(--color-text-secondary, #4f5b6a);
-  --line: var(--color-border-primary, #cdd4dd);
+  --bg: #ffffff;
+  --bg2: #f3f5f8;
+  --fg: #17202b;
+  --fg2: #4f5b6a;
+  --line: #cdd4dd;
   --view-top: #f7f9fb;
   --view-bot: #e4e9ef;
   --accent: #1f6feb;
@@ -21,17 +20,16 @@
   --keep-out: #c42a32;
   --lbl-bg: rgba(255, 255, 255, 0.94);
   --lbl-fg: #1b2430;
-  --app-h: 480px;
-  --font: var(--font-sans, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif);
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   color-scheme: light;
 }
 
 :root[data-theme='dark'] {
-  --bg: var(--color-background-primary, #161b22);
-  --bg2: var(--color-background-secondary, #1d242d);
-  --fg: var(--color-text-primary, #e6ebf1);
-  --fg2: var(--color-text-secondary, #a9b4c2);
-  --line: var(--color-border-primary, #36404c);
+  --bg: #161b22;
+  --bg2: #1d242d;
+  --fg: #e6ebf1;
+  --fg2: #a9b4c2;
+  --line: #36404c;
   --view-top: #1f2630;
   --view-bot: #12171d;
   --accent: #4c9aff;
@@ -69,13 +67,9 @@ body {
 .app {
   display: flex;
   flex-direction: column;
-  height: var(--app-h);
+  height: 100vh;
   min-height: 300px;
   overflow: hidden;
-}
-
-:root.mode-fullscreen .app {
-  height: 100vh;
 }
 
 button {
@@ -97,13 +91,6 @@ button[aria-pressed='true'] {
   background: var(--btn-on);
   color: var(--btn-on-fg);
   border-color: var(--accent);
-}
-
-button.primary {
-  background: var(--accent);
-  color: var(--accent-fg);
-  border-color: var(--accent);
-  font-weight: 600;
 }
 
 button:focus-visible,
@@ -444,10 +431,6 @@ canvas {
 }
 
 #b-clear {
-  margin-left: auto;
-}
-
-#sel-empty + #b-clear[hidden] + #b-tell {
   margin-left: auto;
 }
 

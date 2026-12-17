@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { type APIRequestContext, expect, type Frame, type Page } from '@playwright/test';
+import { type APIRequestContext, expect, type Page } from '@playwright/test';
 
 export const API = 'http://127.0.0.1:8765';
 export const VIEWER_HTML = join(import.meta.dirname, '..', '..', 'topop', 'server', 'viewer', 'index.html');
@@ -39,24 +39,15 @@ export async function serverSelection(request: APIRequestContext, projectId: str
   return ((await res.json()) as { labels: string[] }).labels;
 }
 
-type Target = Page | Frame;
-
-export async function waitReady(t: Target): Promise<void> {
-  await t.waitForFunction(() => window.__topopViewer?.ready === true, null, { timeout: 30_000 });
+export async function waitReady(page: Page): Promise<void> {
+  await page.waitForFunction(() => window.__topopViewer?.ready === true, null, { timeout: 30_000 });
 }
 
-/** Page-space point of a label's 3D anchor (adds the iframe offset in bridge mode). */
-export async function anchorPoint(page: Page, t: Target, label: string): Promise<{ x: number; y: number }> {
-  const p = await t.evaluate((l) => window.__topopViewer!.point(l), label);
+/** Page-space point of a label's 3D anchor. */
+export async function anchorPoint(page: Page, label: string): Promise<{ x: number; y: number }> {
+  const p = await page.evaluate((l) => window.__topopViewer!.point(l), label);
   if (!p) throw new Error(`no anchor for ${label}`);
-  let dx = 0;
-  let dy = 0;
-  if (t !== page) {
-    const box = await page.locator('iframe').boundingBox();
-    dx = box!.x;
-    dy = box!.y;
-  }
-  return { x: p.x + dx, y: p.y + dy };
+  return { x: p.x, y: p.y };
 }
 
-export const visibleLabels = (t: Target) => t.evaluate(() => window.__topopViewer!.visibleLabels());
+export const visibleLabels = (page: Page) => page.evaluate(() => window.__topopViewer!.visibleLabels());

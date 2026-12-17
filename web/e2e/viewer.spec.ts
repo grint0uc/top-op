@@ -1,5 +1,5 @@
-// Standalone mode: the single-file viewer served by `topop serve` at /viewer, talking to the REST mirror of the
-// MCP tools. Everything here hits the real server (fresh data dir).
+// The single-file viewer served by `topop serve` at /viewer, talking to its REST API. Everything here hits the real
+// server (fresh data dir).
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
@@ -22,7 +22,6 @@ test('numbered entities: labels, list, bodies, loads and supports', async ({ pag
   const p = await openExample(request, 'bracket');
   await page.goto(`/viewer?project=${p.id}`);
   await waitReady(page);
-  expect(await page.evaluate(() => window.__topopViewer!.transport)).toBe('standalone');
   const labels = await visibleLabels(page);
   expect(labels.filter((l) => l.startsWith('S')).length).toBeGreaterThanOrEqual(3);
   // loads and supports are always labelled (dimmed when behind the part)
@@ -36,7 +35,7 @@ test('numbered entities: labels, list, bodies, loads and supports', async ({ pag
   await expect(list.getByRole('button', { name: /^F1 fixed/ })).toBeVisible();
   // hover shows a tooltip with the entity's description
   await page.getByRole('button', { name: 'Labels' }).click(); // labels off: the anchor point is the canvas itself
-  const s2 = await anchorPoint(page, page, 'S2');
+  const s2 = await anchorPoint(page, 'S2');
   await page.mouse.move(s2.x, s2.y);
   await expect(page.getByRole('tooltip')).toContainText('S2');
   await expect(page.getByRole('tooltip')).toContainText('plane surface');
@@ -50,7 +49,7 @@ test('clicking selects: canvas pick, shift-add, chips, clear; the server has the
 
   // a click on the surface itself (labels off so nothing covers the anchor)
   await page.getByRole('button', { name: 'Labels' }).click();
-  const s2 = await anchorPoint(page, page, 'S2');
+  const s2 = await anchorPoint(page, 'S2');
   await page.mouse.click(s2.x, s2.y);
   await expect(chips).toHaveText(['S2×']);
   await expect(page.locator('#live')).toHaveText('Selected S2');
@@ -77,8 +76,6 @@ test('clicking selects: canvas pick, shift-add, chips, clear; the server has the
   await page.getByRole('button', { name: 'Clear' }).click();
   await expect(chips).toHaveCount(0);
   await expect.poll(() => serverSelection(request, p.id)).toEqual([]);
-  // no chat host: no "Tell" button
-  await expect(page.locator('#b-tell')).toBeHidden();
 });
 
 test('keyboard: Tab through the entity list, Enter toggles, the change is announced', async ({ page, request }) => {
@@ -163,7 +160,7 @@ for (const scheme of ['light', 'dark'] as const) {
   });
 }
 
-test('compact inline size (600 x 450): list becomes a drawer, nothing overflows', async ({ page, request }) => {
+test('compact size (600 x 450): list becomes a drawer, nothing overflows', async ({ page, request }) => {
   await page.setViewportSize({ width: 600, height: 450 });
   const p = await openExample(request, 'bracket');
   await page.goto(`/viewer?project=${p.id}`);

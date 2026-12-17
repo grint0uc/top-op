@@ -1,5 +1,6 @@
-"""MCP Apps wiring: the inline viewer resource, the UI `_meta` on tools, viewer-only tools, and the
-label-based workflow (show_model -> click/name S# -> add_support/add_load by label -> R#)."""
+"""The browser viewer from the MCP side: show_model opens it, the user's clicks reach the AI through
+get_selection, and the label-based workflow (show_model -> click/name S# -> add_support/add_load by
+label -> R#)."""
 
 from __future__ import annotations
 
@@ -11,15 +12,13 @@ import anyio
 import pytest
 from fastapi.testclient import TestClient
 from mcp import Client
-from mcp.client.extension import advertise
 
+from topop import entities as ent
 from topop import mcp_server
 from topop.mcp_server import INSTRUCTIONS, create_server
 from topop.server import ui_resource
 from topop.server.app import app
-from topop.server.ui_resource import APP_MIME_TYPE, EXTENSION_ID, VIEWER_URI
 
-APP_TOOLS = {"viewer_state", "set_selection", "run_progress"}
 ENTITY_TOOLS = {"show_model", "list_entities", "describe_entity", "get_selection",
                 "thicken_region", "remove_entities"}  # fmt: skip
 
@@ -48,12 +47,11 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 REAL_SERVE_RUNNING = ui_resource.serve_running
 
 
-def drive(scenario, apps: bool = True):
-    """`scenario(client)` against a fresh in-process server; the client advertises MCP Apps."""
-    ext = [advertise(EXTENSION_ID, {"mimeTypes": [APP_MIME_TYPE]})] if apps else None
+def drive(scenario):
+    """`scenario(client)` against a fresh in-process server."""
 
     async def main():
-        async with Client(create_server(), extensions=ext) as client:
+        async with Client(create_server()) as client:
             return await scenario(client)
 
     return anyio.run(main)
@@ -82,40 +80,17 @@ async def cantilever(client: Client, examples_dir: Path, elements: int = 16) -> 
     return made["project_id"]
 
 
-def test_show_model_is_browser_only_and_app_tools_stay_hidden():
+def test_entity_tools_listed_and_no_viewer_resource():
     async def scenario(client: Client):
         tools = {t.name: t for t in (await client.list_tools()).tools}
-        assert (ENTITY_TOOLS | APP_TOOLS) <= set(tools)
-        # no inline viewer: hosts must not embed it in the chat, show_model opens the browser one
-        assert not (tools["show_model"].meta or {}).get("ui")
-        for name in APP_TOOLS:
-            assert tools[name].meta == {"ui": {"visibility": ["app"]}}, name
-            assert "Viewer only" in tools[name].description
-        for name in ("run", "add_load", "list_entities", "get_selection", "about"):
-            assert not (tools[name].meta or {}).get("ui"), name
+        assert ENTITY_TOOLS <= set(tools)
+        # the viewer lives in the browser: no tool carries UI metadata, no resource is served
+        assert not any((t.meta or {}).get("ui") for t in tools.values())
+        assert (await client.list_resources()).resources == []
         add_load = tools["add_load"].input_schema
         assert "target" in add_load["properties"] and "selection" in add_load["properties"]
         assert set(add_load["required"]) == {"project_id", "force"}
 
-    drive(scenario)
-
-
-def test_viewer_resource_listed_and_readable(monkeypatch, tmp_path):
-    async def scenario(client: Client):
-        listed = {r.uri: r for r in (await client.list_resources()).resources}
-        assert VIEWER_URI in listed
-        assert listed[VIEWER_URI].mime_type == APP_MIME_TYPE
-        assert listed[VIEWER_URI].meta == {"ui": {"prefersBorder": True}}
-        first = (await client.read_resource(VIEWER_URI)).contents[0]
-        assert first.mime_type == APP_MIME_TYPE == "text/html;profile=mcp-app"
-        assert first.meta == {"ui": {"prefersBorder": True}}  # no csp: self-contained page
-        assert "viewer is not built" in first.text and first.text.startswith("<!doctype html>")
-        built.write_text("<!doctype html><html><body>viewer v2</body></html>")
-        second = (await client.read_resource(VIEWER_URI)).contents[0]
-        assert "viewer v2" in second.text  # read per request, no restart needed
-
-    built = tmp_path / "index.html"
-    monkeypatch.setattr(ui_resource, "VIEWER_PATH", built)
     drive(scenario)
 
 
@@ -136,12 +111,15 @@ def test_label_workflow_end_to_end(examples_dir, data_dir, opened):
         sc = shown.structured_content
         assert sc["browser"]["opened"] is True
         assert sc["project_id"] == pid and sc["run_id"] is None and sc["selection"] == []
-        assert sc["counts"]["surfaces"] == 6 and sc["tools"]["state"] == "viewer_state"
-        assert len(json.dumps(sc)) < 2_000  # geometry comes from viewer_state, not here
+        assert sc["counts"]["surfaces"] == 6 and "tools" not in sc
+        assert len(json.dumps(sc)) < 2_000  # no geometry: the viewer fetches it over REST
 
-        # the viewer reports a click; the AI reads it
-        sel = await call(client, "set_selection", project_id=pid, labels=["S5"])
-        assert sel.structured_content["labels"] == ["S5"]
+        # the viewer reports a click over REST; the AI reads it
+        with TestClient(app) as api:
+            put = api.put(f"/api/projects/{pid}/selection", json={"labels": ["S5"]})
+            assert put.json()["labels"] == ["S5"]
+            bad = api.put(f"/api/projects/{pid}/selection", json={"labels": "Q4"})
+            assert bad.status_code == 422 and "unknown label kind" in bad.json()["detail"]
         got = await data(client, "get_selection", project_id=pid)
         assert got["labels"] == ["S5"] and got["entities"][0]["normal"] == [-1.0, 0.0, 0.0]
         assert got["source"] == "viewer"
@@ -168,9 +146,6 @@ def test_label_workflow_end_to_end(examples_dir, data_dir, opened):
         )
         assert "expected surfaces" in await fails(
             client, "add_support", project_id=pid, target="B1"
-        )
-        assert "unknown label kind" in await fails(
-            client, "set_selection", project_id=pid, labels="Q4"
         )
 
         listed = await data(client, "list_entities", project_id=pid, kind="loads")
@@ -218,7 +193,7 @@ def test_label_workflow_end_to_end(examples_dir, data_dir, opened):
         return pid, rid
 
     pid, _ = drive(scenario)
-    # the standalone viewer (topop serve) sees the same selection through REST
+    # the browser viewer sees the same selection through REST
     with TestClient(app) as api:
         assert api.get(f"/api/projects/{pid}/selection").json()["labels"] == ["R1", "S5"]
         api.put(f"/api/projects/{pid}/selection", json={"labels": ["S2"]})
@@ -229,32 +204,8 @@ def test_label_workflow_end_to_end(examples_dir, data_dir, opened):
     assert drive(after)["labels"] == ["S2"]
 
 
-def test_viewer_tools_payloads(examples_dir):
-    async def scenario(client: Client):
-        pid = await cantilever(client, examples_dir)
-        await data(client, "add_support", project_id=pid, target="S5")
-        await data(client, "add_load", project_id=pid, target="S6", force=[0, 0, -1])
-        before = await call(client, "viewer_state", project_id=pid)
-        state = before.structured_content
-        assert state["result"] is None and state["run_id"] is None
-        assert "viewer state of project" in before.content[0].text
-        assert len(before.content[0].text) < 300  # the model-facing text stays short
-        rid = (await data(client, "run", project_id=pid))["run_id"]
-        state = (await call(client, "viewer_state", project_id=pid)).structured_content
-        assert state["result"]["region_of_triangle"] and state["meshes"][0]["surface_of_triangle"]
-        assert [x["label"] for x in state["entities"]["loads"]] == ["L1"]
-        capped = await call(client, "viewer_state", project_id=pid, max_bytes=12_000)
-        assert capped.structured_content["budget"]["bytes"] <= 12_000
-        prog = (await call(client, "run_progress", run_id=rid, max_cells=500)).structured_content
-        assert prog["status"] == "done" and prog["density"]["factor"] >= 2
-        assert "project nope not found" in await fails(client, "viewer_state", project_id="nope")
-
-    drive(scenario)
-
-
-def test_text_only_client_still_gets_everything(examples_dir, opened):
-    """A client without MCP Apps (e.g. a terminal) gets the same tools; show_model's text is the
-    whole answer there."""
+def test_show_model_text_is_the_whole_answer(examples_dir, opened):
+    """show_model's text lists the entities and the browser viewer; get_selection hints at clicks."""
 
     async def scenario(client: Client):
         pid = await cantilever(client, examples_dir)
@@ -265,7 +216,7 @@ def test_text_only_client_still_gets_everything(examples_dir, opened):
         sel = await data(client, "get_selection")
         assert sel["labels"] == [] and "click" in sel["hint"]
 
-    drive(scenario, apps=False)
+    drive(scenario)
 
 
 def test_show_model_reports_a_viewer_that_could_not_start(examples_dir, monkeypatch):
@@ -289,8 +240,7 @@ def test_show_model_without_projects_is_a_readable_error():
     drive(scenario)
 
 
-def test_ui_resource_helpers(tmp_path):
-    assert ui_resource.tool_meta(["app"]) == {"ui": {"visibility": ["app"]}}
+def test_viewer_helpers(tmp_path):
     assert ui_resource.viewer_url("p1", "r1", port=9000) == (
         "http://127.0.0.1:9000/viewer?project=p1&run=r1"
     )
@@ -337,14 +287,13 @@ def test_show_model_of_a_live_run_lets_the_viewer_follow_it(examples_dir, data_d
             shown = await call(client, "show_model", run_id=rid)
             assert "still going" in shown.content[0].text
             assert shown.structured_content["run_id"] == rid  # the viewer follows it
-            state = await call(client, "viewer_state", project_id=pid, run_id=rid)
-            assert state.structured_content["live_run_id"] == rid
-            assert state.structured_content["run_id"] is None  # no finished run yet
+            state = ent.viewer_state(session.store, pid, rid)  # what GET viewer-state returns
+            assert state["live_run_id"] == rid
+            assert state["run_id"] is None  # no finished run yet
             await call(client, "cancel_run", run_id=rid)
 
     async def main():
-        ext = [advertise(EXTENSION_ID, {"mimeTypes": [APP_MIME_TYPE]})]
-        async with Client(create_server(session), extensions=ext) as client:
+        async with Client(create_server(session)) as client:
             await scenario(client)
 
     anyio.run(main)

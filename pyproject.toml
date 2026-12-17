@@ -45,7 +45,7 @@ dependencies = [
     "python-multipart",
     "websockets",
     "matplotlib",
-    "mcp>=2.0",  # mcp.server.apps (MCP Apps) is new in 2.0
+    "mcp>=2.0",
     "lxml",  # trimesh needs it to read 3MF uploads
     "cryptography",  # verifies signed licence keys
 ]

@@ -1,4 +1,4 @@
-"""Numbered entities: the shared vocabulary of the user, the AI and the inline viewer.
+"""Numbered entities: the shared vocabulary of the user, the AI and the viewer.
 
 S1.. surfaces   facet groups of the design mesh; S<n> is facet id n-1 of `describe_mesh` (ids
                 rank facets by area, largest first, deterministic per mesh and angle), so the same
@@ -558,7 +558,7 @@ def _add_regions(store: Store, project: Project, run_id: str | None, model: Enti
             model.live_run_id = run_id
             model.warnings.append(
                 f"run {run_id} is {status}: no result regions from it yet"
-                " (follow it with run_progress)"
+                " (get_run follows it; so does the viewer)"
             )
             rec = latest_run(store, project.id)
     if rec is None:

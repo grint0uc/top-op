@@ -79,11 +79,9 @@ I clicked" work. After clicking, write something like "use my selection" in the 
 | **Density** | show the density as cubes, with a slider for the threshold (after a run) |
 | reload (circular arrow) | load the model again, for example after Claude changed it |
 | **List** | the numbered entities as a list, grouped by kind. Tab to an entry and press Enter to select it |
-| **Expand** | open the viewer larger (full screen or a side panel), if the client offers it |
 
 Labels on the far side of the part are hidden unless selected; load and support labels always show.
-In the chat the viewer is 480 px tall or less; expanded or in a browser it fills the window. It
-follows the client's light or dark theme.
+The viewer fills the browser window and follows your system's light or dark theme.
 
 While a run goes, the viewer shows the iteration count and the density forming, with the part
 ghosted. When the run finishes it loads the result and its R# labels. The viewer does not
@@ -383,8 +381,7 @@ With a valid key, every STL top-op exports carries your licensee name in its 80-
 ## Privacy
 
 Your parts stay on your computer. top-op has no account, no cloud and no telemetry. The viewer
-makes no network requests; in the chat it only talks to your client, which passes its requests to
-the local top-op server. `topop serve` listens only on your own computer (127.0.0.1).
+only talks to the local top-op server that serves it. `topop serve` listens only on your own computer (127.0.0.1).
 
 Installing and the first start download top-op and its Python packages (from GitHub and PyPI).
 After that, top-op itself makes no network requests, except that `GET /api/about` asks GitHub for

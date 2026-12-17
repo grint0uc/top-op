@@ -72,7 +72,7 @@ jobs:
         run: npx playwright install --with-deps chromium
         working-directory: web
 
-      # the viewer against `uv run topop serve` (started by the config): standalone page + MCP Apps bridge in a fake host
+      # the viewer against `uv run topop serve` (started by the config), plus the label unit tests
       - name: Playwright
         run: npx playwright test
         working-directory: web

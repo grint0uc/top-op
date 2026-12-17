@@ -20,7 +20,7 @@ def client() -> TestClient:
 
 @pytest.fixture(autouse=True)
 def _no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
-    """show_model for a client without the inline viewer must not start a server or a browser."""
+    """show_model must not start a server or a browser in tests."""
     from topop import mcp_server
 
     monkeypatch.setenv("TOPOP_NO_BROWSER", "1")

@@ -68,19 +68,20 @@ The viewer page `topop/server/viewer/index.html` is missing from this copy (usua
 it was deleted or not yet rebuilt). Run `make build` (or `cd web && npm ci && npm run build`). The
 AI can still work with the numbered entities from the text.
 
-### "Could not connect to the chat host: ..."
+### "Could not reach the top-op server: ..."
 
-The viewer could not complete its handshake with your AI client. Ask the AI to show the model again
-(`show_model`). If it keeps happening, use the standalone viewer and report the client and its
-version.
+The viewer page is open but the server behind it stopped (the AI client was closed or restarted the
+MCP server). Ask the AI to show the model again (`show_model`), which starts the server and gives a
+fresh link.
 
 ### "Waiting for the model…" does not go away
 
-The viewer opened but got no model from the client. Ask the AI to call `show_model` again.
+The viewer could not load the model from the server. Press reload, or ask the AI to call
+`show_model` again.
 
 ### "No projects yet. Ask the AI to load a model ..."
 
-The standalone viewer found no projects in its data folder. Either the AI has not loaded a part
+The viewer found no projects in its data folder. Either the AI has not loaded a part
 yet, or `topop serve` and the MCP server use different data folders. Both use `~/.cache/topop`
 unless `TOPOP_DATA_DIR` is set. In the Claude Desktop extension, the **Data folder** setting sets
 it. Make both point at the same folder.
@@ -119,10 +120,6 @@ renumber), or a new run numbered its own regions. Click again in the current vie
 The viewer loads the model when it opens and follows a run it started showing, and checks every few
 seconds for new runs and selections. Press the reload button (circular arrow) or ask the AI to show the
 model again.
-
-### There is no "Tell Claude" button
-
-The viewer has none. After selecting, write "use my selection" in the chat.
 
 ### "Simplified for display: ..."
 

@@ -25,7 +25,7 @@ make test-fast   # uv run pytest -q -m "not slow"   (the usual loop)
 make test        # everything, including tests marked slow (> 10 s)
 make lint        # ruff check, ruff format --check, web typecheck
 make check       # lint + test-fast: run this before every commit
-make e2e         # Playwright: standalone viewer + real server on :8765, MCP Apps bridge in a fake host
+make e2e         # Playwright: the viewer against a real server on :8765, label unit tests
 make mcpb        # Claude Desktop extension: validate, pack, smoke-test (needs Node for npx)
 make plugin      # validate the Claude Code plugin and marketplace (needs the claude CLI)
 ```
@@ -55,9 +55,9 @@ Rules of thumb:
 - `topop/mcp_server.py` is the product's main interface: every capability is an MCP tool, and the
   numbered entities (`topop/entities.py`) are how the user and the AI refer to things. Scripted use
   goes through `topop run` and `topop describe`.
-- `web/` is the viewer only: TypeScript, three.js and the MCP Apps SDK, built into one
-  self-contained HTML file. It shows and selects; it never sets up or runs a study itself. It talks
-  to the host bridge (`tools/call`) inside a chat and to the REST API when standalone.
+- `web/` is the viewer only: TypeScript and three.js, built into one self-contained HTML file that
+  opens in the user's browser. It shows and selects; it never sets up or runs a study itself. It
+  talks to the REST API (`topop/server/routes_entities.py`) of the server that serves it.
 
 ## Changing a contract
 

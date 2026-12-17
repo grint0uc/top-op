@@ -29,7 +29,7 @@ terminal (`uvx --from git+https://github.com/grint0uc/top-op@main topop --help`)
   export.
 
 The viewer is served by the MCP server itself at http://127.0.0.1:8000 (set `TOPOP_NO_BROWSER=1` to stop
-the automatic browser open). Click entities, then tell Claude "use my selection".
+the automatic browser open). Click entities, then say "use my selection" in the chat.
 
 ## Licence
 

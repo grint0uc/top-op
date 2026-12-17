@@ -1,5 +1,6 @@
-"""REST mirror of the numbered-entity tools, for the standalone viewer (`GET /viewer`) that runs
-outside a chat host: entities, the shared selection, the viewer payload and run progress."""
+"""REST API of the numbered-entity viewer (`GET /viewer`, opened in the user's browser by
+show_model or `topop serve`): entities, the selection shared with the AI, the viewer payload and
+run progress."""
 
 from __future__ import annotations
 
@@ -110,6 +111,6 @@ async def get_run_progress(
 
 @router.get("/viewer", response_class=HTMLResponse, include_in_schema=False)
 async def viewer_page() -> HTMLResponse:
-    """The same page the MCP App resource serves; standalone it talks to this REST API."""
+    """The single-file viewer; it talks to this REST API."""
     page = await asyncio.to_thread(viewer_html)
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
