@@ -7,8 +7,10 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+- The viewer now opens in your browser (started by `show_model`) instead of inline in the chat.
+
 top-op is now an AI plugin. An AI assistant does every step through the MCP server, and the user
-points at numbered entities in a small viewer inside the chat. The CAD-style workbench GUI of 0.3.0
+points at numbered entities in a small viewer in the browser. The CAD-style workbench GUI of 0.3.0
 is removed. A desktop app (PyInstaller bundles, `topop app`) and GUI additions built after 0.3.0
 never shipped in a release and are gone as well.
 

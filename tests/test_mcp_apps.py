@@ -4,6 +4,7 @@ label-based workflow (show_model -> click/name S# -> add_support/add_load by lab
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
 import anyio
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from mcp import Client
 from mcp.client.extension import advertise
 
+from topop import mcp_server
 from topop.mcp_server import INSTRUCTIONS, create_server
 from topop.server import ui_resource
 from topop.server.app import app
@@ -28,6 +30,22 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("TOPOP_DATA_DIR", str(d))
     monkeypatch.setattr(ui_resource, "serve_running", lambda *a, **k: False)
     return d
+
+
+@pytest.fixture(autouse=True)
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Projects show_model opened in the browser (no real server or browser in tests)."""
+    seen: list[str] = []
+
+    def fake_open(pid, run_id=None):
+        seen.append(pid)
+        return {"url": ui_resource.viewer_url(pid, run_id), "served": True, "opened": True}
+
+    monkeypatch.setattr(mcp_server, "open_standalone", fake_open)
+    return seen
+
+
+REAL_SERVE_RUNNING = ui_resource.serve_running
 
 
 def drive(scenario, apps: bool = True):
@@ -64,14 +82,12 @@ async def cantilever(client: Client, examples_dir: Path, elements: int = 16) -> 
     return made["project_id"]
 
 
-def test_tools_carry_ui_meta_and_app_only_visibility():
+def test_show_model_is_browser_only_and_app_tools_stay_hidden():
     async def scenario(client: Client):
         tools = {t.name: t for t in (await client.list_tools()).tools}
         assert (ENTITY_TOOLS | APP_TOOLS) <= set(tools)
-        show = tools["show_model"].meta
-        assert show["ui"]["resourceUri"] == VIEWER_URI
-        assert show["ui/resourceUri"] == VIEWER_URI  # legacy flat key for older hosts
-        assert "visibility" not in show["ui"]  # default ["model", "app"]
+        # no inline viewer: hosts must not embed it in the chat, show_model opens the browser one
+        assert not (tools["show_model"].meta or {}).get("ui")
         for name in APP_TOOLS:
             assert tools[name].meta == {"ui": {"visibility": ["app"]}}, name
             assert "Viewer only" in tools[name].description
@@ -109,20 +125,16 @@ def test_instructions_describe_the_label_workflow():
         assert needle.lower() in INSTRUCTIONS.lower(), needle
 
 
-def test_label_workflow_end_to_end(examples_dir, data_dir):
+def test_label_workflow_end_to_end(examples_dir, data_dir, opened):
     async def scenario(client: Client):
         pid = await cantilever(client, examples_dir)
         shown = await call(client, "show_model", project_id=pid)
         text = shown.content[0].text
         assert "S1 plane area 1200" in text and "S6 plane area 400 at (60, 10, 10)" in text
         assert "nothing selected yet" in text and f"/viewer?project={pid}" in text
-        assert "topop serve" in text
-        assert "did not advertise MCP Apps" not in text
+        assert "viewer opened in the user's browser" in text and opened == [pid]
         sc = shown.structured_content
-        assert (
-            sc["client"]["apps"] is True
-            and "io.modelcontextprotocol/ui" in sc["client"]["extensions"]
-        )
+        assert sc["browser"]["opened"] is True
         assert sc["project_id"] == pid and sc["run_id"] is None and sc["selection"] == []
         assert sc["counts"]["surfaces"] == 6 and sc["tools"]["state"] == "viewer_state"
         assert len(json.dumps(sc)) < 2_000  # geometry comes from viewer_state, not here
@@ -240,7 +252,7 @@ def test_viewer_tools_payloads(examples_dir):
     drive(scenario)
 
 
-def test_text_only_client_still_gets_everything(examples_dir):
+def test_text_only_client_still_gets_everything(examples_dir, opened):
     """A client without MCP Apps (e.g. a terminal) gets the same tools; show_model's text is the
     whole answer there."""
 
@@ -248,26 +260,24 @@ def test_text_only_client_still_gets_everything(examples_dir):
         pid = await cantilever(client, examples_dir)
         shown = await call(client, "show_model")  # defaults to the latest project
         text = shown.content[0].text
-        assert pid in text and "S5 plane" in text and "standalone viewer" in text
-        assert "did not advertise MCP Apps" in text  # the AI must not claim the viewer is showing
-        assert shown.structured_content["client"]["apps"] is False
+        assert pid in text and "S5 plane" in text and "opened in the user's browser" in text
+        assert opened == [pid]
         sel = await data(client, "get_selection")
         assert sel["labels"] == [] and "click" in sel["hint"]
 
     drive(scenario, apps=False)
 
 
-def test_show_model_points_at_a_running_serve(examples_dir, monkeypatch):
-    monkeypatch.setattr(ui_resource, "serve_running", lambda *a, **k: True)
-    monkeypatch.setenv("TOPOP_PORT", "8123")
+def test_show_model_reports_a_viewer_that_could_not_start(examples_dir, monkeypatch):
+    monkeypatch.setattr(
+        mcp_server, "open_standalone",
+        lambda pid, run_id=None: {"url": "u", "served": False, "opened": False, "error": "busy"},
+    )  # fmt: skip
 
     async def scenario(client: Client):
         pid = await cantilever(client, examples_dir)
-        shown = await call(client, "show_model", project_id=pid)
-        assert f"standalone viewer: http://127.0.0.1:8123/viewer?project={pid}" in (
-            shown.content[0].text
-        )
-        assert shown.structured_content["standalone"]["serve_running"] is True
+        text = (await call(client, "show_model", project_id=pid)).content[0].text
+        assert "viewer could not be started (busy)" in text and "topop serve" in text
 
     drive(scenario)
 
@@ -351,3 +361,20 @@ def test_skill_names_only_real_tools():
         assert names and names <= tools, names - tools
 
     drive(scenario)
+
+
+def test_open_standalone_serves_in_process_and_opens_once(monkeypatch):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+    monkeypatch.setenv("TOPOP_PORT", str(unused_port))
+    monkeypatch.delenv("TOPOP_NO_BROWSER", raising=False)
+    monkeypatch.setattr(ui_resource, "serve_running", REAL_SERVE_RUNNING)
+    urls: list[str] = []
+    monkeypatch.setattr(ui_resource.webbrowser, "open", lambda u: urls.append(u) or True)
+    first = ui_resource.open_standalone("p1", "r1")
+    assert first == {"url": f"http://127.0.0.1:{unused_port}/viewer?project=p1&run=r1",
+                     "served": True, "opened": True}  # fmt: skip
+    assert ui_resource.serve_running(unused_port)  # the in-process server answers /api/health
+    assert ui_resource.open_standalone("p1")["opened"] is False  # once per project
+    assert urls == [first["url"]]

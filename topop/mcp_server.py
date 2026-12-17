@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import anyio
 import anyio.to_thread
-from mcp.server.apps import APP_MIME_TYPE, Apps, client_supports_apps
+from mcp.server.apps import APP_MIME_TYPE, Apps
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resources import FunctionResource
@@ -44,6 +44,7 @@ from topop.server.schemas import (
 )
 from topop.server.ui_resource import (
     VIEWER_URI,
+    open_standalone,
     resource_meta,
     standalone_hint,
     tool_meta,
@@ -52,7 +53,7 @@ from topop.server.ui_resource import (
 
 INSTRUCTIONS = """\
 top-op: 3D topology optimization (voxel SIMP compliance minimisation). You do all the work through
-these tools; the user sees an inline viewer (show_model) with NUMBERED entities that both of you use
+these tools; the user sees a viewer in their browser (show_model) with NUMBERED entities that both of you use
 to talk about the part:
   S1, S2.. surfaces of the design mesh (planes, cylinders/holes, other; S<n> = facet id n-1 of
            describe_mesh, largest first, the same numbers every session)
@@ -84,8 +85,9 @@ extra, which the Claude plugin and extension lack: if load_mesh says so, ask for
 Units: whatever the mesh is in; E, forces and lengths must be consistent (compliance is in those units).
 Size: keep active elements <= ~150k on a 16 GB machine (voxel_stats shows n_active, memory and time
 estimates); 30-40 elements along the longest side to debug a setup, 60-100 for a real result.
-Clients without the inline viewer: show_model's text lists every entity and gives the URL of the
-standalone viewer (`topop serve`); preview_mesh / result_preview render PNGs.
+The viewer runs in the user's browser: show_model serves it from this process and opens it (once
+per project); its text lists every entity and gives the URL. preview_mesh / result_preview render
+PNGs.
 Licence: top-op is free for non-commercial use (PolyForm Noncommercial); commercial use needs a
 licence key (see the about tool). Nothing is ever blocked.
 """
@@ -269,24 +271,6 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
 def _log(msg: str) -> None:
     # stderr only: stdout is the stdio transport. Hosts (e.g. Claude Desktop) keep it in their log.
     print(f"top-op: {msg}", file=sys.stderr, flush=True)
-
-
-def client_report(ctx: Context | None) -> dict:
-    """What the connected client says about itself, for diagnosing a viewer that doesn't render."""
-    if ctx is None:
-        return {"apps": False}
-    try:
-        params = ctx.session.client_params
-        caps = ctx.client_capabilities
-        info = params.client_info if params else None
-        return {
-            "client": f"{info.name} {info.version}" if info else None,
-            "protocol": ctx.protocol_version,
-            "extensions": sorted((caps.extensions or {}) if caps else {}),
-            "apps": client_supports_apps(ctx),
-        }
-    except (AttributeError, LookupError, RuntimeError, TypeError, ValueError) as exc:
-        return {"apps": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def create_server(session: Session | None = None) -> MCPServer:
@@ -922,22 +906,18 @@ def create_server(session: Session | None = None) -> MCPServer:
             return session.get_run(run_id).project_id
         return session.default_project().id
 
-    @tool(meta=tool_meta())
+    @tool()
     def show_model(
-        project_id: str | None = None,
-        run_id: str | None = None,
-        select: str | None = None,
-        ctx: Context | None = None,
+        project_id: str | None = None, run_id: str | None = None, select: str | None = None
     ) -> CallToolResult:
-        """Show the project to the user in the inline viewer (MCP Apps hosts such as Claude Desktop
-        and claude.ai render it in the chat) and list its numbered entities: surfaces S#, bodies
+        """Open the project in the viewer in the user's browser (served from this process, opened
+        once per project) and list its numbered entities: surfaces S#, bodies
         B#, loads L#, supports F#, and the result regions R# of the latest finished run (or of
         run_id). The user clicks entities to select them; read that with get_selection. Call it
         right after create_project, after adding loads/supports, and after a run. project_id
         defaults to the run's project, else the most recently changed project. select = labels
         to highlight for the user (e.g. "S3,S7"; replaces the current selection). The text result
-        lists every entity, so clients without the viewer work too; it also gives the URL of the
-        standalone viewer (`topop serve`)."""
+        lists every entity and gives the viewer URL."""
         pid = _project_for(project_id, run_id)
         if select:
             ent.write_selection(session.store, pid, select, run_id, source="ai")
@@ -958,21 +938,16 @@ def create_server(session: Session | None = None) -> MCPServer:
         )  # fmt: skip
         if sel["stale"]:
             lines.append(f"selection labels that no longer exist: {', '.join(sel['stale'])}")
-        client = client_report(ctx)
-        _log(f"show_model client={client}")
-        if not client["apps"]:
-            lines.append(
-                "this client did not advertise MCP Apps (io.modelcontextprotocol/ui), so the "
-                "inline viewer will probably NOT appear: tell the user, and offer the standalone "
-                "viewer below"
-            )
-        if hint["serve_running"]:
-            lines.append(f"standalone viewer: {hint['standalone_url']}")
+        browser = open_standalone(pid, model.live_run_id or model.run_id)
+        _log(f"viewer {browser}")
+        if browser["opened"]:
+            lines.append(f"viewer opened in the user's browser: {browser['url']}")
+        elif browser["served"]:
+            lines.append(f"viewer (already opened once, or no browser here; give the user the "
+                         f"link): {browser['url']}")  # fmt: skip
         else:
-            lines.append(
-                f"standalone viewer (for clients without the inline one): {hint['how']}: "
-                f"{hint['standalone_url']}"
-            )
+            lines.append(f"viewer could not be started ({browser.get('error')}): {hint['how']}: "
+                         f"{hint['standalone_url']}")  # fmt: skip
         structured = {
             "project_id": pid,
             # a live run: the viewer shows the part now and follows the run with run_progress
@@ -981,7 +956,7 @@ def create_server(session: Session | None = None) -> MCPServer:
             "counts": model.counts(),
             "selection": labels,
             "standalone": hint,
-            "client": client,
+            "browser": browser,
             "tools": {
                 "state": "viewer_state",
                 "select": "set_selection",

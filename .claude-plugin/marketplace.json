@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "top-op",
-  "description": "top-op: 3D topology optimisation of your own parts, run by Claude with a numbered inline viewer.",
+  "description": "top-op: 3D topology optimisation of your own parts, run by Claude with a numbered viewer in your browser.",
   "owner": {
     "name": "grint0uc",
     "url": "https://github.com/grint0uc"

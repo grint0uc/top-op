@@ -38,10 +38,9 @@ Everything Claude does is a tool call you can see in the chat (`load_mesh`, `add
 
 ## The viewer
 
-Claude opens the viewer with the `show_model` tool. In a client that supports MCP Apps (see the
-[README](../README.md#which-clients-draw-the-inline-viewer)) it appears in the conversation. In
-other clients, open it in your browser instead: see
-[Without the inline viewer](#without-the-inline-viewer).
+Claude opens the viewer with the `show_model` tool. It opens in your default browser (once per
+project) at `http://127.0.0.1:8000/viewer?project=...`; nothing needs to be started by hand. If the
+browser does not open, use the link Claude prints, or set `TOPOP_NO_BROWSER=1` to open it yourself.
 
 ### What the numbers mean
 
@@ -67,12 +66,7 @@ a new run numbers its own regions.
   load's size and direction; a region's length and thickness.
 
 Claude reads the selection with its `get_selection` tool, so "this face", "these two" and "the one
-I clicked" work. If your client lets the viewer add context to the chat, the viewer also passes the
-selection on by itself. That never sends a message for you.
-
-**Tell Claude** appears when the client allows the viewer to post a message. It writes "In the
-top-op viewer I selected S1, S9." into the chat (your client may ask you first, or put it in the
-message box for you to send).
+I clicked" work. After clicking, write something like "use my selection" in the chat.
 
 ### The buttons
 
@@ -92,25 +86,11 @@ In the chat the viewer is 480 px tall or less; expanded or in a browser it fills
 follows the client's light or dark theme.
 
 While a run goes, the viewer shows the iteration count and the density forming, with the part
-ghosted. When the run finishes it loads the result and its R# labels. The inline viewer does not
+ghosted. When the run finishes it loads the result and its R# labels. The viewer does not
 notice changes Claude makes later; press reload, or ask Claude to show the model again.
 
-Very large parts are simplified for display in the chat ("Simplified for display" appears). The
+Very large parts are simplified for display ("Simplified for display" appears). The
 numbers and the study are not affected.
-
-### Without the inline viewer
-
-Every `show_model` call also returns the complete numbered list as text, so Claude and you can work
-from that alone. To see and click the model, start the web viewer next to your AI client:
-
-```
-topop serve        # or: uvx --from git+https://github.com/grint0uc/top-op topop serve
-```
-
-and open the link Claude shows (`http://127.0.0.1:8000/viewer?project=...`), or
-<http://127.0.0.1:8000> for the most recently changed project. Clicks there are saved where Claude
-reads them. The page checks every few seconds for runs Claude starts and for selections Claude makes.
-It has no Tell Claude button: type "I selected them" in the chat instead.
 
 `result_preview` and `preview_mesh` also give Claude PNG pictures it can show you.
 
@@ -412,9 +392,8 @@ the latest release if you set `TOPOP_UPDATE_CHECK=1`.
 
 Your AI client is a separate matter: what you type, and what top-op's tools return (file paths,
 surface lists, numbers), goes to the AI model as part of the conversation, and so does any PNG
-from `preview_mesh` or `result_preview`. The geometry the viewer draws is passed to the viewer as
-structured tool data, which the MCP Apps specification says clients do not add to the model's
-context.
+from `preview_mesh` or `result_preview`. The geometry the viewer draws goes to your browser from the local
+server, not through the chat.
 
 ## Glossary
 
@@ -437,5 +416,4 @@ context.
 - **Von Mises stress**: one number per cell that combines all stress components; compare it with
   the material's yield strength.
 - **SIMP**: the method top-op uses (Solid Isotropic Material with Penalization).
-- **MCP / MCP App**: the protocol AI clients use to call tools, and its extension that lets a tool
-  show a small web page (the viewer) in the chat.
+- **MCP**: the protocol AI clients use to call tools.

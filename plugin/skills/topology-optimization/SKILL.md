@@ -58,7 +58,7 @@ quote the labels back ("S3 and S7, the two bolt holes").
 - Units are whatever the mesh is in. Ask once if forces or Young's modulus need a unit check.
 - Keep active elements under about 150k on a 16 GB machine; `voxel_stats` estimates memory/time.
 - If a tool fails, read its message: it says what was wrong and how to fix it.
-- In a client that cannot show the inline viewer, `show_model` still returns the label table as
-  text, and `topop serve` opens the same numbered viewer in the browser at http://127.0.0.1:8000.
+- `show_model` opens the numbered viewer in the user's browser and also returns the label table as
+  text. After the user clicks, they tell you ("use my selection"); read it with `get_selection`.
 - top-op is free for non-commercial use. If the user says the work is commercial, mention once
   that a licence key is available (`about` shows the licence status); never refuse or nag.

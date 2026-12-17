@@ -59,8 +59,7 @@ workflow. It starts the server with `uvx --from git+https://github.com/grint0uc/
 so it needs [uv](https://docs.astral.sh/uv/) and git on your PATH. The first start downloads the
 dependencies. If Claude Code gives up waiting, run
 `uvx --from git+https://github.com/grint0uc/top-op@main topop --help` once in a terminal, then
-restart Claude Code. The terminal does not draw the inline viewer. Use the
-[standalone viewer](#without-the-inline-viewer) next to it.
+restart Claude Code. The numbered viewer opens in your browser (see [The viewer](#the-viewer)).
 
 Without the plugin, register the server directly:
 
@@ -93,38 +92,17 @@ about 65 MB). Pin a release by appending `@vX.Y.Z` to the git URL.
 Only the `uvx` command itself has been run while writing this. The client config snippets follow
 each client's documented format and have not been tried in each client.
 
-### Which clients draw the inline viewer
+### The viewer
 
-The viewer is an [MCP App](https://github.com/modelcontextprotocol/ext-apps): an HTML page that the
-chat client draws in the conversation. Clients without MCP Apps get the same entity list as text.
+When Claude calls `show_model`, the MCP server starts the viewer itself on `127.0.0.1:8000` (unless
+something already answers there) and opens
+`http://127.0.0.1:8000/viewer?project=<id>` in your default browser, once per project. This works
+the same in Claude Desktop, Claude Code and any other MCP client, and nobody needs to run
+`topop serve` (it still works). `show_model` also returns the full numbered list as text. Clicks in
+the viewer are saved where Claude's `get_selection` reads them: after clicking, write "use my
+selection" in the chat.
 
-| client | inline viewer |
-|---|---|
-| Claude Desktop (macOS, Windows) | Supported: Claude's documentation says MCP Apps from local servers render inline. **Not yet tried with top-op.** |
-| VS Code | Supports MCP Apps (VS Code blog, January 2026). **Not yet tried with top-op.** |
-| claude.ai in the browser | Renders MCP Apps, but cannot start a local server, and top-op is a local (stdio) server only. Use Claude Desktop. |
-| ChatGPT | Listed as an MCP Apps client, but generally connects only to remote servers. Not checked with top-op. |
-| Claude Code (terminal) | No. You get the text entity list. Use the standalone viewer. |
-| Cursor and other clients | Unknown. If the viewer does not appear, use the standalone viewer. |
-
-The viewer has been tested in automated tests against a simulated MCP Apps host only. Whether
-"Tell Claude" and "Expand" appear depends on what the client offers.
-
-### Without the inline viewer
-
-`show_model` always returns the full numbered list as text, plus a link to the same viewer as a
-web page. Start it next to your AI client:
-
-```
-uvx --from git+https://github.com/grint0uc/top-op topop serve       # or: topop serve
-```
-
-Then open the link the AI gives you, for example `http://127.0.0.1:8000/viewer?project=<id>`, or
-just <http://127.0.0.1:8000>, which opens the most recently changed project. The page shows the same
-labels. Clicks are saved where the AI's `get_selection` reads them, and it picks up runs and
-selections the AI makes every few seconds. Both processes must use the same data folder (they do
-by default). If you serve on a port other than 8000, also set `TOPOP_PORT` to that port in the MCP
-server's environment so the AI's link matches.
+Set `TOPOP_NO_BROWSER=1` to stop the automatic browser open, and `TOPOP_PORT` to change the port.
 
 ## A 60-second example
 
@@ -264,8 +242,8 @@ and the [user guide](docs/USER_GUIDE.md#licence-key) for details.
   Heaviside projection; hex8 finite elements with a geometric-multigrid or banded direct solver.
 - **Numbered entities** for talking about the part: surfaces S#, bodies B#, loads L#, supports F#,
   and result regions R# (members with length and thickness, found by skeletonizing the result).
-- **Inline viewer** (MCP App) with click-to-select, a live density preview while a run goes, and the
-  result coloured by region; the same page runs standalone at `topop serve`'s `/viewer`.
+- **Browser viewer** with click-to-select, a live density preview while a run goes, and the
+  result coloured by region; opened by `show_model`, also served by `topop serve` at `/viewer`.
 - **Multiple load cases**, each with its own forces; supports shared.
 - **Keep-in / keep-out** reference bodies from any mesh, box / sphere / cylinder zones (`add_zone`),
   and `thicken_region` to lock a result member as solid (optionally grown) or forbid material there
@@ -323,7 +301,7 @@ and checks the time and memory estimates that `voxel_stats` reports against what
 ```
 topop/
   cli.py          serve | run | describe | struts | samples | diagnostics | mcp | license
-  mcp_server.py   the MCP tools (model tools, viewer-only tools, the ui:// viewer resource)
+  mcp_server.py   the MCP tools (model tools, viewer-only tools)
   agent.py        headless Session shared by the CLI and the MCP server
   entities.py     numbered entities S#/B#/L#/F#/R#, label parsing, shared viewer selection
   licensing.py    offline Ed25519 licence keys (soft: notices only, never blocks)

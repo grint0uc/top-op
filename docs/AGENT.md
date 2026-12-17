@@ -1,10 +1,10 @@
 # Driving top-op as an AI agent
 
 top-op is used through its MCP server (`topop mcp`, stdio): the agent does every step with tools,
-and the user steers by pointing at numbered entities in an inline viewer (an MCP App) or by naming
+and the user steers by pointing at numbered entities in a browser viewer or by naming
 them. The CLI (`topop describe`, `topop run`, `topop struts`) is the scripted equivalent. Both sit
 on `topop/agent.py` (`Session`) and share `TOPOP_DATA_DIR` (default `~/.cache/topop`) with
-`topop serve`, which also serves the standalone viewer.
+`topop serve`, which serves the same viewer (`show_model` starts it for you).
 
 ## Setup
 
@@ -18,8 +18,8 @@ claude mcp add top-op -- uv run --directory /path/to/top-op topop mcp
 After `uv tool install "git+https://github.com/grint0uc/top-op"` (or pipx), `claude mcp add top-op -- topop mcp` is enough.
 Equivalent `.mcp.json` entry: `{"mcpServers": {"top-op": {"command": "uv", "args": ["run", "--directory", "/path/to/top-op", "topop", "mcp"]}}}`.
 Environment: `TOPOP_DATA_DIR` (projects elsewhere), `TOPOP_LICENSE_KEY` (commercial key),
-`TOPOP_PORT` (the port `topop serve` uses, for the standalone-viewer links `show_model` prints;
-default 8000). A running `topop serve` on the same data dir picks up projects, finished runs and
+`TOPOP_PORT` (the port the viewer is served on, default 8000), `TOPOP_NO_BROWSER=1` (do not open
+the browser). A running `topop serve` on the same data dir picks up projects, finished runs and
 the viewer selection made here (and the other way round) without a restart. With the Claude Code
 plugin, tool names are prefixed `mcp__plugin_top-op_top-op__`.
 
@@ -43,9 +43,9 @@ label is an error that lists what exists ("unknown label S9: surfaces are S1-S6"
 
 1. `load_mesh(path)` (absolute path; or `open_sample(id)` / `load_case(path)`) gives a `mesh_id`;
    `create_project(name, design_mesh_id, elements_along_longest=30..40)`.
-2. `show_model(project_id)`: opens the viewer in MCP Apps hosts and returns, as text, every entity
+2. `show_model(project_id)`: starts the viewer server if needed, opens the viewer in the user's browser (once per project) and returns, as text, every entity
    (surfaces with kind, area, centroid, normal or radius and axis; bodies; loads; supports;
-   regions), the current selection and the standalone-viewer URL. Show the model before setting up
+   regions), the current selection and the viewer URL. Show the model before setting up
    loads and after every change worth seeing.
 3. Ask which surfaces are held and loaded. The user clicks them or names them. `get_selection()`
    returns the clicked labels with their entity rows, `source` (`viewer` | `ai`) and `stale` labels
@@ -75,25 +75,24 @@ label is an error that lists what exists ("unknown label S9: surfaces are S1-S6"
    directory is not yours) and end in `.stl` / `.json`; an existing file is only replaced with
    `overwrite=true`.
 
-Without the inline viewer (Claude Code's terminal and other text-only clients) the same loop works
-from `show_model`'s text; the user can open the standalone viewer at the printed URL after starting
-`topop serve`, and their clicks reach `get_selection` through the shared data dir.
+The user's clicks in the browser viewer reach `get_selection` through the shared data dir; they tell you
+in chat ("use my selection"). There is no "Tell Claude" button.
 
-## The viewer (MCP App)
+## The viewer
+
+The viewer is browser-only. The MCP Apps plumbing below (`ui://` resource, viewer-only tools, host transport)
+is dormant: `show_model` no longer carries `_meta.ui`, so no client embeds it in the chat.
 
 - Resource `ui://topop/viewer.html`, mimeType `text/html;profile=mcp-app`, `_meta.ui.prefersBorder`
   true, no `csp` and no `domain`. The HTML is `topop/server/viewer/index.html` (one self-contained
   file, no network requests), read on every request; a placeholder page is served if it is missing.
-- `show_model` carries `_meta.ui.resourceUri` (and the deprecated flat `ui/resourceUri`). Its
-  `structuredContent` is `{project_id, run_id, project_name, counts, selection, standalone,
+- `show_model`'s `structuredContent` is `{project_id, run_id, project_name, counts, selection, standalone,
   tools}`; the geometry is not in it.
 - Viewer-only tools (`_meta.ui.visibility: ["app"]`; hosts hide them from the model, but a client
   without MCP Apps lists them): `viewer_state(project_id, run_id?, max_bytes)` (meshes, per-triangle
   S# / R#, entities, selection, decimated to fit `max_bytes`), `set_selection(project_id, labels)`,
   `run_progress(run_id, max_cells)` (status plus a coarse density preview). The model never needs
   them.
-- The viewer pushes the selection to the model with `ui/update-model-context` when the host offers
-  it (never starts a turn) and sends `ui/message` only when the user clicks "Tell Claude".
 - The selection is stored in `<TOPOP_DATA_DIR>/selections/<project_id>.json`, so `topop mcp` and
   `topop serve` share it.
 - REST mirror (standalone viewer): `GET /api/projects/{id}/entities?run_id=&kind=`,

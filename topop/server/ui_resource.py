@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import html
 import os
+import threading
+import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -106,3 +109,55 @@ def standalone_hint(project_id: str, run_id: str | None = None) -> dict[str, Any
             " open the URL"
         ),
     }
+
+
+_opened: set[str] = set()
+_server_lock = threading.Lock()
+_server_thread: threading.Thread | None = None
+
+
+def _start_server(port: int) -> None:
+    """Serve the API + /viewer from this process (daemon thread; dies with the MCP server)."""
+    global _server_thread
+    import uvicorn
+
+    from topop.server.app import app
+
+    # stdout is the MCP stdio transport: no access log, no default log config (it prints there)
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_config=None, access_log=False, log_level="warning"
+    )
+    server = uvicorn.Server(config)
+    _server_thread = threading.Thread(target=server.run, name="topop-viewer", daemon=True)
+    _server_thread.start()
+
+
+def open_standalone(project_id: str, run_id: str | None = None) -> dict[str, Any]:
+    """For clients without the inline viewer: make sure the standalone viewer is served (start it
+    in this process if nothing answers on the port) and open it in the user's browser, once per
+    project per process. `TOPOP_NO_BROWSER=1` turns the browser part off."""
+    port = serve_port()
+    url = viewer_url(project_id, run_id, port)
+    with _server_lock:
+        running = serve_running(port)
+        if not running and (_server_thread is None or not _server_thread.is_alive()):
+            try:
+                _start_server(port)
+            except (ImportError, OSError) as exc:
+                return {"url": url, "served": False, "opened": False, "error": str(exc)}
+            for _ in range(50):  # up to ~5 s for uvicorn to bind
+                if serve_running(port):
+                    running = True
+                    break
+                time.sleep(0.1)
+    if not running:
+        return {"url": url, "served": False, "opened": False,
+                "error": f"nothing answers on port {port} (in use by another program?)"}  # fmt: skip
+    if os.environ.get("TOPOP_NO_BROWSER") or project_id in _opened:
+        return {"url": url, "served": True, "opened": False}
+    _opened.add(project_id)
+    try:
+        opened = webbrowser.open(url)
+    except webbrowser.Error:
+        opened = False
+    return {"url": url, "served": True, "opened": bool(opened)}

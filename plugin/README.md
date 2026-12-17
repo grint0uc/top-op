@@ -23,15 +23,13 @@ terminal (`uvx --from git+https://github.com/grint0uc/top-op@main topop --help`)
 ## What you get
 
 - The `top-op` MCP server: every top-op tool (load a mesh, loads, supports, keep-out zones, run,
-  stress summary, STL export) plus the numbered viewer, rendered inline in clients that support
-  MCP Apps.
+  stress summary, STL export) plus the numbered viewer, which `show_model` opens in your browser.
 - The `topology-optimization` skill, which teaches Claude the workflow: show the model, agree on
   loads and supports by label before adding them, run coarse then fine, discuss result regions,
   export.
 
-Claude Code's terminal does not render inline views. Run `uvx --from
-git+https://github.com/grint0uc/top-op@main topop serve` and open http://127.0.0.1:8000 for the
-same numbered viewer in your browser.
+The viewer is served by the MCP server itself at http://127.0.0.1:8000 (set `TOPOP_NO_BROWSER=1` to stop
+the automatic browser open). Click entities, then tell Claude "use my selection".
 
 ## Licence
 

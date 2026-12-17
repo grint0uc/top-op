@@ -56,13 +56,11 @@ extra: in an MCP config, `"args": ["--from", "topop[step] @ git+https://github.c
 
 ## The viewer
 
-### No viewer appears in the chat, only a list of surfaces
+### No browser tab opens, only a list of surfaces
 
-Your client does not draw MCP Apps (Claude Code in the terminal does not, for example; see the
-[README](../README.md#which-clients-draw-the-inline-viewer)). Everything still works from the text
-list. To see and click the model, run `topop serve` (or
-`uvx --from git+https://github.com/grint0uc/top-op topop serve`) and open the link the AI gives
-you, or <http://127.0.0.1:8000>.
+`show_model` opens the viewer in your default browser once per project. If nothing opened (a headless
+machine, a remote session, or `TOPOP_NO_BROWSER=1`), open the link the AI gives you, or
+<http://127.0.0.1:8000>. Everything also works from the text list.
 
 ### "top-op viewer is not built"
 
@@ -91,8 +89,7 @@ it. Make both point at the same folder.
 
 The link uses port 8000, or `TOPOP_PORT` if the MCP server has it set. If you started
 `topop serve --port 8001`, open `http://127.0.0.1:8001/viewer?project=...` by hand, or set
-`TOPOP_PORT=8001` in the MCP server's environment so its links match. When `topop serve` is not
-running, the AI's text says how to start it.
+`TOPOP_PORT=8001` in the MCP server's environment so its links match. If another program already uses the port, the viewer cannot start there: set `TOPOP_PORT` to a free port.
 
 ### `topop serve`: "address already in use"
 
@@ -117,16 +114,15 @@ project go to that project.
 The selection holds labels that no longer exist: a load or support was removed (the ones after it
 renumber), or a new run numbered its own regions. Click again in the current viewer.
 
-### The inline viewer does not show a change the AI made
+### The viewer does not show a change the AI made
 
-The inline viewer loads the model when it opens and follows a run it started showing, but it does
-not notice later changes. Press the reload button (circular arrow) or ask the AI to show the model
-again. The standalone viewer checks every few seconds.
+The viewer loads the model when it opens and follows a run it started showing, and checks every few
+seconds for new runs and selections. Press the reload button (circular arrow) or ask the AI to show the
+model again.
 
-### No "Tell Claude" or "Expand" button
+### There is no "Tell Claude" button
 
-They appear only when the client offers them (posting a message from the viewer; a larger display
-mode). The standalone viewer has neither. Selecting and saying "I selected them" works everywhere.
+The viewer has none. After selecting, write "use my selection" in the chat.
 
 ### "Simplified for display: ..."
 
