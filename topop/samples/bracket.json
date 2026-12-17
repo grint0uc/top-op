@@ -10,17 +10,16 @@
       "transform": [0.25, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 22, 25, -5, 1]
     },
     {
-      "id": "base_skin",
-      "name": "fixed plate bottom, 2.5 mm skin (keep in)",
-      "path": "bracket_base.stl",
+      "id": "bosses",
+      "name": "bolt bosses, Ø14 around the two Ø6 holes next to the wall (keep in)",
+      "path": "bracket_bosses.stl",
       "mode": "keep_in"
     },
     {
-      "id": "load_pad",
-      "name": "loaded wall face, 2.5 mm pad (keep in)",
-      "path": "cantilever.stl",
-      "mode": "keep_in",
-      "transform": [0.041666666666666664, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0.8, 0, 0, 0, 44, 1]
+      "id": "eye",
+      "name": "pin eye, Ø20 around the Ø12 pin hole (keep in)",
+      "path": "bracket_eye.stl",
+      "mode": "keep_in"
     }
   ],
   "grid": {"elements_along_longest": 40},
@@ -28,23 +27,17 @@
   "params": {"volfrac": 0.3, "penal": 3, "rmin": 2, "max_iter": 40},
   "supports": [
     {
-      "id": "base",
-      "name": "plate bottom (facet 0)",
-      "selection": {"kind": "facets", "mesh_id": "design", "facet_ids": [0], "angle_deg": 5},
+      "id": "bolts",
+      "name": "bolt bores next to the wall (facets 10, 12)",
+      "selection": {"kind": "facets", "mesh_id": "design", "facet_ids": [10, 12], "angle_deg": 5},
       "fix": [true, true, true]
     }
   ],
   "loads": [
     {
-      "id": "push",
-      "name": "wall outer face (x=0), z>=45",
-      "selection": {
-        "kind": "normal",
-        "mesh_id": "design",
-        "direction": [-1, 0, 0],
-        "angle_deg": 10,
-        "within": [[-2, -2, 43], [2, 62, 62]]
-      },
+      "id": "pin",
+      "name": "pin in the Ø12 hole (facet 8), pushed in +X",
+      "selection": {"kind": "facets", "mesh_id": "design", "facet_ids": [8], "angle_deg": 5},
       "force": [100, 0, 0],
       "case": 0
     }

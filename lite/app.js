@@ -69,7 +69,7 @@
       make: () =>
         extrudeXZ([[0, 0], [80, 0], [80, 10], [10, 10], [10, 60], [0, 60]],
           [[3, 4, 5], [3, 5, 0], [3, 0, 1], [3, 1, 2]], 0, 60),
-      // Same case as examples/bracket.json: plate bottom fixed, wall pushed sideways at the top.
+      // Simplified bracket (no holes): plate bottom fixed, wall pushed sideways at the top.
       bcs: [
         { kind: 'support', normal: [0, 0, -1], at: [40, 30, 0] },
         { kind: 'load', normal: [0, 0, 1], at: [5, 30, 60], force: [100, 0, 0] },

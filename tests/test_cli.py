@@ -190,7 +190,7 @@ def test_run_out_of_memory_exits_3(examples_dir, capsys, tmp_path, monkeypatch):
 
 def test_bundled_cases_resolve_their_boundaries(examples_dir):
     s = Session()
-    for name, loads, supports in (("cantilever", 77, 121), ("bracket", 279, 1265)):
+    for name, loads, supports in (("cantilever", 77, 121), ("bracket", 124, 96)):
         project = s.load_case(examples_dir / f"{name}.json")
         stats = s.voxel_stats(project.id)
         assert stats.warnings == [] and stats.n_active > 1000
