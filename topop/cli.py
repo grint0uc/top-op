@@ -50,7 +50,11 @@ def _license_notice() -> None:
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    from topop.server.ui_resource import serve_port
+
     _license_notice()
+    if args.port is None:
+        args.port = serve_port()
     _allow_host(args.host)  # before the app module reads the allowed hosts
     if args.dev:
         print(
@@ -89,7 +93,7 @@ def _vec(v, fmt: str) -> str:
 
 
 def format_description(data: dict) -> str:
-    """MeshInfo block + fixed-width facet table.
+    """MeshInfo block + fixed-width facet table (S# = the viewer's surface label, id + 1).
 
     Planes show their normal; cylinders their radius and axis (a hole is a cylinder facet); STEP
     meshes also show the B-rep face index. Cells that do not apply stay blank.
@@ -112,7 +116,7 @@ def format_description(data: dict) -> str:
         f"  bbox min {_vec(lo, '.6g')}  max {_vec(hi, '.6g')}  size {_vec(size, '.6g')}",
         f"facets ({what}, by area): showing {len(data['facets'])} of {data['n_facets_total']}",
         (
-            f"{'id':>4} {'faces':>6} {'area':>11}  {'normal':<24}  {'kind':<8}  {'radius':>8}  "
+            f"{'id':>4} {'S#':>5} {'faces':>6} {'area':>11}  {'normal':<24}  {'kind':<8}  {'radius':>8}  "
             f"{'axis':<24}  {'brep':>4}  {'centroid':<30}  bbox min .. max"
         ),
     ]
@@ -123,7 +127,8 @@ def format_description(data: dict) -> str:
         axis = "" if kind == "plane" or not f.get("axis") else _vec(f["axis"], "+.3f")
         brep = "" if f.get("brep_face") is None else str(f["brep_face"])
         lines.append(
-            f"{f['id']:>4} {f['n_faces']:>6} {f['area']:>11.5g}  {normal:<24}  {kind:<8}  "
+            f"{f['id']:>4} {f.get('label', ''):>5} {f['n_faces']:>6} {f['area']:>11.5g}  "
+            f"{normal:<24}  {kind:<8}  "
             f"{radius:>8}  {axis:<24}  {brep:>4}  {_vec(f['centroid'], '.5g'):<30}  "
             f"{_vec(f['bbox'][0], '.5g')} .. {_vec(f['bbox'][1], '.5g')}"
         )
@@ -531,7 +536,7 @@ def _struts(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---- license / app ------------------------------------------------------------------------------
+# ---- license ------------------------------------------------------------------------------------
 
 
 def format_license(st: dict) -> str:
@@ -592,12 +597,6 @@ def _license(args: argparse.Namespace) -> int:
     return 0
 
 
-def _app(args: argparse.Namespace) -> int:
-    from topop.desktop import main as desktop_main
-
-    return desktop_main(port=args.port, smoke=args.smoke)
-
-
 # ---- mcp ----------------------------------------------------------------------------------------
 
 
@@ -613,7 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_serve = sub.add_parser("serve", help="serve the API and the built frontend")
-    p_serve.add_argument("--port", type=int, default=8000)
+    p_serve.add_argument("--port", type=int, default=None, help="default: $TOPOP_PORT, else 8000")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--dev", action="store_true", help="auto-reload; use with `npm run dev`")
     p_serve.set_defaults(func=_serve)
@@ -737,13 +736,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mcp = sub.add_parser("mcp", help="MCP server (stdio) over the same API")
     p_mcp.set_defaults(func=_mcp)
-
-    p_app = sub.add_parser("app", help="desktop app: local server + window/browser")
-    p_app.add_argument(
-        "--port", type=int, default=None, help="default: 8737, or a free port when that is busy"
-    )
-    p_app.add_argument("--smoke", action="store_true", help="start, self-check, exit (CI)")
-    p_app.set_defaults(func=_app)
 
     p_lic = sub.add_parser(
         "license",

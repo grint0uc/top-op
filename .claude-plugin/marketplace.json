@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "top-op",
+  "description": "top-op: 3D topology optimisation of your own parts, run by Claude with a numbered viewer in your browser.",
+  "owner": {
+    "name": "grint0uc",
+    "url": "https://github.com/grint0uc"
+  },
+  "plugins": [
+    {
+      "name": "top-op",
+      "source": "./plugin",
+      "description": "3D topology optimisation from the chat: open an STL, 3MF or OBJ part, point at numbered surfaces, let Claude set up loads and supports, optimise locally and export STL.",
+      "category": "engineering",
+      "tags": ["topology-optimization", "generative-design", "fea", "cad", "3d-printing"]
+    }
+  ]
+}

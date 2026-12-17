@@ -26,7 +26,8 @@ from scipy.spatial import cKDTree
 
 INSTALL_HINT = (
     "STEP import needs OpenCascade: run `uv sync --extra step` "
-    '(or `pip install "topop[step]"`) and retry'
+    '(or `pip install "topop[step]"`) and retry. The Claude extension and plugin do not include '
+    "it: export the part from your CAD as STL, 3MF or OBJ and load that instead"
 )
 META_FACETS = "step_facets"  # mesh.metadata: FacetInfo dicts, area-sorted, id = rank
 META_FACE_TO_FACET = "step_facet_of_face"  # mesh.metadata: facet id of every triangle

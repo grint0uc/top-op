@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from topop import __version__
 from topop.server import (
+    routes_entities,
     routes_examples,
     routes_meshes,
     routes_meta,
@@ -179,6 +180,7 @@ app.include_router(routes_runs.router)
 app.include_router(routes_struts.router)
 app.include_router(routes_meta.router)
 app.include_router(routes_examples.router)
+app.include_router(routes_entities.router)
 
 
 @app.get("/api/health", response_model=Health, tags=["meta"])

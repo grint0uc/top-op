@@ -52,13 +52,15 @@ def test_describe_bracket_lists_plate_bottom_first(examples_dir, capsys, tmp_pat
     assert "bracket.stl" in out and "watertight True" in out
     assert "bbox min (0, 0, 0)  max (80, 60, 60)" in out
     header = next(
-        i for i, ln in enumerate(out.splitlines()) if ln.split()[:3] == ["id", "faces", "area"]
+        i
+        for i, ln in enumerate(out.splitlines())
+        if ln.split()[:4] == ["id", "S#", "faces", "area"]
     )
     rows = out.splitlines()[header + 1 :]
-    first = re.match(r"\s*(\d+)\s+(\d+)\s+([\d.]+)\s+\(([^)]*)\)", rows[0])
-    assert first and int(first.group(1)) == 0
-    assert float(first.group(3)) == pytest.approx(80 * 60 - 4 * math.pi * 9, rel=1e-3)
-    assert [float(v) for v in first.group(4).split(",")] == [0.0, 0.0, -1.0]  # faces down
+    first = re.match(r"\s*(\d+)\s+S(\d+)\s+(\d+)\s+([\d.]+)\s+\(([^)]*)\)", rows[0])
+    assert first and int(first.group(1)) == 0 and int(first.group(2)) == 1  # S1 = facet 0
+    assert float(first.group(4)) == pytest.approx(80 * 60 - 4 * math.pi * 9, rel=1e-3)
+    assert [float(v) for v in first.group(5).split(",")] == [0.0, 0.0, -1.0]  # faces down
     assert len([r for r in rows if re.match(r"\s*\d+\s", r)]) == 8  # --top
     assert png.read_bytes().startswith(PNG)
 
@@ -324,7 +326,9 @@ def test_pretty_json_collapses_flat_arrays_only():
 
 def facet_rows(out: str) -> list[str]:
     lines = out.splitlines()
-    header = next(i for i, ln in enumerate(lines) if ln.split()[:3] == ["id", "faces", "area"])
+    header = next(
+        i for i, ln in enumerate(lines) if ln.split()[:4] == ["id", "S#", "faces", "area"]
+    )
     return [ln for ln in lines[header + 1 :] if re.match(r"\s*\d+\s", ln)]
 
 
@@ -333,9 +337,9 @@ def test_describe_step_lists_cylinders_with_radius_and_brep_faces(examples_dir, 
     assert cli("describe", examples_dir / "bracket.step", "--top", 0) == 0
     out = capsys.readouterr().out
     assert "B-rep faces" in out and "coplanar groups" not in out
-    header = next(ln for ln in out.splitlines() if ln.split()[:3] == ["id", "faces", "area"])
+    header = next(ln for ln in out.splitlines() if ln.split()[:4] == ["id", "S#", "faces", "area"])
     assert header.split() == [
-        "id", "faces", "area", "normal", "kind", "radius", "axis", "brep", "centroid", "bbox",
+        "id", "S#", "faces", "area", "normal", "kind", "radius", "axis", "brep", "centroid", "bbox",
         "min", "..", "max",
     ]  # fmt: skip
     rows = facet_rows(out)

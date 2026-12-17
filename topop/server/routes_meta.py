@@ -112,7 +112,7 @@ def _fetch_latest() -> UpdateInfo | None:
 
 
 def check_update() -> UpdateInfo | None:
-    """Latest GitHub release, only when TOPOP_UPDATE_CHECK=1 (the desktop app sets it).
+    """Latest GitHub release, only when TOPOP_UPDATE_CHECK=1 (opt in; off by default).
     Cached in memory (24 h; 1 h after a failure). Any failure -> None, silently."""
     if os.environ.get("TOPOP_UPDATE_CHECK") != "1":
         return None
@@ -185,7 +185,6 @@ def diagnostics() -> dict[str, Any]:
         "top_op": {
             "version": __version__,
             "release_date": RELEASE_DATE,
-            "frozen": bool(getattr(sys, "frozen", False)),  # PyInstaller-style desktop build
             "install_path": str(Path(__file__).resolve().parent.parent),
         },
         "python": {
@@ -218,7 +217,8 @@ def diagnostics() -> dict[str, Any]:
 
 @router.get("/about", response_model=About)
 def about() -> About:
-    """Version, release date, licence status and (desktop app only) whether an update exists."""
+    """Version, release date, licence status and (with TOPOP_UPDATE_CHECK=1) whether an update
+    exists."""
     return About(
         version=__version__,
         release_date=RELEASE_DATE,

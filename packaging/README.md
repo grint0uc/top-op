@@ -1,60 +1,76 @@
-# Desktop bundles
+# Distribution as an AI plugin
 
-`top-op` as a one-click app: PyInstaller (onedir) freezes Python and every dependency; `topop/desktop.py`
-starts the FastAPI server on `127.0.0.1:8737` (any free port when 8737 is busy; a fixed port keeps the
-GUI's localStorage between launches) in a thread and shows the GUI in a native
-[pywebview](https://pywebview.flowrl.com) window (WKWebView on macOS, WebView2 on Windows, GTK/Qt on
-Linux). Closing the window stops the server. Without a native backend it opens the default browser
-and serves until Ctrl+C; the windowed Windows/macOS builds (no console) show a "top-op is running"
-dialog instead, and clicking OK stops the server. `pip`/`uvx` installs keep working as before (`topop serve`, `topop app`).
+top-op ships as an MCP server (`topop mcp`, stdio). Three ways in:
+
+| for | what | where |
+|---|---|---|
+| Claude Desktop | extension bundle `top-op-<version>.mcpb` (double-click to install) | built here, attached to each GitHub release |
+| Claude Code | plugin + marketplace in this repo | `plugin/`, `.claude-plugin/marketplace.json` |
+| any MCP client | `uvx --from git+https://github.com/grint0uc/top-op topop mcp` | the client's MCP config |
 
 | file | what |
 |---|---|
-| `topop.spec` | PyInstaller spec (static GUI, samples, licence texts and package metadata, scipy/pyamg/trimesh/manifold3d/skimage, cadquery-ocp if installed, icon, macOS Info.plist) |
-| `notices.py` | writes `THIRD_PARTY_LICENSES.txt` at build time: every bundled distribution with its licence files |
-| `licenses/` | texts no wheel ships: the OCCT notice and the LGPL 2.1 (added to STEP builds) |
-| `entry.py` | frozen entry point, calls `topop.desktop.cli()` |
-| `build.py` | `build` / `smoke` / `archive` (all three by default) into `dist/desktop/`; puts LICENSE, COMMERCIAL-LICENSE.md, PRICING.md and THIRD_PARTY_LICENSES.txt next to the executable (on the .dmg for macOS); `smoke` also checks the samples, the package metadata and those files |
-| `make_icon.py`, `icon.svg` | the icon design; writes `icon.png`, `icon.ico`, `icon.icns` (Pillow only) |
-| `entitlements.plist` | hardened-runtime entitlements for macOS signing |
-| `sign_macos.sh`, `notarize_macos.sh` | Developer ID signing (app inside-out, then dmg) and notarisation |
-| `sign_windows.ps1` | Authenticode signing of `top-op.exe` |
+| `mcpb/manifest.json` | the bundle's manifest (MCPB manifest 0.4). `version` is overwritten at build time from `topop/__init__.py` (PEP 440 turned into semver: `0.4.0.dev0` → `0.4.0-dev.0`) |
+| `mcpb/icon.png` | 512×512 icon (written by `make_icon.py`) |
+| `build_mcpb.py` | stage → `mcpb validate` → `mcpb pack` → smoke test, into `dist/mcpb/` |
+| `make_icon.py`, `icon.svg` | the icon design; writes `mcpb/icon.png` and `plugin/.claude-plugin/icon.png` (Pillow only) |
 
-## Build locally
+## Claude Desktop extension (.mcpb)
 
 ```sh
-make desktop      # = uv run --group build --extra desktop --extra step python packaging/build.py
-dist/desktop/top-op/top-op --smoke        # Linux; macOS: dist/desktop/top-op.app/Contents/MacOS/top-op
+make mcpb        # = uv run python packaging/build_mcpb.py  (needs Node for npx @anthropic-ai/mcpb@2.1.2)
 ```
 
-`TOPOP_BUNDLE_STEP=0` leaves STEP import (cadquery-ocp) out. Measured on Linux x86-64:
+The bundle uses server type `uv`: it contains the source (`topop/`, `pyproject.toml`, `uv.lock`, the
+licence files) and no dependencies, about 0.8 MB. Claude Desktop starts it with
 
-| variant | unpacked | .tar.gz | `--smoke` wall time |
-|---|---|---|---|
-| with STEP (default) | 677 MB | 214 MB | 2.1-2.4 s |
-| without STEP | 234 MB | 100 MB | 2.2 s |
+    uv run --directory ${__dirname} --no-dev --frozen topop mcp
 
-The OCC kernel links about 57 VTK libraries, which is most of the STEP cost. On Linux the bundle opens
-the browser: pywebview there needs GTK (PyGObject) or Qt (qtpy + PyQt6-WebEngine), which are not
-installed by default. If they are in the build environment, the spec bundles them and the app gets a
-window (Qt WebEngine adds a few hundred MB; not measured). Linux binaries built on Ubuntu 24.04 need glibc 2.39 or newer.
+so uv installs a Python ≥ 3.12 and the locked wheels (numpy, scipy, pyamg, trimesh, ...) into the
+bundle's own `.venv` on first start. That is the only bundle type that handles compiled
+dependencies without shipping a build per platform; the `python` type cannot bundle numpy/scipy
+portably and a frozen `binary` would be hundreds of MB per OS. Trade-offs:
 
-## CI
+- the first start needs the network and takes a few minutes (59 packages, about 360 MB installed,
+  measured on Linux);
+- the mcpb spec says the host manages uv for this server type, but whether Claude Desktop puts a
+  `uv` binary on PATH itself, and from which version, is not documented: users without uv may need
+  to install it (https://docs.astral.sh/uv/);
+- STEP import (`cadquery-ocp`, the `step` extra) is not included; STL/OBJ/3MF work.
 
-`.github/workflows/desktop.yml` builds macOS arm64 (.dmg), Windows x64 (.zip) and Linux x64 (.tar.gz),
-runs the frozen app with `--smoke` and uploads the archives. `release.yml` calls it on a tag and attaches
-the archives to the GitHub release. Signing steps run only when these repository secrets exist:
+Settings shown in Claude Desktop (`user_config`): an optional commercial licence key
+(→ `TOPOP_LICENSE_KEY`; when empty the key stored by `topop license activate` still applies) and
+the data folder (→ `TOPOP_DATA_DIR`, default `~/.cache/topop`, the same as the CLI and
+`topop serve`).
 
-| secret | for |
-|---|---|
-| `APPLE_DEVELOPER_ID_P12` | base64 of the "Developer ID Application" certificate + key (.p12) |
-| `APPLE_DEVELOPER_ID_PASSWORD` | the .p12 export password |
-| `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | notarisation (`xcrun notarytool`); app-specific password |
-| `WINDOWS_CERT_PFX` | base64 of the code-signing certificate (.pfx) |
-| `WINDOWS_CERT_PASSWORD` | its password |
+The smoke test unpacks the built `.mcpb`, starts the server with the manifest's own command (with
+`${__dirname}` and the settings filled in), and checks `initialize` and `tools/list`. CI
+(`.github/workflows/extension.yml`) runs it on Linux, macOS and Windows and uploads the bundle;
+`release.yml` attaches it to the release. The bundle is not signed (`mcpb sign` needs a
+code-signing certificate); Claude Desktop installs unsigned bundles after a warning.
 
-Unsigned builds work, but: macOS Gatekeeper refuses to open an unsigned or un-notarised app downloaded
-from the web ("cannot be opened because Apple cannot check it for malicious software"). Right-click >
-Open, or System Settings > Privacy & Security > Open Anyway, or `xattr -dr com.apple.quarantine top-op.app`.
-Windows SmartScreen shows "Windows protected your PC" for an unsigned exe (More info > Run anyway); a
-signed exe still shows it until the certificate builds reputation, unless it is an EV certificate.
+The Claude Directory no longer accepts `.mcpb` submissions; for the directory, the Claude Code
+plugin is the route.
+
+## Claude Code plugin
+
+```
+/plugin marketplace add grint0uc/top-op
+/plugin install top-op@top-op
+```
+
+`plugin/.mcp.json` runs `uvx --from git+https://github.com/grint0uc/top-op@main topop mcp`, the
+skill in `plugin/skills/topology-optimization/` teaches the workflow, and `userConfig.licence_key`
+fills `TOPOP_LICENSE_KEY`. `make plugin` validates both manifests (`claude plugin validate`, strict,
+with the plugin directory's checks).
+
+## Releasing
+
+In the release commit, together with `__version__`/`RELEASE_DATE`/CHANGELOG:
+
+1. set `version` in `plugin/.claude-plugin/plugin.json` to the semver of the package version
+   (`build_mcpb.py` fails otherwise; the plugin's version is what makes Claude Code offer users the
+   update);
+2. pin `plugin/.mcp.json` to the tag (`...top-op@v0.4.0`) so plugin users run the released code;
+   `release.yml` warns when it does not. The tag does not exist until you push it, so push the tag
+   right after the commit reaches `main`; plugin installs in between fail to start the server.

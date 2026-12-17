@@ -1,0 +1,91 @@
+name: Claude extension
+
+# top-op as an AI plugin (see packaging/README.md):
+# - validates the Claude Code plugin (plugin/) and this repo's marketplace (.claude-plugin/);
+# - builds the Claude Desktop extension bundle (.mcpb, server type "uv") with the official mcpb CLI,
+#   then starts the packed server exactly as its manifest says and checks the MCP handshake, on
+#   Linux, macOS and Windows (the bundle itself is the same file everywhere; Linux uploads it).
+# release.yml calls this workflow on a tag and attaches the .mcpb to the GitHub release.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "plugin/**"
+      - ".claude-plugin/**"
+      - "topop/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/extension.yml"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONUTF8: "1"
+  MCPB_CLI: "@anthropic-ai/mcpb@2.1.2"
+  CLAUDE_CLI: "@anthropic-ai/claude-code@2.1.348"
+
+jobs:
+  plugin:
+    name: Claude Code plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # needs no login; --profile directory adds the plugin directory's README/icon checks
+      - name: Validate plugin and marketplace
+        run: |
+          npx -y "$CLAUDE_CLI" plugin validate plugin --strict --profile directory
+          npx -y "$CLAUDE_CLI" plugin validate . --strict
+
+  mcpb:
+    name: mcpb (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+
+      # the script is stdlib only; its smoke step runs `uv run --directory <bundle> ...` itself,
+      # which installs Python and the locked dependencies the way Claude Desktop would
+      - name: Build, validate, pack and smoke-test
+        run: uv run --no-project python packaging/build_mcpb.py
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: top-op-mcpb
+          path: dist/mcpb/top-op-*.mcpb
+          if-no-files-found: error

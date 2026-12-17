@@ -3,9 +3,10 @@ name: Release
 # Push a tag like v0.3.0, or run it by hand (Actions > Release > Run workflow) with a tag name and a branch:
 # build the sdist and wheel and publish them as a GitHub release whose notes are the matching
 # "## [0.3.0]" section of CHANGELOG.md. A manual run creates the tag on the chosen branch.
-# The desktop bundles (desktop.yml: macOS .dmg, Windows .zip, Linux .tar.gz; signed only when the
-# signing secrets exist) are built alongside and attached to the same release once it exists; a
-# failed desktop build never holds back the wheel/sdist release.
+# The Claude Desktop extension bundle (extension.yml: top-op-<version>.mcpb, validated, packed and
+# smoke-tested on Linux, macOS and Windows) is built alongside and attached to the same release once
+# it exists; a failed extension build never holds back the wheel/sdist release. The Claude Code
+# plugin needs no asset: the marketplace in .claude-plugin/ serves it from the default branch.
 on:
   push:
     tags:
@@ -63,11 +64,22 @@ jobs:
         run: |
           uv run --no-dev python -c "from topop.licensing import PUBLIC_KEYS; assert PUBLIC_KEYS, 'PUBLIC_KEYS is empty in topop/licensing.py: no paid key would verify'"
 
+      # warning only: the plugin's MCP server runs `uvx --from git+...@<ref>`; a release should pin
+      # its own tag there (and in plugin.json's version, which extension.yml checks)
+      - name: The Claude Code plugin pins this tag
+        run: |
+          if ! grep -qF "github.com/grint0uc/top-op@${TAG}\"" plugin/.mcp.json; then
+            echo "::warning::plugin/.mcp.json does not run git+https://github.com/grint0uc/top-op@${TAG}; plugin users get whatever ref it names"
+          fi
+
       - name: Build sdist and wheel
         run: uv build
 
-      - name: Wheel ships the built frontend
-        run: unzip -l dist/*.whl | grep -q 'topop/server/static/index.html'
+      - name: Wheel ships the viewer
+        run: |
+          unzip -l dist/*.whl > wheel-files.txt
+          grep -q 'topop/server/viewer/index.html' wheel-files.txt
+          grep -q 'topop/server/static/index.html' wheel-files.txt
 
       - name: Release notes from CHANGELOG.md
         run: |
@@ -94,31 +106,25 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
 
-  desktop:
-    uses: ./.github/workflows/desktop.yml
+  extension:
+    uses: ./.github/workflows/extension.yml
     with:
       ref: ${{ inputs.target || github.ref }}
-      release: true
-    secrets: inherit
 
-  desktop-assets:
-    needs: [release, desktop]
+  extension-assets:
+    needs: [release, extension]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: top-op-desktop-*
-          path: desktop
-          merge-multiple: true
+          name: top-op-mcpb
+          path: mcpb
 
-      - name: List desktop archives
-        run: ls -la desktop
+      - name: List extension bundles
+        run: ls -la mcpb
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          files: |
-            desktop/top-op-*.dmg
-            desktop/top-op-*.zip
-            desktop/top-op-*.tar.gz
+          files: mcpb/top-op-*.mcpb

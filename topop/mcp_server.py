@@ -7,6 +7,7 @@ sees the real message. Tool docstrings are the agent's manual.
 import contextlib
 import functools
 import inspect
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -16,8 +17,10 @@ import anyio
 import anyio.to_thread
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import CallToolResult, TextContent
 from pydantic import ValidationError
 
+from topop import entities as ent
 from topop.agent import (
     OUTPUT_FILES,
     ProjectInvalid,
@@ -37,20 +40,47 @@ from topop.server.schemas import (
     SupportSpec,
     SymmetrySpec,
 )
+from topop.server.ui_resource import open_standalone, standalone_hint
 
 INSTRUCTIONS = """\
-top-op: 3D topology optimization (voxel SIMP compliance minimisation) of a mesh you name regions on.
-Loop: load_mesh -> describe_mesh (+ preview_mesh) -> create_project -> add_support / add_load
-(select regions by facet id, face normal, plane or primitive) -> voxel_stats (node counts, warnings,
-size) -> run (try a coarse grid or few iterations first) -> result_preview -> adjust -> export_stl.
+top-op: 3D topology optimization (voxel SIMP compliance minimisation). You do all the work through
+these tools; the user sees a viewer in their browser (show_model) with NUMBERED entities that both of you use
+to talk about the part:
+  S1, S2.. surfaces of the design mesh (planes, cylinders/holes, other; S<n> = facet id n-1 of
+           describe_mesh, largest first, the same numbers every session)
+  B1, B2.. bodies: B1 the design part, B2.. reference bodies (keep_in solid / keep_out void zones)
+  L1.. loads and F1.. supports (fixtures) you created, drawn as arrows / pins (they renumber after
+           a removal)
+  R1, R2.. result regions of a finished run: members (with length and thickness), nodes, blobs
+WORKFLOW
+1. load_mesh (or open_sample / load_case) -> create_project -> show_model(project_id). Always show
+   the model before setting up loads, and again after every change worth seeing.
+2. Ask the user which surfaces carry the loads and which are fixed: they click them in the viewer
+   or name them ("S3 is bolted, push down on S7"). Call get_selection to read what they clicked
+   (labels plus geometry); never guess a surface the user can point at.
+3. add_support(project_id, target="S3") / add_load(project_id, target="S7,S8", force=[0,0,-100]).
+   Confirm back by label ("F1 clamps S3; L1 pushes S7 down with 100 N") and check the node counts.
+   Raw selections (normal / plane / box ...) remain for things no surface covers.
+4. voxel_stats (size, warnings) -> run (coarse first: 30-40 elements, or max_iter 4 as a smoke test)
+   -> show_model(run_id=...) to show the result and its R# regions.
+5. Discuss the result by R#: lengths, thicknesses, which members join (list_entities kind="regions",
+   describe_entity). To keep or reinforce a member: thicken_region(project_id, "R2", extra=...)
+   locks it as solid (a new keep_in body B#); mode="keep_out" forbids material there. Then re-run.
+   Clearance or must-keep volumes of your own: add_zone (box / sphere / cylinder, keep_in|keep_out).
+6. export_stl (trim=true clips to the CAD surface) / export_files.
+Remove loads, supports or reference bodies by label with remove_entities (or remove_load "L1").
 Optional design rules via set_params: symmetry (mirror planes), stress_limit (von Mises, forces the
 mma optimizer; check it with result_stress_summary) and overhang (additive-manufacturing build
-direction). export_stl(trim=true) clips the result to the CAD surface. STEP files load like meshes;
-their facets are the exact B-rep faces, and a hole is the facet of kind "cylinder" with its radius.
+direction). STEP files load like meshes (surfaces = exact B-rep faces) only with the optional step
+extra, which the Claude plugin and extension lack: if load_mesh says so, ask for an STL export.
 Units: whatever the mesh is in; E, forces and lengths must be consistent (compliance is in those units).
 Size: keep active elements <= ~150k on a 16 GB machine (voxel_stats shows n_active, memory and time
 estimates); 30-40 elements along the longest side to debug a setup, 60-100 for a real result.
-Always check that a load/support resolved to a sensible node count before running.
+The viewer runs in the user's browser: show_model serves it from this process and opens it (once
+per project); its text lists every entity and gives the URL. preview_mesh / result_preview render
+PNGs.
+Licence: top-op is free for non-commercial use (PolyForm Noncommercial); commercial use needs a
+licence key (see the about tool). Nothing is ever blocked.
 """
 
 SELECTION_HELP = """\
@@ -222,15 +252,22 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
         out["error"] = info.error
     if info.status == "done":
         out["next"] = (
-            "result_preview(run_id) to look at it; result_stress_summary(run_id) for the stress "
-            "field; export_stl(run_id, path) to save it."
+            "show_model(run_id=...) to show the result and its numbered regions (R#) to the "
+            "user; result_preview(run_id) for a PNG; result_stress_summary(run_id) for the "
+            "stress field; export_stl(run_id, path) to save it."
         )
     return _round(out)
+
+
+def _log(msg: str) -> None:
+    # stderr only: stdout is the stdio transport. Hosts (e.g. Claude Desktop) keep it in their log.
+    print(f"top-op: {msg}", file=sys.stderr, flush=True)
 
 
 def create_server(session: Session | None = None) -> MCPServer:
     """The MCP server; one `Session` (default store, `TOPOP_DATA_DIR` respected) per process."""
     session = session or Session()
+
     server = MCPServer("top-op", instructions=INSTRUCTIONS)
 
     def tool(extra: str = ""):
@@ -465,39 +502,68 @@ def create_server(session: Session | None = None) -> MCPServer:
         p = session.set_material(project_id, E=E, nu=nu)
         return {"project_id": p.id, "material": _dump(p.material)}
 
+    def _target_or_selection(project_id: str, target: str | None, selection: dict | None) -> Any:
+        if (target is None) == (selection is None):
+            raise ValueError(
+                "give exactly one of target (surface labels such as 'S3' or 'S3,S5-S7', see "
+                "show_model / list_entities) or selection (a JSON selection)"
+            )
+        if target is not None:
+            return session.label_selection(project_id, target)
+        return parse_selection(selection)
+
     @tool(SELECTION_HELP)
     def add_load(
-        project_id: str, selection: dict, force: list[float], case: int = 0, name: str = ""
+        project_id: str,
+        force: list[float],
+        target: str | None = None,
+        selection: dict | None = None,
+        case: int = 0,
+        name: str = "",
     ) -> dict:
-        """Apply a force to the surface nodes a selection resolves to. force is the TOTAL force
-        vector [fx,fy,fz] in your unit system, split equally over the selected nodes. Loads with
-        the same `case` act together; compliance is summed over cases (use different cases for load
-        scenarios that never occur at the same time). Returns the stored load (with its id) and what
-        the selection resolved to."""
-        sel = parse_selection(selection)
+        """Apply a force to the surface nodes of `target` or of a `selection`. target = surface
+        labels from show_model / list_entities / get_selection, e.g. "S7" or "S7,S9-S11" (stored
+        as a facets selection on the design mesh); selection = a JSON selection (below) for regions
+        no surface covers. Give exactly one. force is the TOTAL force vector [fx,fy,fz] in your
+        unit system, split equally over the selected nodes. Loads with the same `case` act
+        together; compliance is summed over cases (use different cases for load scenarios that
+        never occur at the same time). Returns the stored load with its id and label (L#) and what
+        it resolved to; confirm it to the user by label."""
+        sel = _target_or_selection(project_id, target, selection)
         stored = session.add_load(
             project_id,
             LoadSpec(id="", name=name, selection=sel, force=force, case=case),
         )
+        project = session.get_project(project_id)
+        index = next(i for i, x in enumerate(project.loads) if x.id == stored.id)
         return {
+            "label": f"L{index + 1}",
             "load": _dump(stored),
             "resolved": _resolved(project_id, stored.selection),
         }
 
     @tool(SELECTION_HELP)
     def add_support(
-        project_id: str, selection: dict, fix: list[bool] | None = None, name: str = ""
+        project_id: str,
+        target: str | None = None,
+        selection: dict | None = None,
+        fix: list[bool] | None = None,
+        name: str = "",
     ) -> dict:
-        """Fix the surface nodes a selection resolves to. fix = [x,y,z] flags for the constrained
-        translations (default [true,true,true] = fully clamped; [false,false,true] = only z is held,
-        a roller). A project needs at least one support and one load, and the supports must stop all
-        rigid-body motion."""
-        sel = parse_selection(selection)
+        """Fix the surface nodes of `target` (surface labels such as "S3" or "S3,S4") or of a JSON
+        `selection`; give exactly one. fix = [x,y,z] flags for the constrained translations
+        (default [true,true,true] = fully clamped; [false,false,true] = only z is held, a roller).
+        A project needs at least one support and one load, and the supports must stop all
+        rigid-body motion. Returns the stored support with its id and label (F#)."""
+        sel = _target_or_selection(project_id, target, selection)
         stored = session.add_support(
             project_id,
             SupportSpec(id="", name=name, selection=sel, fix=fix or [True, True, True]),
         )
+        project = session.get_project(project_id)
+        index = next(i for i, x in enumerate(project.supports) if x.id == stored.id)
         return {
+            "label": f"F{index + 1}",
             "support": _dump(stored),
             "resolved": _resolved(project_id, stored.selection),
         }
@@ -540,19 +606,55 @@ def create_server(session: Session | None = None) -> MCPServer:
         }
 
     @tool()
+    def add_zone(
+        project_id: str,
+        kind: Literal["box", "sphere", "cylinder"],
+        center: list[float],
+        size: list[float],
+        mode: Literal["keep_in", "keep_out"] = "keep_out",
+        axis: list[float] | None = None,
+        name: str = "",
+    ) -> dict:
+        """Add a keep_in (forced solid) or keep_out (forced void) zone as a new body B#, in WORLD
+        coordinates (the frame of list_entities / describe_mesh with project_id). kind box: size =
+        [sx, sy, sz] side lengths, axis aligned, centred on center; sphere: size = [radius];
+        cylinder: size = [radius, height], centred on center, along axis (default [0,1,0]). Use
+        keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material that
+        must exist (a boss, a pad). keep_in also extends the design domain. Zones are voxelized
+        like the design, so make them at least two elements thick. Remove with
+        remove_entities("B#"). Then show_model so the user sees the new B#."""
+        out = session.add_zone(project_id, kind, center, size, mode, axis, name)
+        return {**out, "ref_model": _dump(out["ref_model"])}
+
+    @tool()
     def remove_load(project_id: str, load_id: str) -> dict:
-        """Remove a load by id (ids are in the add_load result and in get_project)."""
-        return _brief(session.remove_load(project_id, load_id))
+        """Remove a load by id or by label ("load1" or "L1"; see get_project / list_entities).
+        The loads after it renumber (L3 becomes L2)."""
+        return _brief(
+            session.remove_load(project_id, session.item_id(project_id, "loads", load_id))
+        )
 
     @tool()
     def remove_support(project_id: str, support_id: str) -> dict:
-        """Remove a support by id (ids are in the add_support result and in get_project)."""
-        return _brief(session.remove_support(project_id, support_id))
+        """Remove a support by id or by label ("support1" or "F1"). The supports after it
+        renumber."""
+        sid = session.item_id(project_id, "supports", support_id)
+        return _brief(session.remove_support(project_id, sid))
 
     @tool()
     def remove_ref_model(project_id: str, ref_id: str) -> dict:
-        """Remove a reference model by id."""
-        return _brief(session.remove_ref_model(project_id, ref_id))
+        """Remove a reference model by id or by body label ("ref1" or "B2"; B1 is the design)."""
+        rid = session.item_id(project_id, "ref_models", ref_id)
+        return _brief(session.remove_ref_model(project_id, rid))
+
+    @tool()
+    def remove_entities(project_id: str, labels: str) -> dict:
+        """Remove loads (L#), supports (F#) and reference bodies (B2.., not the design B1) named by
+        label in one go, e.g. "L1,F2" or "L1-L3". Labels after the removed ones renumber, so call
+        list_entities or show_model before using labels again. Returns what was removed and the
+        project summary."""
+        out = session.remove_labels(project_id, labels)
+        return {"removed": out["removed"], "project": _brief(out["project"])}
 
     # ---- checking -------------------------------------------------------------------------------
 
@@ -760,6 +862,158 @@ def create_server(session: Session | None = None) -> MCPServer:
         relative to the case file and are uploaded; selection shorthands are accepted. Returns the
         project summary."""
         return _brief(session.load_case(path))
+
+    # ---- numbered entities and the viewer -------------------------------------------------------
+
+    def _project_for(project_id: str | None, run_id: str | None) -> str:
+        if project_id:
+            return project_id
+        if run_id:
+            return session.get_run(run_id).project_id
+        return session.default_project().id
+
+    @tool()
+    def show_model(
+        project_id: str | None = None, run_id: str | None = None, select: str | None = None
+    ) -> CallToolResult:
+        """Open the project in the viewer in the user's browser (served from this process, opened
+        once per project) and list its numbered entities: surfaces S#, bodies
+        B#, loads L#, supports F#, and the result regions R# of the latest finished run (or of
+        run_id). The user clicks entities to select them; read that with get_selection. Call it
+        right after create_project, after adding loads/supports, and after a run. project_id
+        defaults to the run's project, else the most recently changed project. select = labels
+        to highlight for the user (e.g. "S3,S7"; replaces the current selection). The text result
+        lists every entity and gives the viewer URL."""
+        pid = _project_for(project_id, run_id)
+        if select:
+            ent.write_selection(session.store, pid, select, run_id, source="ai")
+        model = session.entities(pid, run_id)
+        sel = ent.selection_details(session.store, pid, model)
+        hint = standalone_hint(pid, model.live_run_id or model.run_id)
+        project = session.get_project(pid)
+        head = f"project {pid} ({project.name})"
+        if model.run_id:
+            head += f", result regions from run {model.run_id}"
+        if model.live_run_id:
+            head += f"; run {model.live_run_id} is still going (the viewer follows it)"
+        lines = [head, ent.entities_text(model)]
+        labels = sel["labels"]
+        lines.append(
+            f"selected in the viewer: {ent.compress_labels(labels)}" if labels else
+            "nothing selected yet: ask the user to click entities in the viewer or name them"
+        )  # fmt: skip
+        if sel["stale"]:
+            lines.append(f"selection labels that no longer exist: {', '.join(sel['stale'])}")
+        browser = open_standalone(pid, model.live_run_id or model.run_id)
+        _log(f"viewer {browser}")
+        if browser["opened"]:
+            lines.append(f"viewer opened in the user's browser: {browser['url']}")
+        elif browser["served"]:
+            lines.append(f"viewer (already opened once, or no browser here; give the user the "
+                         f"link): {browser['url']}")  # fmt: skip
+        else:
+            lines.append(f"viewer could not be started ({browser.get('error')}): {hint['how']}: "
+                         f"{hint['standalone_url']}")  # fmt: skip
+        structured = {
+            "project_id": pid,
+            # a live run: the viewer shows the part now and follows the run
+            "run_id": model.live_run_id or model.run_id,
+            "project_name": project.name,
+            "counts": model.counts(),
+            "selection": labels,
+            "standalone": hint,
+            "browser": browser,
+        }
+        return CallToolResult(
+            content=[TextContent(type="text", text="\n".join(lines))],
+            structured_content=structured,
+        )
+
+    @tool()
+    def list_entities(
+        project_id: str,
+        kind: Literal["surfaces", "bodies", "loads", "supports", "regions"] | None = None,
+        run_id: str | None = None,
+        polylines: bool = False,
+    ) -> dict:
+        """The numbered entities of a project as JSON (all kinds, or one). surfaces: label S#,
+        facet_id, kind plane|cylinder|sphere|other, area, centroid, bbox, normal (planes), axis +
+        radius (cylinders: holes, bosses, fillets), n_triangles; all in WORLD coordinates. bodies:
+        B1 design + reference bodies with role keep_in|keep_out and ref_id. loads: L#, id, force,
+        direction, magnitude, case, targets (S# it acts on), n_nodes and anchor (centroid of the
+        resolved grid nodes). supports: F#, id, fix, targets, normal, n_nodes, anchor. regions
+        (latest finished run, or run_id): R#, kind member|node|blob, length, thickness_mean,
+        thickness_min (world units), volume, centroid, neighbors (touching R#); polylines=true adds
+        each member's centre line."""
+        regions = kind in (None, "regions")
+        model = session.entities(project_id, run_id, regions=regions)
+        return model.to_json(kind, polylines=polylines)
+
+    @tool()
+    def describe_entity(project_id: str, label: str, run_id: str | None = None) -> dict:
+        """Details of one or more entities by label ("S3", "R2", "L1", "S3,S5-S7"): the
+        list_entities row plus, for surfaces, the selection JSON a load/support on it stores and
+        its triangle ids (first 500); for loads/supports, their stored selection; for regions, the
+        full centre line and the volume share of the result."""
+        model = session.entities(project_id, run_id)
+        rows = model.lookup(label)
+        project = session.get_project(project_id)
+        out = []
+        for row in rows:
+            row = dict(row)
+            prefix = row["label"][0]
+            if prefix == "S":
+                tris = model.surface_triangles(row["label"])
+                row["selection"] = ent.surface_selection(model, row["label"]).model_dump()
+                row["triangles"] = tris[:500].tolist()
+                row["triangles_truncated"] = bool(tris.size > 500)
+            elif prefix == "L":
+                row["stored_selection"] = _dump(project.loads[int(row["label"][1:]) - 1].selection)
+            elif prefix == "F":
+                spec = project.supports[int(row["label"][1:]) - 1]
+                row["stored_selection"] = _dump(spec.selection)
+            elif prefix == "R":
+                reg = next(r for r in model.region_objs if r.id == row["region_id"])
+                row["polyline"] = reg.polyline.tolist()
+                total = sum(r.volume for r in model.region_objs) or 1.0
+                row["volume_share"] = reg.volume / total
+            out.append(row)
+        return {"project_id": project_id, "run_id": model.run_id, "entities": out}
+
+    @tool()
+    def get_selection(project_id: str | None = None) -> dict:
+        """What the user has selected in the viewer: labels in click order,
+        each with its entity row (geometry, ids), when it was set and by whom (viewer | ai), and
+        `stale` labels that no longer exist (a load was removed, a new run renumbered R#). Call it
+        whenever the user says "this", "these", "the one I clicked". project_id defaults to the
+        most recently changed project."""
+        pid = project_id or session.default_project().id
+        out = session.selection(pid)
+        if not out["labels"]:
+            out["hint"] = (
+                "nothing selected: ask the user to click entities in the viewer (show_model) "
+                "or to name them (S#, B#, L#, F#, R#)"
+            )
+        return out
+
+    @tool()
+    def thicken_region(
+        project_id: str,
+        regions: str,
+        extra: float = 0.0,
+        mode: Literal["keep_in", "keep_out"] = "keep_in",
+        run_id: str | None = None,
+        name: str = "",
+    ) -> dict:
+        """Lock result regions as a passive body for the next run. regions = labels such as "R2"
+        or "R1,R4" (latest finished run of the project, or run_id). keep_in (default): forced
+        solid, grown by `extra` world units (mesh units, e.g. mm; 0 = as it is) and clipped to the
+        design domain: use it to keep or reinforce a member the user likes. keep_out: forced
+        void: use it to forbid material where a member was. The region is meshed and added as a
+        reference body (a new B#), so it can be removed with remove_entities("B#") and survives
+        grid changes. Returns the body label, ref_model, n_voxels and volume; re-run afterwards."""
+        out = session.thicken_region(project_id, regions, extra, mode, run_id, name)
+        return {**out, "ref_model": _dump(out["ref_model"])}
 
     # ---- meta -----------------------------------------------------------------------------------
 

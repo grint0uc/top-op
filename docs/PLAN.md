@@ -374,7 +374,7 @@ Version 0.3.0, the first public release (MIT, `CHANGELOG.md` has the per-version
 | Area | Status |
 |------|--------|
 | Struts | `core/struts.py`: minimum-volume truss layout LP (HiGHS, multi-case, retried with more candidate bars when the capped set is infeasible) and medial-axis skeleton; capsule meshing unioned with keep-ins, FE verification against the SIMP result. Exposed as `topop struts`, MCP `generate_struts`, `Session.generate_struts`, `POST /api/runs/{id}/struts` + `GET .../struts.stl`. |
-| GUI | CAD-style workbench: ribbon with workflow tabs (Model, Boundary Conditions, Domain, Optimize, Results), feature tree, property pages, status bar, light and dark themes. Screenshots in `docs/img/gui-*.png`. |
+| GUI | (v0.3) CAD-style workbench with ribbon, feature tree and property pages. Replaced in v0.4 by the numbered browser viewer (`web/`, opened by `show_model` and served at `/viewer`); the AI does the work through the MCP tools. |
 | Lite | `lite/`: single-page in-browser version (STL import, face selection, keep boxes, OC SIMP in a Web Worker, STL export, about 40k elements max), for trying top-op without installing. Hosted link still to be added to the README. |
 | Release | `LICENSE` (MIT), package metadata in `pyproject.toml` (the wheel ships `topop/server/static`), `CONTRIBUTING.md`, issue and PR templates, `.github/workflows/release.yml` (tag `v*` -> build, GitHub release with wheel + sdist, notes from the changelog section). Install from git with `uv tool install`, `pipx` or `pip`. |
 

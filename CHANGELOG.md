@@ -7,44 +7,88 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+- The viewer now opens in your browser (started by `show_model`) instead of inline in the chat.
+- Removed the MCP Apps plumbing: the `ui://topop/viewer.html` resource, the viewer-only tools
+  `viewer_state`, `set_selection` and `run_progress` (the viewer uses the REST routes), the
+  `@modelcontextprotocol/ext-apps` SDK and the "Tell Claude" button. 39 tools.
+
+top-op is now an AI plugin. An AI assistant does every step through the MCP server, and the user
+points at numbered entities in a small viewer in the browser. The CAD-style workbench GUI of 0.3.0
+is removed. A desktop app (PyInstaller bundles, `topop app`) and GUI additions built after 0.3.0
+never shipped in a release and are gone as well.
+
 ### Added
-- Desktop app: `topop app` (and `topop-app`) starts the engine on local port 8737 (a free port when it is busy) and opens the GUI in a
-  native window (pywebview, optional `desktop` extra), or the browser when no window is available.
-  PyInstaller bundles for macOS arm64 (.dmg), Windows x64 (.zip) and Linux x64 (.tar.gz) are built by a new
-  `desktop.yml` workflow and attached to GitHub releases; code signing and notarisation run when the signing
-  secrets exist. `make desktop` builds one locally.
+- Numbered entities shared by the user and the AI (`topop/entities.py`): surfaces `S#` (facet id + 1,
+  deterministic per mesh), bodies `B#` (design and keep-in / keep-out reference bodies), loads `L#`,
+  supports `F#` and result regions `R#`. Labels take lists and ranges (`"S3, S5-S7"`); unknown labels
+  are errors that list what exists.
+- Result regions (`topop/core/regions.py`): the thresholded result is thinned to a curve skeleton and
+  split into members (length, mean and minimum thickness), nodes and blobs that partition the solid,
+  numbered longest first, with their neighbours.
+- Inline viewer: one self-contained HTML file (`topop/server/viewer/index.html`, three.js and the MCP
+  Apps SDK inlined, no network requests) served as the MCP App resource `ui://topop/viewer.html` and
+  at `topop serve`'s `/viewer`. It draws the numbered entities with labels, keep-in / keep-out zones,
+  load arrows and support pins, the result coloured by region and a density view; click or
+  shift-click to select, an entity list with keyboard access, light and dark themes, a live density
+  preview while a run goes. In MCP Apps hosts it pushes the selection with `ui/update-model-context`
+  when offered and sends `ui/message` only on a "Tell Claude" click; standalone it uses the REST API
+  and polls for runs and selections the AI makes.
+- MCP tools: `show_model` (opens the viewer; its text lists every entity for clients without one),
+  `list_entities`, `describe_entity`, `get_selection`, `thicken_region` (locks result regions as a
+  keep-in or keep-out body for the next run, optionally grown) and `remove_entities`; viewer-only
+  tools (`_meta.ui.visibility: ["app"]`) `viewer_state`, `set_selection` and `run_progress`.
+  `add_load` / `add_support` take `target="S3,S5"` and return the new label; `remove_load`,
+  `remove_support` and `remove_ref_model` accept `L#`, `F#` and `B#`. `add_zone` makes a box,
+  sphere or cylinder keep-in / keep-out zone (a new `B#`) without a mesh file. `describe_mesh` and
+  `topop describe` show each facet's `S#` label. 42 tools in all.
+- The viewer selection is stored in `<data dir>/selections/<project_id>.json`, shared by `topop mcp`
+  and `topop serve`.
+- REST: `GET /api/projects/{id}/entities`, `GET|PUT /api/projects/{id}/selection`,
+  `GET /api/projects/{id}/viewer-state`, `GET /api/runs/{id}/progress`, `GET /viewer`.
+- Claude Desktop extension: `packaging/mcpb/manifest.json` (MCPB manifest 0.4, server type `uv`,
+  settings for a licence key and the data folder), built, validated, packed and smoke-tested by
+  `make mcpb` (`packaging/build_mcpb.py`) and by the new `extension.yml` workflow on Linux, macOS and
+  Windows; `release.yml` attaches the `.mcpb` to the release.
+- Claude Code plugin and marketplace: `plugin/` (MCP server via `uvx`, a `licence_key` setting, the
+  `topology-optimization` skill) and `.claude-plugin/marketplace.json`; `make plugin` validates both.
 - Soft licence keys: `topop license status | activate | deactivate`, checked offline (Ed25519), stored in the
   per-OS settings folder or given in `TOPOP_LICENSE_KEY`. Nothing is ever blocked; without a valid key the
-  CLI prints one non-commercial notice line, the GUI shows a "Non-commercial use" badge, and every STL export
-  (GUI download, strut STL, MCP, `topop run`, `topop struts`) carries the licence status in its header, as do
-  the `license` fields of `run.json` / `struts.json`. Diagnostics never include the licensee or licence id. Maintainer tool `scripts/license_tool.py` (keygen, issue, verify).
+  CLI prints one non-commercial notice line and every STL export (strut STL, MCP, REST, `topop run`,
+  `topop struts`) carries the licence status in its header, as do the `license` fields of `run.json` /
+  `struts.json`. Diagnostics never include the licensee or licence id. Maintainer tool
+  `scripts/license_tool.py` (keygen, issue, verify).
 - API: `GET /api/about` (version, release date, licence status, optional update check with
-  `TOPOP_UPDATE_CHECK=1`), `POST` / `DELETE /api/license`, `GET /api/diagnostics`; MCP tool `about`.
+  `TOPOP_UPDATE_CHECK=1`), `POST` / `DELETE /api/license`, `GET /api/diagnostics`; MCP tools `about`
+  and `diagnostics`.
 - Built-in sample projects (L-bracket, cantilever, simply supported beam) shipped in the package:
-  `GET /api/examples`, `POST /api/examples/{id}/project`.
-- GUI: welcome window with one-click samples, Help menu (user guide, keyboard shortcuts, About), About
-  dialog with licence key entry and "Copy diagnostics", status-bar licence badge, material presets (steel
-  S235/S355, aluminium 6061-T6, Ti-6Al-4V, PLA, PETG, PA12), unit-system labels (no conversion),
-  safety-factor helper for the stress limit, exports named after the project, an app icon and favicon.
+  `GET /api/examples`, `POST /api/examples/{id}/project`, MCP tools `list_samples` and `open_sample`.
 - CLI `topop diagnostics [--json]` and `topop samples [--json]`; `topop run <sample-id>` runs a built-in
-  sample. MCP tools `diagnostics`, `list_samples` and `open_sample`.
-- The desktop bundles and archives carry `LICENSE`, `COMMERCIAL-LICENSE.md`, `PRICING.md` and a generated
-  `THIRD_PARTY_LICENSES.txt` (licence texts of every bundled open-source package, plus the LGPL notice of
-  the OCCT kernel in STEP builds).
-- Docs: `docs/USER_GUIDE.md`, `docs/TROUBLESHOOTING.md`, `docs/VALIDATION.md` (with
-  `tests/test_validation.py` and `scripts/validation_report.py`), `docs/LICENSING_OPS.md`.
+  sample.
+- Docs: `docs/USER_GUIDE.md` (the conversation workflow), `docs/TROUBLESHOOTING.md`,
+  `docs/VALIDATION.md` (with `tests/test_validation.py` and `scripts/validation_report.py`),
+  `docs/LICENSING_OPS.md`.
 
 ### Changed
 - License changed from MIT to PolyForm Noncommercial 1.0.0: free for non-commercial use, commercial use
   needs a separate license. v0.3.0 and earlier stay MIT.
 - Added commercial plans and terms: `PRICING.md` and `COMMERCIAL-LICENSE.md` (draft).
-- GUI error messages are in plain words: field names instead of raw paths, the user's own force and
-  fixture names instead of zero-based indices, a "Lost connection to the top-op engine" notice with Retry;
-  the original text stays behind "Details".
-- GUI dialogs use native modal `<dialog>` elements (focus trapped, Escape closes, focus returns).
+- `web/` now holds only the viewer (TypeScript, three.js, `@modelcontextprotocol/ext-apps`); React,
+  zustand and the mock backend are gone. `make build` writes `topop/server/viewer/index.html`, and
+  `topop/server/static/index.html` redirects `/` to `/viewer`. `make static-check` compares both.
+- The Playwright suite tests the standalone viewer against a real server and the MCP Apps bridge
+  inside a fake host page.
+- The MCP server instructions describe the label workflow (show the model, let the user point, add
+  supports and loads by label, discuss results by region).
+- `Session.run` keeps a live density frame per iteration for `run_progress`.
 - `cryptography` is a new runtime dependency.
 - The development version is now 0.4.0.dev0 (0.3.0 was the last MIT release).
-- README: the desktop download comes first; the Python install moved under "Power users".
+- README and user guide rewritten around installing the plugin and talking to the AI.
+
+### Removed
+- The CAD-style workbench GUI from 0.3.0 (ribbon, feature tree, property pages, face picking and
+  painting, gizmo primitives, in-browser project files). Everything it did is reachable through the
+  MCP tools, except making box / sphere / cylinder keep-in or keep-out zones from numbers, which now
+  needs a mesh file.
 
 ## [0.3.0] - 2026-11-27
 

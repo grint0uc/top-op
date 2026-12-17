@@ -1,0 +1,204 @@
+// The single-file viewer served by `topop serve` at /viewer, talking to its REST API. Everything here hits the real
+// server (fresh data dir).
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test } from '@playwright/test';
+import { contrastIssues, focusInfo } from './a11y-helpers';
+import { anchorPoint, openExample, serverSelection, startSmallRun, visibleLabels, waitReady, waitRunDone } from './helpers';
+
+test.use({ viewport: { width: 1100, height: 700 } });
+
+test('/ redirects to the viewer, which opens the newest project', async ({ page, request }) => {
+  await openExample(request, 'bracket');
+  await page.goto('/');
+  await expect(page).toHaveURL(/\/viewer$/);
+  await waitReady(page);
+  await expect(page.locator('#title')).toHaveText(/^· \S/);
+  expect(await page.evaluate(() => window.__topopViewer!.state!.project_id)).toMatch(/^[0-9a-f]+$/);
+});
+
+test('numbered entities: labels, list, bodies, loads and supports', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  const labels = await visibleLabels(page);
+  expect(labels.filter((l) => l.startsWith('S')).length).toBeGreaterThanOrEqual(3);
+  // loads and supports are always labelled (dimmed when behind the part)
+  expect(labels).toEqual(expect.arrayContaining(['L1', 'F1']));
+  await expect(page.locator('.lbl[data-label="S2"]')).toBeVisible();
+  // the list (open at this width) has every kind the project has
+  const list = page.getByRole('navigation', { name: 'Numbered entities' });
+  await expect(list.getByRole('heading', { name: /^Surfaces \(\d+\)$/ })).toBeVisible();
+  await expect(list.getByRole('button', { name: /^B2 keep-out zone/ })).toBeVisible();
+  await expect(list.getByRole('button', { name: /^L1 / })).toBeVisible();
+  await expect(list.getByRole('button', { name: /^F1 fixed/ })).toBeVisible();
+  // hover shows a tooltip with the entity's description
+  await page.getByRole('button', { name: 'Labels' }).click(); // labels off: the anchor point is the canvas itself
+  const s2 = await anchorPoint(page, 'S2');
+  await page.mouse.move(s2.x, s2.y);
+  await expect(page.getByRole('tooltip')).toContainText('S2');
+  await expect(page.getByRole('tooltip')).toContainText('plane surface');
+});
+
+test('clicking selects: canvas pick, shift-add, chips, clear; the server has the selection', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  const chips = page.locator('#chips .chip');
+
+  // a click on the surface itself (labels off so nothing covers the anchor)
+  await page.getByRole('button', { name: 'Labels' }).click();
+  const s2 = await anchorPoint(page, 'S2');
+  await page.mouse.click(s2.x, s2.y);
+  await expect(chips).toHaveText(['S2×']);
+  await expect(page.locator('#live')).toHaveText('Selected S2');
+  await expect.poll(() => serverSelection(request, p.id)).toEqual(['S2']);
+  await page.getByRole('button', { name: 'Labels' }).click();
+
+  // shift-click on a number label adds
+  await page.locator('.lbl[data-label="L1"]').click({ modifiers: ['Shift'] });
+  await expect(chips).toHaveText(['S2×', 'L1×']);
+  await expect.poll(() => serverSelection(request, p.id)).toEqual(['S2', 'L1']);
+
+  // a plain click on another one replaces the selection; clicking it again deselects it
+  await page.locator('.lbl[data-label="F1"]').click();
+  await expect(chips).toHaveText(['F1×']);
+  await page.locator('.lbl[data-label="F1"]').click();
+  await expect(chips).toHaveCount(0);
+  await expect.poll(() => serverSelection(request, p.id)).toEqual([]);
+
+  // chip remove and Clear
+  await page.locator('.lbl[data-label="L1"]').click();
+  await page.locator('.lbl[data-label="F1"]').click({ modifiers: ['Shift'] });
+  await page.getByRole('button', { name: 'Remove L1' }).click();
+  await expect(chips).toHaveText(['F1×']);
+  await page.getByRole('button', { name: 'Clear' }).click();
+  await expect(chips).toHaveCount(0);
+  await expect.poll(() => serverSelection(request, p.id)).toEqual([]);
+});
+
+test('keyboard: Tab through the entity list, Enter toggles, the change is announced', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  const s3 = page.getByRole('button', { name: /^S3 / });
+  for (let i = 0; i < 40 && !(await s3.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+  await expect(s3).toBeFocused();
+  const focus = await focusInfo(page);
+  expect(focus?.visible).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect(s3).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#live')).toHaveText('Selected S3');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter'); // S4 joins (the list works like checkboxes)
+  await expect(page.locator('#chips .chip')).toHaveText(['S3×', 'S4×']);
+  await expect.poll(() => serverSelection(request, p.id)).toEqual(['S3', 'S4']);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#chips .chip')).toHaveCount(0);
+});
+
+test('a selection made by the AI (show_model select=...) shows up', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  // what topop.entities.write_selection(source="ai") writes; `topop mcp` and `topop serve` share the data dir
+  const file = join(process.env.TOPOP_E2E_DATA_DIR!, 'selections', `${p.id}.json`);
+  writeFileSync(file, JSON.stringify({ labels: ['S3', 'L1'], run_id: null, updated_at: new Date().toISOString(), source: 'ai' }));
+  await expect(page.locator('#chips .chip')).toHaveText(['S3×', 'L1×'], { timeout: 10_000 });
+});
+
+test('live run: density preview while it runs, then the result with R# regions and a density slider', async ({ page, request }) => {
+  const p = await openExample(request, 'cantilever');
+  const run = await startSmallRun(request, p, 40);
+  await page.goto(`/viewer?project=${p.id}&run=${run}`);
+  await page.waitForFunction(() => (window.__topopViewer?.loads ?? 0) >= 1);
+  // either we caught it running (progress + voxels) or it already finished; both end with the result
+  await waitRunDone(request, run);
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.state?.run_id), { timeout: 20_000 }).toBe(run);
+  await expect.poll(async () => (await visibleLabels(page)).filter((l) => l.startsWith('R')).length).toBeGreaterThan(0);
+  await expect(page.getByRole('button', { name: 'Result' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Ghost' })).toHaveAttribute('aria-pressed', 'true');
+  const list = page.getByRole('navigation', { name: 'Numbered entities' });
+  await expect(list.getByRole('heading', { name: /^Regions \(\d+\)$/ })).toBeVisible();
+
+  // R# selectable like everything else
+  const r1 = list.getByRole('button', { name: /^R1 / });
+  await r1.click();
+  await expect.poll(() => serverSelection(request, p.id)).toEqual(['R1']);
+
+  // density voxels of the stored result, threshold slider
+  await page.getByRole('button', { name: 'Density' }).click();
+  await expect(page.getByLabel(/Density ≥/)).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.densityCells())).toBeGreaterThan(0);
+  const before = await page.evaluate(() => window.__topopViewer!.densityCells());
+  await page.getByLabel(/Density ≥/).fill('0.9');
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.densityCells())).not.toBe(before);
+});
+
+test('a run started elsewhere (by the AI) is picked up', async ({ page, request }) => {
+  const p = await openExample(request, 'beam');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  expect(await page.evaluate(() => window.__topopViewer!.state!.run_id)).toBeNull();
+  const run = await startSmallRun(request, p, 30);
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.state?.run_id), { timeout: 90_000 }).toBe(run);
+  await expect.poll(async () => (await visibleLabels(page)).some((l) => l.startsWith('R'))).toBe(true);
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`accessibility (${scheme}): axe, contrast`, async ({ page, request }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    const p = await openExample(request, 'bracket');
+    await page.goto(`/viewer?project=${p.id}`);
+    await waitReady(page);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
+    await page.locator('.lbl[data-label="L1"]').click(); // a chip and a selected label in the scan
+    const axe = await new AxeBuilder({ page }).analyze();
+    expect(axe.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
+    expect(await contrastIssues(page)).toEqual([]);
+  });
+}
+
+test('compact size (600 x 450): list becomes a drawer, nothing overflows', async ({ page, request }) => {
+  await page.setViewportSize({ width: 600, height: 450 });
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  await expect(page.getByRole('navigation', { name: 'Numbered entities' })).toBeHidden();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(overflow).toBe(false);
+  await page.getByRole('button', { name: 'List' }).click();
+  await expect(page.getByRole('navigation', { name: 'Numbered entities' })).toBeVisible();
+  expect((await visibleLabels(page)).length).toBeGreaterThan(2);
+});
+
+test('labels move to a visible part of their entity: bolt holes from the top, long members in iso', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  // the vertical holes of the base plate: their centroid is on the axis, inside the hole
+  const holes = await page.evaluate(() =>
+    window.__topopViewer!.state!.entities.surfaces
+      .filter((s) => s.kind === 'cylinder' && !!s.axis && Math.abs(s.axis[2]) > 0.99)
+      .map((s) => s.label),
+  );
+  expect(holes.length).toBeGreaterThanOrEqual(4);
+  await page.locator('[data-view="top"]').click();
+  const missing = async (labels: string[]) => {
+    const seen = new Set(await visibleLabels(page));
+    return labels.filter((l) => !seen.has(l));
+  };
+  await expect.poll(() => missing(holes), { timeout: 10_000 }).toEqual([]);
+
+  // after a run: the longest members (R1-R3) are labelled in the default iso view
+  const run = await startSmallRun(request, p, 40);
+  await waitRunDone(request, run);
+  await page.goto(`/viewer?project=${p.id}&run=${run}`);
+  await waitReady(page);
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.state?.run_id), { timeout: 20_000 }).toBe(run);
+  const longest = await page.evaluate(() => window.__topopViewer!.state!.entities.regions.slice(0, 3).map((r) => r.label));
+  expect(longest).toEqual(['R1', 'R2', 'R3']);
+  await expect.poll(() => missing(longest), { timeout: 10_000 }).toEqual([]);
+});
