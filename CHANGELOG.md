@@ -7,6 +7,7 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+- Viewer colours: white page, light-blue part, red loads, dark-blue supports (load/support surfaces are painted), yellow picks, green keep-in, black keep-out; red UI accent; one light theme, no gradients.
 - The viewer now opens in your browser (started by `show_model`) instead of inline in the chat.
 - Removed the MCP Apps plumbing: the `ui://topop/viewer.html` resource, the viewer-only tools
   `viewer_state`, `set_selection` and `run_progress` (the viewer uses the REST routes), the

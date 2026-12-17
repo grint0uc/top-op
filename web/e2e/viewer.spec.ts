@@ -152,7 +152,9 @@ for (const scheme of ['light', 'dark'] as const) {
     const p = await openExample(request, 'bracket');
     await page.goto(`/viewer?project=${p.id}`);
     await waitReady(page);
-    await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
+    // one light theme whatever the OS says: white page and viewport, no gradient
+    const bg = await page.evaluate(() => [document.body, document.querySelector('.view')!].map((e) => getComputedStyle(e)).map((c) => c.backgroundColor + c.backgroundImage));
+    expect(bg).toEqual(['rgb(255, 255, 255)none', 'rgb(255, 255, 255)none']);
     await page.locator('.lbl[data-label="L1"]').click(); // a chip and a selected label in the scan
     const axe = await new AxeBuilder({ page }).analyze();
     expect(axe.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);

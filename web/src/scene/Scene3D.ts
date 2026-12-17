@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { b64bytes, b64f32, b64u32, kindOf, numOf } from '../labels';
 import type { DensityPreview, LoadRow, MeshPart, SupportRow, Vec3, ViewerState } from '../types';
-import { DARK, LIGHT, type Palette, mix, regionColor, surfaceColor, viridis } from './colors';
+import { PALETTE, type Palette, densityColor, mix, regionColor, surfaceColor } from './colors';
 
 export type StandardView = 'iso' | 'top' | 'front' | 'right';
 export type DesignMode = 'solid' | 'ghost' | 'hidden';
@@ -182,8 +182,8 @@ export class Scene3D {
   private readonly densityGroup = new THREE.Group();
   private readonly raycaster = new THREE.Raycaster();
   private readonly ro: ResizeObserver;
-  private pal: Palette = LIGHT;
-  private dark = false;
+  private pal: Palette = PALETTE;
+  private surfRole = new Map<string, number>();
   private dirty = true;
   private raf = 0;
   private tween = 0;
@@ -209,7 +209,7 @@ export class Scene3D {
     this.renderer.setClearColor(0x000000, 0);
     this.camera.up.set(0, 0, 1);
     this.scene.add(this.camera);
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x404654, 1.5));
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x9aa4b2, 1.7));
     const sun = new THREE.DirectionalLight(0xffffff, 2.0);
     sun.position.set(0.6, 0.8, 1.2);
     this.camera.add(sun); // the light follows the camera: every side is lit
@@ -326,6 +326,10 @@ export class Scene3D {
 
     for (const l of ents.loads) this.addLoad(l);
     for (const f of ents.supports) this.addSupport(f);
+    // the surfaces a load / support sits on are painted in its colour (supports win over loads)
+    this.surfRole.clear();
+    for (const l of ents.loads) for (const t of l.targets) this.surfRole.set(t, this.pal.load);
+    for (const f of ents.supports) for (const t of f.targets) this.surfRole.set(t, this.pal.support);
 
     this.applyColors();
     this.applyDesignMode();
@@ -400,12 +404,6 @@ export class Scene3D {
     this.applyColors();
   }
 
-  setTheme(dark: boolean): void {
-    this.dark = dark;
-    this.pal = dark ? DARK : LIGHT;
-    this.applyColors();
-  }
-
   setDesignMode(mode: DesignMode): void {
     this.designMode = mode;
     this.applyDesignMode();
@@ -454,7 +452,9 @@ export class Scene3D {
       const allHover = this.hovered === 'B1';
       for (let t = 0; t < d.surf.length; t++) {
         const lab = d.surf[t] ? `S${d.surf[t]}` : '';
-        surfaceColor(d.surf[t]!, this.dark, c);
+        const role = lab ? this.surfRole.get(lab) : undefined;
+        if (role !== undefined) c.set(role);
+        else surfaceColor(d.surf[t]!, c);
         if (lab && this.selected.has(lab)) c.set(p.accent);
         else if (lab && lab === this.hovered) mix(c, p.hover, 0.55);
         else if (allSel) mix(c, p.accent, 0.35);
@@ -473,7 +473,7 @@ export class Scene3D {
       const arr = col.array as Float32Array;
       for (let t = 0; t < r.region.length; t++) {
         const lab = r.region[t] ? `R${r.region[t]}` : '';
-        regionColor(r.region[t]!, this.dark, c);
+        regionColor(r.region[t]!, c);
         if (lab && this.selected.has(lab)) c.set(p.accent);
         else if (lab && lab === this.hovered) mix(c, 0xffffff, 0.45);
         for (let k = 0; k < 3; k++) arr.set([c.r, c.g, c.b], (t * 3 + k) * 3);
@@ -569,7 +569,7 @@ export class Scene3D {
       const k = cells[3 * s + 2]!;
       m.makeScale(h * 0.96, h * 0.96, h * 0.96).setPosition(o[0] + h * (i + 0.5), o[1] + h * (j + 0.5), o[2] + h * (k + 0.5));
       d.inst.setMatrixAt(s, m);
-      d.inst.setColorAt(s, viridis(at(i, j, k) / 255, c));
+      d.inst.setColorAt(s, densityColor(at(i, j, k) / 255, c));
     }
     d.inst.count = n;
     d.inst.instanceMatrix.needsUpdate = true;

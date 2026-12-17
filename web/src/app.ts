@@ -85,9 +85,6 @@ export class ViewerApp {
 
   /** /viewer?project=<id>[&run=<id>] (show_model opens that URL); no project: the most recently changed one. */
   async start(): Promise<void> {
-    const dark = matchMedia('(prefers-color-scheme: dark)');
-    this.applyTheme(dark.matches);
-    dark.addEventListener('change', (e) => this.applyTheme(e.matches));
     this.notice('Waiting for the model…', 'loading');
     const q = new URLSearchParams(location.search);
     let project = q.get('project');
@@ -521,10 +518,6 @@ export class ViewerApp {
     $('notice').hidden = true;
   }
 
-  private applyTheme(dark: boolean): void {
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    this.scene.setTheme(dark);
-  }
 }
 
 function errText(e: unknown): string {

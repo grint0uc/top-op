@@ -1,51 +1,28 @@
 /* top-op viewer: a browser page that fills the window. */
 :root {
   --bg: #ffffff;
-  --bg2: #f3f5f8;
-  --fg: #17202b;
-  --fg2: #4f5b6a;
-  --line: #cdd4dd;
-  --view-top: #f7f9fb;
-  --view-bot: #e4e9ef;
-  --accent: #1f6feb;
+  --bg2: #f4f5f7;
+  --fg: #16181d;
+  --fg2: #5b6270;
+  --line: #dadde2;
+  --accent: #e0201b; /* UI accent: red */
   --accent-fg: #ffffff;
   --btn: #ffffff;
-  --btn-on: #dbe8ff;
-  --btn-on-fg: #0b3d91;
-  --focus: #1f6feb;
-  --load: #c4202d;
-  --support: #18772f;
-  --region: #6a3fc4;
-  --keep-in: #1e6bc9;
-  --keep-out: #c42a32;
-  --lbl-bg: rgba(255, 255, 255, 0.94);
-  --lbl-fg: #1b2430;
+  --btn-on: #fdeceb;
+  --btn-on-fg: #a3140f;
+  --focus: #e0201b;
+  --pick: #ffc700; /* picked entities: yellow */
+  --pick-soft: #fff4c4;
+  --pick-fg: #16181d;
+  --load: #e0201b;
+  --support: #1d3a8a;
+  --region: #4b4fb0;
+  --keep-in: #2e9e4f;
+  --keep-out: #111111;
+  --lbl-bg: #ffffff;
+  --lbl-fg: #16181d;
   --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   color-scheme: light;
-}
-
-:root[data-theme='dark'] {
-  --bg: #161b22;
-  --bg2: #1d242d;
-  --fg: #e6ebf1;
-  --fg2: #a9b4c2;
-  --line: #36404c;
-  --view-top: #1f2630;
-  --view-bot: #12171d;
-  --accent: #4c9aff;
-  --accent-fg: #06172f;
-  --btn: #222a34;
-  --btn-on: #1c3a66;
-  --btn-on-fg: #d7e7ff;
-  --focus: #79b4ff;
-  --load: #ff7b81;
-  --support: #4fd57a;
-  --region: #b69bff;
-  --keep-in: #7fb6ff;
-  --keep-out: #ff8a8a;
-  --lbl-bg: rgba(22, 27, 34, 0.92);
-  --lbl-fg: #e8edf3;
-  color-scheme: dark;
 }
 
 * {
@@ -153,7 +130,7 @@ button.icon {
   flex: 1;
   position: relative;
   min-width: 0;
-  background: linear-gradient(var(--view-top), var(--view-bot));
+  background: var(--bg);
   overflow: hidden;
 }
 
@@ -186,7 +163,6 @@ canvas {
   color: var(--lbl-fg);
   border: 1.5px solid var(--line);
   white-space: nowrap;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
 }
 
 .lbl.k-L {
@@ -209,14 +185,14 @@ canvas {
 }
 
 .lbl.hov {
-  border-color: var(--accent);
+  border-color: var(--pick);
   z-index: 2;
 }
 
 .lbl.sel {
-  background: var(--accent);
-  color: var(--accent-fg);
-  border-color: var(--accent);
+  background: var(--pick);
+  color: var(--pick-fg);
+  border-color: var(--pick);
   z-index: 3;
 }
 
@@ -236,7 +212,7 @@ canvas {
   background: var(--bg);
   color: var(--fg);
   border: 1px solid var(--line);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+  box-shadow: none;
 }
 
 .tip b {
@@ -335,8 +311,8 @@ canvas {
 }
 
 .ent[aria-pressed='true'] {
-  background: var(--btn-on);
-  color: var(--btn-on-fg);
+  background: var(--pick-soft);
+  color: var(--pick-fg);
 }
 
 .ent .tag {
@@ -360,7 +336,8 @@ canvas {
     top: 0;
     bottom: 0;
     z-index: 6;
-    box-shadow: -4px 0 12px rgba(0, 0, 0, 0.18);
+    box-shadow: none;
+    border-left: 1px solid var(--line);
   }
   .title {
     max-width: 14ch;
@@ -404,11 +381,11 @@ canvas {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--pick);
   border-radius: 12px;
   padding: 0 2px 0 8px;
-  background: var(--btn-on);
-  color: var(--btn-on-fg);
+  background: var(--pick-soft);
+  color: var(--pick-fg);
   font-weight: 600;
   white-space: nowrap;
 }
