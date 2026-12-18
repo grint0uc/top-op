@@ -1,6 +1,7 @@
-// One-line descriptions of the numbered entities (hover tooltip, entity list, the context pushed to the AI).
+// Short descriptions of the numbered entities: feature-tree columns, the tree icon, the hover tooltip.
 import { kindOf, num, vec } from '../labels';
 import type { BodyRow, Entities, LoadRow, RegionRow, SupportRow, SurfaceRow } from '../types';
+import type { IconName } from './icons';
 
 export type Row = SurfaceRow | BodyRow | LoadRow | SupportRow | RegionRow;
 
@@ -11,65 +12,119 @@ export function indexEntities(e: Entities): Map<string, Row> {
 }
 
 const AXES = ['x', 'y', 'z'];
-const ROLE: Record<string, string> = { design: 'design part', keep_in: 'keep-in zone', keep_out: 'keep-out zone' };
+const ROLE: Record<string, string> = {
+  design: 'Design part',
+  keep_in: 'Keep-in zone',
+  keep_out: 'Keep-out zone',
+};
+const SURFACE: Record<string, string> = { plane: 'Plane', cylinder: 'Cylinder', sphere: 'Sphere' };
+const REGION: Record<string, string> = { member: 'Member', node: 'Node', blob: 'Blob' };
 
-/** Short text for list rows: "plane · 3487". */
-export function brief(row: Row): string {
+/** "Ø12", "Ø6", "Ø2.5" */
+const dia = (r: number) => `Ø${num(2 * r).replace(/\.0$/, '')}`;
+const roleName = (b: BodyRow) => ROLE[b.role] ?? 'Reference body';
+const surfaceName = (s: SurfaceRow) => SURFACE[s.kind] ?? 'Face';
+const regionName = (r: RegionRow) => REGION[r.kind] ?? r.kind;
+
+/** "+X", "−Z" for axis-aligned unit directions, else "(0.6, 0, 0.8)". */
+export function axisDir(dir: readonly number[]): string {
+  const len = Math.hypot(...dir);
+  if (len > 0) {
+    const u = dir.map((v) => v / len);
+    const i = u.findIndex((v) => Math.abs(Math.abs(v) - 1) < 1e-6);
+    if (i >= 0 && u.every((v, j) => j === i || Math.abs(v) < 1e-6)) return `${u[i]! > 0 ? '+' : '−'}${'XYZ'[i]}`;
+  }
+  return vec(dir);
+}
+
+function fixText(f: SupportRow): string {
+  const fixed = AXES.filter((_, i) => f.fix[i]);
+  return fixed.length === 3 ? 'Fixed' : fixed.length ? `Fixed ${fixed.join(' ')}` : 'Free';
+}
+
+/** Feature-tree columns: "Plane" | "3487". */
+export function cols(row: Row): { name: string; value: string } {
   switch (kindOf(row.label)) {
     case 'S': {
       const s = row as SurfaceRow;
-      return s.kind === 'cylinder' && s.radius ? `cylinder r ${num(s.radius)}` : `${s.kind} · ${num(s.area)}`;
+      if (s.kind === 'cylinder' && s.radius) return { name: 'Cylinder', value: dia(s.radius) };
+      return { name: surfaceName(s), value: num(s.area) };
     }
     case 'B': {
       const b = row as BodyRow;
-      return ROLE[b.role] ?? b.role;
+      return { name: roleName(b), value: b.name };
     }
     case 'L': {
       const l = row as LoadRow;
-      return `${num(l.magnitude)} ${vec(l.direction)}`;
+      return { name: 'Force', value: `${num(l.magnitude)} ${axisDir(l.direction)}` };
     }
-    case 'F': {
-      const f = row as SupportRow;
-      const fixed = AXES.filter((_, i) => f.fix[i]);
-      return fixed.length === 3 ? 'fixed' : fixed.length ? `fixed ${fixed.join('')}` : 'free';
-    }
+    case 'F':
+      return { name: fixText(row as SupportRow), value: '' };
     case 'R': {
       const r = row as RegionRow;
-      return `${r.kind} · ${num(r.length)}`;
+      return r.kind === 'member'
+        ? { name: 'Member', value: `L ${num(r.length)}` }
+        : { name: regionName(r), value: `t ${num(r.thickness_mean)}` };
     }
     default:
-      return '';
+      return { name: '', value: '' };
   }
 }
 
-/** Full sentence for the tooltip and the AI context. */
+/** Tree icon and its colour class. */
+export function iconFor(row: Row): { name: IconName; cls: string } {
+  switch (kindOf(row.label)) {
+    case 'S': {
+      const k = (row as SurfaceRow).kind;
+      return { name: k === 'cylinder' ? 'face-cyl' : k === 'plane' ? 'face-plane' : 'face-other', cls: 'k-S' };
+    }
+    case 'B': {
+      const role = (row as BodyRow).role;
+      if (role === 'design') return { name: 'part', cls: 'k-B' };
+      if (role === 'keep_in') return { name: 'body-keepin', cls: 'keep-in' };
+      if (role === 'keep_out') return { name: 'body-keepout', cls: 'keep-out' };
+      return { name: 'body-ref', cls: 'k-B' };
+    }
+    case 'L':
+      return { name: 'load', cls: 'k-L' };
+    case 'F':
+      return { name: 'support', cls: 'k-F' };
+    default:
+      return { name: (row as RegionRow).kind === 'member' ? 'region-member' : 'region-node', cls: 'k-R' };
+  }
+}
+
+/** Tooltip and row title: "Plane · area 4087 · normal (0, 0, 1)". */
 export function describe(row: Row): string {
-  const on = (t: string[]) => (t.length ? ` on ${t.join(', ')}` : '');
+  const on = (t: string[]) => (t.length ? [`on ${t.join(', ')}`] : []);
   switch (kindOf(row.label)) {
     case 'S': {
       const s = row as SurfaceRow;
-      const parts = [`${s.kind} surface`, `area ${num(s.area)}`];
-      if (s.normal) parts.push(`normal ${vec(s.normal)}`);
-      if (s.radius) parts.push(`radius ${num(s.radius)}`);
+      const parts = [surfaceName(s)];
+      if (s.radius) parts.push(dia(s.radius));
       if (s.axis) parts.push(`axis ${vec(s.axis)}`);
-      return parts.join(', ');
+      parts.push(`area ${num(s.area)}`);
+      if (s.normal) parts.push(`normal ${vec(s.normal)}`);
+      return parts.join(' · ');
     }
     case 'B': {
       const b = row as BodyRow;
-      return `${ROLE[b.role] ?? b.role}: ${b.name}`;
+      return `${roleName(b)} · ${b.name}`;
     }
     case 'L': {
       const l = row as LoadRow;
-      return `load ${num(l.magnitude)} along ${vec(l.direction)}${on(l.targets)}${l.name ? ` (${l.name})` : ''}`;
+      return [`Force ${num(l.magnitude)}`, vec(l.direction), ...on(l.targets), ...(l.name ? [l.name] : [])].join(' · ');
     }
     case 'F': {
       const f = row as SupportRow;
-      const fixed = AXES.filter((_, i) => f.fix[i]);
-      return `support, fixed ${fixed.length ? fixed.join(' ') : 'nothing'}${on(f.targets)}${f.name ? ` (${f.name})` : ''}`;
+      return [fixText(f), ...on(f.targets), ...(f.name ? [f.name] : [])].join(' · ');
     }
     case 'R': {
       const r = row as RegionRow;
-      return `${r.kind}, length ${num(r.length)}, thickness ${num(r.thickness_mean)} (min ${num(r.thickness_min)})`;
+      const parts = [regionName(r)];
+      if (r.kind === 'member') parts.push(`L ${num(r.length)}`);
+      parts.push(`t ${num(r.thickness_mean)} (min ${num(r.thickness_min)})`);
+      return parts.join(' · ');
     }
     default:
       return '';

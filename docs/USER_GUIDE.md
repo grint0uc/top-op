@@ -49,7 +49,7 @@ browser does not open, use the link Claude prints, or set `TOPOP_NO_BROWSER=1` t
 | **S1, S2, ...** | surfaces of your part: a flat face, a cylinder (hole, boss, round fillet) or another curved patch. S1 is the largest. The same file always gets the same numbers | coloured patches on the part |
 | **B1, B2, ...** | bodies. B1 is your part (the design space). B2 and up are keep-in zones (always solid) and keep-out zones (always empty) | keep-in and keep-out zones are see-through and hatched |
 | **L1, L2, ...** | loads (forces) Claude added | arrows |
-| **F1, F2, ...** | supports (fixtures) Claude added | pins |
+| **F1, F2, ...** | supports (fixtures) Claude added | triangles with a ground bar |
 | **R1, R2, ...** | regions of the optimized result: members (bars, with length and thickness), nodes (where members meet) and blobs (compact lumps). R1 is the longest member | the result, coloured by region |
 
 L# and F# renumber when one is removed (remove L1, and L2 becomes L1). R# numbers belong to one run;
@@ -57,11 +57,12 @@ a new run numbers its own regions.
 
 ### Pointing at things
 
-- **Click** a surface, body, arrow, pin or result region to select it. Clicking a number label does
+- **Click** a surface, body, arrow, support triangle or result region to select it. Clicking a number tag does
   the same. Click it again to deselect it.
 - **Shift+click** adds to the selection or removes from it.
-- The bar at the bottom shows what is selected as chips. Each chip has a remove button; **Clear**
-  empties the selection; **Escape** does the same.
+- The selection field in the status bar at the bottom shows what is selected. Each entry has a
+  remove button (×); **Clear** empties the selection; **Escape** does the same. With only surfaces
+  selected, the status bar also shows their total area.
 - Hover over anything for a one-line description: a surface's kind, area, normal or radius; a
   load's size and direction; a region's length and thickness.
 
@@ -70,24 +71,26 @@ I clicked" work. After clicking, write something like "use my selection" in the 
 
 ### The buttons
 
+The toolbar buttons are icons; hover over one to see its name.
+
 | button | what it does |
 |---|---|
-| **Iso**, **Top**, **Front**, **Fit** | camera views; Fit frames everything |
-| **Labels** | show or hide the number labels |
-| **Ghost** | see through the part |
+| **Isometric**, **Top**, **Front**, **Right**, **Zoom to fit** | camera views; Zoom to fit frames everything |
+| **Labels** | show or hide the number tags (each sits beside its entity on a short leader line) |
+| **Ghost** | translucent part: see through it |
 | **Result** | show the optimized result (after a run) |
-| **Density** | show the density as cubes, with a slider for the threshold (after a run) |
-| reload (circular arrow) | load the model again, for example after Claude changed it |
-| **List** | the numbered entities as a list, grouped by kind. Tab to an entry and press Enter to select it |
+| **Density** | show the density as cubes, with a threshold slider in the status bar (after a run) |
+| **Reload** (circular arrow, right) | load the model again, for example after Claude changed it |
+| **List** (left) | the feature tree on the left: Parts (B1 and its Surfaces), Bodies, Loads, Supports, Regions. Click a group heading to fold it. Tab to an entry and press Enter to select it; the arrow keys move up and down the tree, Left and Right fold and unfold a group |
 
-Labels on the far side of the part are hidden unless selected; load and support labels always show.
-The viewer fills the browser window and follows your system's light or dark theme.
+Tags on the far side of the part are hidden unless selected; load and support tags always show (with a
+dashed leader when behind the part). The viewer fills the browser window in one light theme.
 
 While a run goes, the viewer shows the iteration count and the density forming, with the part
 ghosted. When the run finishes it loads the result and its R# labels. The viewer does not
 notice changes Claude makes later; press reload, or ask Claude to show the model again.
 
-Very large parts are simplified for display ("Simplified for display" appears). The
+Very large parts are simplified for display ("Display simplified" appears). The
 numbers and the study are not affected.
 
 `result_preview` and `preview_mesh` also give Claude PNG pictures it can show you.

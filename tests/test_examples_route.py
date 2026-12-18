@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,7 +21,15 @@ def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize(
-    "name", ["bracket.stl", "cantilever.stl", "bracket.json", "cantilever.json"]
+    "name",
+    [
+        "bracket.stl",
+        "bracket_bosses.stl",
+        "bracket_eye.stl",
+        "cantilever.stl",
+        "bracket.json",
+        "cantilever.json",
+    ],
 )
 def test_samples_are_copies_of_examples(examples_dir: Path, name: str):
     assert (SAMPLES_DIR / name).read_bytes() == (examples_dir / name).read_bytes()
@@ -33,7 +42,7 @@ def test_list(api: TestClient):
     assert [r["id"] for r in rows] == [s.id for s in SAMPLES] == ["bracket", "cantilever", "beam"]
     bracket = rows[0]
     assert bracket["title"] == "L-bracket"
-    assert (bracket["n_loads"], bracket["n_supports"], bracket["n_ref_models"]) == (1, 1, 1)
+    assert (bracket["n_loads"], bracket["n_supports"], bracket["n_ref_models"]) == (1, 1, 3)
     assert all(r["n_loads"] >= 1 and r["n_supports"] >= 1 and r["description"] for r in rows)
 
 
@@ -86,3 +95,61 @@ def test_sample_runs(api: TestClient):
         time.sleep(0.1)
     assert info["status"] == "done", info.get("error")
     assert len(info["history"]) == 3
+
+
+@pytest.mark.parametrize("res", [30, 40, 60])
+def test_bracket_says_what_material_may_go(tmp_path: Path, res: int):
+    """The L-bracket: bolted down through the two holes next to the wall, pulled by a pin in the wall.
+
+    Kept solid: the two bolt bosses (Ø14 round the Ø6 bores) and the pin eye (Ø20 round the Ø12
+    hole): the load and support interfaces, nothing else. Kept empty: the bores, the pin hole and
+    the cable slot. Free: the rest of the plate and wall, including the far pair of holes (a linear
+    model with clamped bores never loads them, so bolting them would only leave solid islands).
+    """
+    from topop.agent import Session
+    from topop.core.voxelize import node_element_count
+    from topop.server.build import resolve_project_selections
+    from topop.server.schemas import ProjectIn
+
+    session = Session(tmp_path)
+    body = ProjectIn.model_validate_json((SAMPLES_DIR / "bracket.json").read_text())
+    body.grid.elements_along_longest = res
+    pid = session.create_project(session._materialize(body, SAMPLES_DIR)).id
+    project, domain = session._domain(pid)
+    loads, supports, warnings, errors = resolve_project_selections(project, domain)
+    assert not warnings and not errors and not domain.warnings
+    grid, active, passive = domain.grid, domain.active, domain.passive
+
+    def at(x: float, y: float, z: float) -> tuple[int, int, int]:
+        ijk = np.floor((np.array([x, y, z]) - grid.origin) / grid.h).astype(int)
+        return tuple(int(i) for i in ijk)
+
+    def solid(*p: float) -> bool:
+        return bool(active[at(*p)] and passive[at(*p)] == 1)
+
+    def empty(*p: float) -> bool:
+        return not active[at(*p)]
+
+    def free(*p: float) -> bool:
+        return bool(active[at(*p)] and passive[at(*p)] == 0)
+
+    for y in (8, 52):  # the bolted pair at x=20
+        assert empty(20, y, 5)  # bore
+        assert solid(25, y, 5) and solid(15, y, 5)  # boss, r=5 (mid-ring)
+        assert free(30, y, 5)  # just outside the boss
+    for y in (8, 52):  # the far pair at x=72: plain holes in design space
+        assert empty(72, y, 5) and free(77, y, 5)
+    assert empty(5, 30, 35)  # pin hole
+    assert solid(5, 30, 43) and solid(5, 22, 35)  # eye, r=8 (mid-ring)
+    assert empty(29, 30, 5)  # cable slot
+    assert free(50, 30, 5) and free(5, 30, 54) and free(5, 5, 20)  # plate and wall at large
+
+    # the boundary conditions sit on kept material wherever they touch material at all
+    kept = node_element_count(passive == 1).ravel() > 0
+    on_part = node_element_count(active).ravel() > 0
+    for nodes in [*loads, *supports]:
+        nodes = nodes[on_part[nodes]]
+        assert len(nodes) and kept[nodes].all()
+
+    kept_frac = (passive == 1).sum() / active.sum()
+    assert 0.04 < kept_frac < 0.09  # interfaces only (about 6 %): the rest is design space

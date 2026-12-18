@@ -607,18 +607,23 @@ class Session:
         stress: np.ndarray | None = None,
     ) -> None:
         with rec.lock:
-            rec.info.status = status
-            rec.info.finished_at = now_iso()
+            final = rec.final = rec.info.model_copy(deep=True)
+            final.status = status
+            final.finished_at = now_iso()
             rec.message = message
-            rec.info.message = message
-            rec.info.outcome = outcome
+            final.message = message
+            final.outcome = outcome
             if status == "error":
-                rec.info.error = message or "run failed"
+                final.error = message or "run failed"
             if rho is not None:
                 rec.rho, rec.stress = rho, stress
         # persist, then release the arrays (exports read runs/{id}.npz back); a failure keeps
-        # them in memory and is appended to the message
-        self.store.finish_run(rec)
+        # them in memory and is appended to the message. The status goes out only afterwards.
+        try:
+            self.store.finish_run(rec)
+        finally:
+            with rec.lock:
+                rec.info, rec.final = rec.final, None
         self._outcomes[rec.info.id] = _Outcome(outcome, rec.message or "", wall)
 
     def cancel(self, run_id: str) -> RunInfo:

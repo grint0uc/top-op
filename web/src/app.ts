@@ -1,18 +1,27 @@
 // The viewer controller: loads the viewer payload over the REST API, owns the selection (shared with the AI through
-// PUT /api/projects/{id}/selection; the AI reads it with get_selection), the hover state, the entity list, the chip
-// row and the live-run polling.
-import { compressLabels, KIND_NAMES, KIND_ORDER, kindOf, num, sortLabels, toggleLabel } from './labels';
+// PUT /api/projects/{id}/selection; the AI reads it with get_selection), the hover state, the feature tree, the
+// selection field in the status bar and the live-run polling.
+import { compressLabels, KIND_NAMES, kindOf, num, sortLabels, toggleLabel } from './labels';
 import type { Api } from './rest';
 import { Scene3D, type StandardView } from './scene/Scene3D';
-import { ACTIVE_RUN, type ModelRef, type RunProgress, type ViewerState } from './types';
-import { brief, describe, indexEntities, type Row } from './ui/info';
+import { ACTIVE_RUN, type BodyRow, type Kind, type ModelRef, type RunProgress, type SurfaceRow, type ViewerState } from './types';
+import { icon, mountIcons } from './ui/icons';
+import { cols, describe, iconFor, indexEntities, type Row } from './ui/info';
 import { LabelLayer } from './ui/LabelLayer';
+import { Triad } from './ui/Triad';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 /** Payload budgets (everything comes straight from localhost). */
 const BUDGET = { state: 3_000_000, cells: 60_000 };
 const POLL_MS = 900;
+const NOUN: Record<Kind, [string, string]> = {
+  S: ['surface', 'surfaces'],
+  B: ['body', 'bodies'],
+  L: ['load', 'loads'],
+  F: ['support', 'supports'],
+  R: ['region', 'regions'],
+};
 
 export interface ViewerDebug {
   ready: boolean;
@@ -37,6 +46,9 @@ declare global {
 export class ViewerApp {
   private readonly scene: Scene3D;
   private readonly labels: LabelLayer;
+  private readonly triad: Triad;
+  /** feature-tree sections the user opened (true) or closed (false), kept across reloads */
+  private readonly expanded = new Map<string, boolean>();
   private model: ModelRef | null = null;
   private state: ViewerState | null = null;
   private rows = new Map<string, Row>();
@@ -55,13 +67,16 @@ export class ViewerApp {
   constructor(private readonly api: Api) {
     this.scene = new Scene3D($<HTMLCanvasElement>('canvas'));
     this.labels = new LabelLayer($('labels'), this.scene, (l, add) => this.toggle(l, add), (l, at) => this.hover(l, at));
-    this.scene.onFrame = () =>
+    this.triad = new Triad(document.querySelector<SVGSVGElement>('#triad')!);
+    this.scene.onFrame = () => {
       this.labels.update({
         selected: new Set(this.selection),
         hovered: this.hovered,
         showAll: this.showLabels,
         shown: (l) => this.labelShown(l),
       });
+      this.triad.update(this.scene.camera);
+    };
     this.debug = {
       ready: false,
       state: null,
@@ -85,20 +100,17 @@ export class ViewerApp {
 
   /** /viewer?project=<id>[&run=<id>] (show_model opens that URL); no project: the most recently changed one. */
   async start(): Promise<void> {
-    const dark = matchMedia('(prefers-color-scheme: dark)');
-    this.applyTheme(dark.matches);
-    dark.addEventListener('change', (e) => this.applyTheme(e.matches));
-    this.notice('Waiting for the model…', 'loading');
+    this.notice('Loading…', 'loading');
     const q = new URLSearchParams(location.search);
     let project = q.get('project');
     try {
       project ??= (await this.api.listProjects())[0]?.id ?? null;
     } catch (e) {
-      this.notice(`Could not reach the top-op server: ${errText(e)}`, 'empty');
+      this.notice(`Cannot reach the top-op server: ${errText(e)}`, 'empty');
       return;
     }
     if (!project) {
-      this.notice('No projects yet. Ask the AI to load a model (e.g. "load the cantilever example"), then reload.', 'empty');
+      this.notice('No project loaded.', 'empty');
       return;
     }
     let name: string | undefined;
@@ -114,7 +126,7 @@ export class ViewerApp {
   // ------------------------------------------------------------------ loading
   private async show(m: ModelRef): Promise<void> {
     this.model = m;
-    if (m.project_name) $('title').textContent = `· ${m.project_name}`;
+    if (m.project_name) this.setTitle(m.project_name);
     await this.reload(m.run_id ?? null);
   }
 
@@ -132,7 +144,7 @@ export class ViewerApp {
         this.applyState(st);
         if (live && runId) this.followRun(runId, progress!);
       } catch (e) {
-        this.notice(`Could not load the model: ${errText(e)}`, this.state ? 'info' : 'empty');
+        this.notice(`Model not loaded: ${errText(e)}`, this.state ? 'info' : 'empty');
       } finally {
         this.setBusy(false);
       }
@@ -148,8 +160,11 @@ export class ViewerApp {
     this.debug.loads++;
     this.rows = indexEntities(st.entities);
     this.scene.load(st);
-    this.labels.sync(this.rows.keys());
-    if (!$('title').textContent) $('title').textContent = `· ${st.project_id}`;
+    this.labels.sync(this.rows.keys(), (l) => {
+      const role = kindOf(l) === 'B' ? (this.rows.get(l) as BodyRow).role : '';
+      return role === 'keep_in' ? 'keep-in' : role === 'keep_out' ? 'keep-out' : '';
+    });
+    if (!$('title').textContent) this.setTitle(st.project_id);
     const hasResult = !!st.result;
     const resultBtn = $('t-result');
     resultBtn.hidden = !hasResult;
@@ -162,16 +177,21 @@ export class ViewerApp {
     $('density').hidden = true;
     // with a result on screen, see through the design part
     this.setGhost(hasResult);
-    this.buildList();
+    this.buildTree();
     this.lastSelStamp = st.selection.updated_at;
     this.applySelection(st.selection.labels.filter((l) => this.rows.has(l)));
     const notes = st.budget.notes.filter((n) => !n.startsWith('bodies decimated'));
-    if (st.meshes.length === 0) this.notice('This project has no design part yet.', 'empty');
-    else if (notes.length) this.notice(`Simplified for display: ${notes.join('; ')}`, 'info', 6000);
+    if (st.meshes.length === 0) this.notice('No design part.', 'empty');
+    else if (notes.length) this.notice(`Display simplified: ${notes.join('; ')}`, 'info', 6000);
     else this.clearNotice();
     $('app').dataset.state = 'ready';
     if (first) this.scene.setView('iso', false);
     this.debug.ready = true;
+  }
+
+  private setTitle(name: string): void {
+    $('title').textContent = name;
+    document.title = `${name} - top-op`;
   }
 
   private setBusy(on: boolean): void {
@@ -192,13 +212,14 @@ export class ViewerApp {
       try {
         p ??= await this.api.runProgress(runId, this.budget.cells);
       } catch (e) {
-        this.progress(`Run ${runId}: ${errText(e)}`);
+        this.progress(`Run ${runId}: ${errText(e)}`); // the progress line keeps its last length
         this.pollTimer = window.setTimeout(() => void tick(), POLL_MS * 3);
         return;
       }
       if (p.density) this.scene.setDensity(p.density);
-      const c = p.last ? ` · compliance ${num(p.last.compliance)}` : '';
-      this.progress(`${p.status === 'queued' ? 'Queued' : 'Optimizing'} · iteration ${p.iteration}/${p.max_iter}${c}`);
+      const c = p.last ? ` · C ${num(p.last.compliance)}` : '';
+      const frac = p.max_iter ? p.iteration / p.max_iter : 0;
+      this.progress(p.status === 'queued' ? 'Queued' : `Optimizing ${p.iteration}/${p.max_iter}${c}`, frac);
       if (ACTIVE_RUN.has(p.status)) {
         this.pollTimer = window.setTimeout(() => void tick(), POLL_MS);
         return;
@@ -212,10 +233,16 @@ export class ViewerApp {
     void tick(first);
   }
 
-  private progress(text: string | null): void {
+  /** Status-bar run text and the red progress line under the top bar (`frac` 0..1; omitted: unchanged). */
+  private progress(text: string | null, frac?: number): void {
     const el = $('progress');
     el.hidden = !text;
     el.textContent = text ?? '';
+    const bar = $('runbar');
+    bar.hidden = !text;
+    const fill = bar.firstElementChild as HTMLElement;
+    if (!text) fill.style.width = '0%';
+    else if (frac !== undefined) fill.style.width = `${Math.round(Math.min(1, Math.max(0, frac)) * 1000) / 10}%`;
   }
 
   /** Follow runs the AI starts and selections it sets (`topop serve` and `topop mcp` may share the data dir). */
@@ -280,7 +307,7 @@ export class ViewerApp {
       const s = await this.api.setSelection(m.project_id, labels, run);
       if (seq === this.sendSeq) this.lastSelStamp = s.updated_at;
     } catch (e) {
-      this.notice(`Could not share the selection: ${errText(e)}`, 'info', 6000);
+      this.notice(`Selection not sent: ${errText(e)}`, 'info', 6000);
     }
   }
 
@@ -333,6 +360,7 @@ export class ViewerApp {
 
   // ------------------------------------------------------------------ UI
   private bindUi(): void {
+    mountIcons(document);
     const canvas = this.scene.canvas;
     let down: { x: number; y: number } | null = null;
     canvas.addEventListener('pointerdown', (e) => {
@@ -397,6 +425,7 @@ export class ViewerApp {
     $('b-refresh').addEventListener('click', () => void this.reload(null));
     $('b-list').addEventListener('click', () => this.setList($('list').hidden));
     $('b-clear').addEventListener('click', () => this.setSelection([]));
+    $('list').addEventListener('keydown', (e) => this.treeKey(e));
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.selection.length && !(e.target instanceof HTMLInputElement)) this.setSelection([]);
     });
@@ -421,9 +450,9 @@ export class ViewerApp {
       try {
         const p = await this.api.runProgress(run, this.budget.cells);
         this.scene.setDensity(p.density);
-        if (!p.density) this.notice('No density field stored for this run.', 'info', 4000);
+        if (!p.density) this.notice('No density field for this run.', 'info', 4000);
       } catch (e) {
-        this.notice(`Could not load the density: ${errText(e)}`, 'info', 5000);
+        this.notice(`Density not loaded: ${errText(e)}`, 'info', 5000);
       }
     }
   }
@@ -433,44 +462,147 @@ export class ViewerApp {
     this.press($('b-list'), open);
   }
 
-  private buildList(): void {
+  /** The feature tree: Parts (B1 with its Surfaces), Bodies, Loads, Supports, Regions; empty groups omitted. */
+  private buildTree(): void {
     const st = this.state!;
     const nav = $('list');
     nav.replaceChildren();
-    const byKind = { S: st.entities.surfaces, B: st.entities.bodies, L: st.entities.loads, F: st.entities.supports, R: st.entities.regions };
-    for (const k of KIND_ORDER) {
-      const rows = byKind[k] as Row[];
-      if (!rows.length) continue;
-      const h = document.createElement('h2');
-      h.id = `h-${k}`;
-      h.textContent = `${KIND_NAMES[k]} (${rows.length})`;
-      const ul = document.createElement('ul');
-      ul.setAttribute('aria-labelledby', h.id);
-      for (const r of rows) {
+    const e = st.entities;
+    const b1 = e.bodies.find((b) => b.label === 'B1');
+    const surfaces = this.section('S', KIND_NAMES.S, e.surfaces, b1 ? 1 : 0, b1 ? 'h3' : 'h2');
+    if (b1) {
+      const [h, ul] = this.section('P', 'Parts', [b1], 0, 'h2')!;
+      if (surfaces) {
         const li = document.createElement('li');
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'ent';
-        b.dataset.label = r.label;
-        b.setAttribute('aria-pressed', String(this.selection.includes(r.label)));
-        b.title = describe(r);
-        const tag = document.createElement('span');
-        tag.className = 'tag';
-        tag.textContent = r.label;
-        const txt = document.createElement('span');
-        txt.className = 'txt';
-        txt.textContent = brief(r);
-        b.append(tag, txt);
-        b.addEventListener('click', () => this.toggle(r.label, true)); // the list works like checkboxes
-        b.addEventListener('pointerenter', () => this.hover(r.label, null));
-        b.addEventListener('pointerleave', () => this.hover(null, null));
-        b.addEventListener('focus', () => this.hover(r.label, null));
-        b.addEventListener('blur', () => this.hover(null, null));
-        li.append(b);
+        li.append(...surfaces);
         ul.append(li);
       }
       nav.append(h, ul);
+    } else if (surfaces) {
+      nav.append(...surfaces);
     }
+    const rest: [Kind, Row[]][] = [
+      ['B', e.bodies.filter((b) => b.label !== 'B1')],
+      ['L', e.loads],
+      ['F', e.supports],
+      ['R', e.regions],
+    ];
+    for (const [k, rows] of rest) {
+      const sec = this.section(k, KIND_NAMES[k], rows, 0, 'h2');
+      if (sec) nav.append(...sec);
+    }
+  }
+
+  /** A collapsible group: heading with a caret button, then the list of rows one level deeper. */
+  private section(key: string, title: string, rows: Row[], level: number, tag: 'h2' | 'h3'): [HTMLElement, HTMLUListElement] | null {
+    if (!rows.length) return null;
+    // with a result on screen the surfaces start folded, so the regions are in view
+    const open = this.expanded.get(key) ?? !(key === 'S' && !!this.state?.result);
+    const h = document.createElement(tag);
+    h.id = `h-${key}`;
+    h.className = 'sec';
+    h.style.setProperty('--lvl', String(level));
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('aria-expanded', String(open));
+    btn.setAttribute('aria-controls', `g-${key}`);
+    const t = document.createElement('span');
+    t.className = 't';
+    const n = document.createElement('span');
+    n.className = 'n';
+    n.textContent = `(${rows.length})`;
+    t.append(`${title} `, n);
+    btn.append(icon('caret'), t);
+    btn.addEventListener('click', () => this.setExpanded(btn, btn.getAttribute('aria-expanded') !== 'true'));
+    h.append(btn);
+    const ul = document.createElement('ul');
+    ul.id = `g-${key}`;
+    ul.setAttribute('aria-labelledby', h.id);
+    ul.hidden = !open;
+    for (const r of rows) {
+      const li = document.createElement('li');
+      li.append(this.row(r, level + 1));
+      ul.append(li);
+    }
+    return [h, ul];
+  }
+
+  private row(r: Row, level: number): HTMLButtonElement {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ent';
+    b.dataset.label = r.label;
+    b.setAttribute('aria-pressed', String(this.selection.includes(r.label)));
+    b.style.setProperty('--lvl', String(level));
+    b.title = describe(r);
+    const ic = iconFor(r);
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = r.label;
+    const { name, value } = cols(r);
+    const nm = document.createElement('span');
+    nm.className = 'name';
+    nm.textContent = name;
+    b.append(icon(ic.name, ic.cls), tag, nm);
+    if (value) {
+      const v = document.createElement('span');
+      v.className = 'val';
+      v.textContent = value;
+      b.append(v);
+    }
+    b.addEventListener('click', () => this.toggle(r.label, true)); // the tree works like checkboxes
+    b.addEventListener('pointerenter', () => this.hover(r.label, null));
+    b.addEventListener('pointerleave', () => this.hover(null, null));
+    b.addEventListener('focus', () => this.hover(r.label, null));
+    b.addEventListener('blur', () => this.hover(null, null));
+    return b;
+  }
+
+  private setExpanded(btn: HTMLElement, open: boolean): void {
+    const id = btn.getAttribute('aria-controls')!;
+    btn.setAttribute('aria-expanded', String(open));
+    $(id).hidden = !open;
+    this.expanded.set(id.slice(2), open);
+  }
+
+  /** Arrow keys in the tree (Tab still visits every row). */
+  private treeKey(e: KeyboardEvent): void {
+    const nav = $('list');
+    const cur = document.activeElement;
+    if (!(cur instanceof HTMLButtonElement) || !nav.contains(cur)) return;
+    const all = [...nav.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.offsetParent !== null);
+    const i = all.indexOf(cur);
+    const isSec = cur.hasAttribute('aria-expanded');
+    let to: HTMLButtonElement | undefined;
+    switch (e.key) {
+      case 'ArrowDown':
+        to = all[i + 1];
+        break;
+      case 'ArrowUp':
+        to = all[i - 1];
+        break;
+      case 'Home':
+        to = all[0];
+        break;
+      case 'End':
+        to = all[all.length - 1];
+        break;
+      case 'ArrowLeft':
+        if (isSec && cur.getAttribute('aria-expanded') === 'true') this.setExpanded(cur, false);
+        else {
+          // to the heading of the group this row (or collapsed group) sits in
+          const ul = cur.closest('li')?.closest('ul');
+          to = ul ? (nav.querySelector<HTMLButtonElement>(`[aria-controls="${ul.id}"]`) ?? undefined) : undefined;
+        }
+        break;
+      case 'ArrowRight':
+        if (isSec && cur.getAttribute('aria-expanded') !== 'true') this.setExpanded(cur, true);
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    to?.focus();
   }
 
   private renderChips(): void {
@@ -500,6 +632,24 @@ export class ViewerApp {
     const any = this.selection.length > 0;
     $('sel-empty').hidden = any;
     $('b-clear').hidden = !any;
+    $('field').classList.toggle('has', any);
+    $('measure').textContent = this.measure();
+  }
+
+  /** Status-bar summary of the selection: "2 surfaces · area 7574", "1 surface, 1 load". */
+  private measure(): string {
+    if (!this.selection.length) return 'Shift+click add · Esc clear';
+    const count = new Map<Kind, number>();
+    for (const l of this.selection) {
+      const k = kindOf(l);
+      if (k) count.set(k, (count.get(k) ?? 0) + 1);
+    }
+    const parts = [...count].map(([k, n]) => `${n} ${NOUN[k][n === 1 ? 0 : 1]}`);
+    if (count.size === 1 && count.has('S')) {
+      const area = this.selection.reduce((a, l) => a + ((this.rows.get(l) as SurfaceRow | undefined)?.area ?? 0), 0);
+      return `${parts[0]} · area ${num(area)}`;
+    }
+    return parts.join(', ');
   }
 
   private announce(text: string): void {
@@ -521,10 +671,6 @@ export class ViewerApp {
     $('notice').hidden = true;
   }
 
-  private applyTheme(dark: boolean): void {
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    this.scene.setTheme(dark);
-  }
 }
 
 function errText(e: unknown): string {

@@ -4,8 +4,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { b64bytes, b64f32, b64u32, kindOf, numOf } from '../labels';
-import type { DensityPreview, LoadRow, MeshPart, SupportRow, Vec3, ViewerState } from '../types';
-import { DARK, LIGHT, type Palette, mix, regionColor, surfaceColor, viridis } from './colors';
+import type { DensityPreview, LoadRow, MeshPart, SupportRow, SurfaceRow, Vec3, ViewerState } from '../types';
+import { PALETTE, type Palette, densityColor, mix, regionColor, surfaceColor } from './colors';
 
 export type StandardView = 'iso' | 'top' | 'front' | 'right';
 export type DesignMode = 'solid' | 'ghost' | 'hidden';
@@ -149,6 +149,146 @@ function anchorsFromTriangles(
   return out;
 }
 
+/**
+ * Corner -> shared vertex id for a non-indexed geometry (positions quantised to `q`), so triangles that touch can be
+ * found whatever the source mesh's indexing.
+ */
+function weld(g: THREE.BufferGeometry, q: number): { corner: Uint32Array; n: number } {
+  const pos = g.attributes.position!.array as Float32Array;
+  const ids = new Map<string, number>();
+  const corner = new Uint32Array(pos.length / 3);
+  for (let i = 0; i < corner.length; i++) {
+    const k = `${Math.round(pos[3 * i]! / q)},${Math.round(pos[3 * i + 1]! / q)},${Math.round(pos[3 * i + 2]! / q)}`;
+    let id = ids.get(k);
+    if (id === undefined) ids.set(k, (id = ids.size));
+    corner[i] = id;
+  }
+  return { corner, n: ids.size };
+}
+
+/**
+ * Display-only clean-up of per-triangle region ids: the server assigns them from voxels, which leaves saw-tooth
+ * borders on the smooth result surface. A few passes of vertex-majority voting round them off; a region that would
+ * vanish keeps its original triangles.
+ */
+function smoothRegions(region: Uint32Array, corner: Uint32Array, nv: number, passes = 6): Uint32Array {
+  const start = new Uint32Array(nv + 1);
+  for (const v of corner) start[v + 1]!++;
+  for (let i = 0; i < nv; i++) start[i + 1]! += start[i]!;
+  const fill = start.slice(0, nv);
+  const tri = new Uint32Array(corner.length);
+  for (let c = 0; c < corner.length; c++) tri[fill[corner[c]!]!++] = (c / 3) | 0;
+  let cur = region.slice();
+  const vreg = new Uint32Array(nv);
+  const count = new Map<number, number>();
+  for (let p = 0; p < passes; p++) {
+    for (let v = 0; v < nv; v++) {
+      count.clear();
+      let best = 0;
+      let bn = 0;
+      for (let j = start[v]!; j < start[v + 1]!; j++) {
+        const r = cur[tri[j]!]!;
+        const n = (count.get(r) ?? 0) + 1;
+        count.set(r, n);
+        if (n > bn) [bn, best] = [n, r];
+      }
+      vreg[v] = best;
+    }
+    const next = cur.slice();
+    let changed = 0;
+    for (let t = 0; t < cur.length; t++) {
+      const a = vreg[corner[3 * t]!]!;
+      const b = vreg[corner[3 * t + 1]!]!;
+      const c = vreg[corner[3 * t + 2]!]!;
+      const m = a === b || a === c ? a : b === c ? b : cur[t]!;
+      if (m !== cur[t]) {
+        next[t] = m;
+        changed++;
+      }
+    }
+    cur = next;
+    if (!changed) break;
+  }
+  const left = new Set(cur);
+  for (let t = 0; t < cur.length; t++) if (!left.has(region[t]!)) cur[t] = region[t]!;
+  return cur;
+}
+
+/** Per label number: the corner pairs of the edges where it meets another label (or the open mesh border). */
+function boundaryEdges(labelOf: Uint32Array, corner: Uint32Array, nv: number): Map<number, number[]> {
+  const first = new Map<number, number>(); // edge key -> 3 * triangle + local edge
+  const out = new Map<number, number[]>();
+  const add = (n: number, c0: number, c1: number) => {
+    if (!n) return;
+    let l = out.get(n);
+    if (!l) out.set(n, (l = []));
+    l.push(c0, c1);
+  };
+  for (let t = 0; t < labelOf.length; t++) {
+    for (let e = 0; e < 3; e++) {
+      const c0 = 3 * t + e;
+      const c1 = 3 * t + ((e + 1) % 3);
+      const a = corner[c0]!;
+      const b = corner[c1]!;
+      const key = a < b ? a * nv + b : b * nv + a;
+      const o = first.get(key);
+      if (o === undefined) {
+        first.set(key, c0);
+        continue;
+      }
+      first.delete(key);
+      const u = (o / 3) | 0;
+      if (labelOf[u] !== labelOf[t]) {
+        add(labelOf[t]!, c0, c1);
+        add(labelOf[u]!, o, 3 * u + (((o % 3) + 1) % 3));
+      }
+    }
+  }
+  for (const c0 of first.values()) {
+    const t = (c0 / 3) | 0;
+    add(labelOf[t]!, c0, 3 * t + (((c0 % 3) + 1) % 3));
+  }
+  return out;
+}
+
+/** The face a load sits on: its target surfaces, else the plane surface through its anchor. */
+function loadFace(l: LoadRow, surfaces: SurfaceRow[], tol: number): { n: THREE.Vector3; p: THREE.Vector3 } | null {
+  if (!l.anchor) return null;
+  const a = new THREE.Vector3(...l.anchor);
+  const targets = new Set(l.targets);
+  const pool = surfaces.filter((s) => s.normal && (targets.size ? targets.has(s.label) : s.kind === 'plane'));
+  let best: { n: THREE.Vector3; p: THREE.Vector3; d: number } | null = null;
+  for (const s of pool) {
+    const n = new THREE.Vector3(...s.normal!).normalize();
+    const d = a.clone().sub(new THREE.Vector3(...s.centroid)).dot(n);
+    if (!targets.size) {
+      const [lo, hi] = s.bbox;
+      const inside = [0, 1, 2].every((k) => a.getComponent(k) >= lo[k]! - tol && a.getComponent(k) <= hi[k]! + tol);
+      if (Math.abs(d) > tol || !inside) continue;
+    }
+    if (!best || Math.abs(d) < Math.abs(best.d)) best = { n, p: a.clone().addScaledVector(n, -d), d };
+  }
+  return best && { n: best.n, p: best.p };
+}
+
+/** Faint always-on-top copies of a marker's meshes: the hidden part of a glyph shows through the part. */
+function addXray(group: THREE.Object3D): void {
+  const meshes: THREE.Mesh[] = [];
+  group.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.Mesh);
+  });
+  for (const m of meshes) {
+    const mat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.4, depthTest: false, depthWrite: false });
+    const x = new THREE.Mesh(m.geometry, mat);
+    x.renderOrder = 4;
+    x.position.copy(m.position);
+    x.quaternion.copy(m.quaternion);
+    x.scale.copy(m.scale);
+    x.userData.label = m.userData.label;
+    m.parent!.add(x);
+  }
+}
+
 function disposeTree(obj: THREE.Object3D): void {
   obj.traverse((o) => {
     const m = o as THREE.Mesh;
@@ -182,8 +322,8 @@ export class Scene3D {
   private readonly densityGroup = new THREE.Group();
   private readonly raycaster = new THREE.Raycaster();
   private readonly ro: ResizeObserver;
-  private pal: Palette = LIGHT;
-  private dark = false;
+  private pal: Palette = PALETTE;
+  private surfRole = new Map<string, number>();
   private dirty = true;
   private raf = 0;
   private tween = 0;
@@ -191,7 +331,15 @@ export class Scene3D {
   private diag = 100;
   private box = new THREE.Box3(new THREE.Vector3(-50, -50, -50), new THREE.Vector3(50, 50, 50));
 
-  private design: { mesh: THREE.Mesh; edges: THREE.LineSegments; surf: Uint32Array } | null = null;
+  private design: {
+    mesh: THREE.Mesh;
+    edges: THREE.LineSegments;
+    surf: Uint32Array;
+    corner: Uint32Array;
+    nv: number;
+    /** surface number -> corner pairs of its border edges (built on the first selection) */
+    bounds: Map<number, number[]> | null;
+  } | null = null;
   private result: { mesh: THREE.Mesh; region: Uint32Array } | null = null;
   private bodies = new Map<string, { mesh: THREE.Mesh; edges: THREE.LineSegments; role: string }>();
   private markers = new Map<string, { group: THREE.Group; kind: 'L' | 'F' }>();
@@ -201,6 +349,9 @@ export class Scene3D {
   private selected = new Set<string>();
   private hovered: string | null = null;
   private occluded = new Set<string>();
+  /** the yellow fill and outline of picked surfaces / regions */
+  private overlay: THREE.Object3D[] = [];
+  private overlayKey = '';
   private occlusionTimer = 0;
 
   constructor(readonly canvas: HTMLCanvasElement) {
@@ -209,7 +360,7 @@ export class Scene3D {
     this.renderer.setClearColor(0x000000, 0);
     this.camera.up.set(0, 0, 1);
     this.scene.add(this.camera);
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x404654, 1.5));
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x9aa4b2, 1.7));
     const sun = new THREE.DirectionalLight(0xffffff, 2.0);
     sun.position.set(0.6, 0.8, 1.2);
     this.camera.add(sun); // the light follows the camera: every side is lit
@@ -247,6 +398,8 @@ export class Scene3D {
     }
     this.design = null;
     this.result = null;
+    this.overlay = [];
+    this.overlayKey = '';
     this.bodies.clear();
     this.markers.clear();
     this.anchors.clear();
@@ -276,7 +429,8 @@ export class Scene3D {
         const mesh = new THREE.Mesh(g, mat);
         const edges = new THREE.LineSegments(new THREE.EdgesGeometry(indexed, 28), new THREE.LineBasicMaterial({ transparent: true }));
         this.designGroup.add(mesh, edges);
-        this.design = { mesh, edges, surf };
+        const w = weld(g, this.diag * 1e-5);
+        this.design = { mesh, edges, surf, corner: w.corner, nv: w.n, bounds: null };
         const rows = new Map(ents.surfaces.map((s) => [numOf(s.label), s]));
         const anchors = anchorsFromTriangles(g, surf, (n) => rows.get(n)?.centroid ?? null, off);
         for (const s of ents.surfaces) {
@@ -301,7 +455,9 @@ export class Scene3D {
 
     if (state.result) {
       const g = faceGeometry(indexedGeometry(state.result));
-      const region = state.result.region_of_triangle ? b64u32(state.result.region_of_triangle) : new Uint32Array(state.result.n_triangles);
+      const raw = state.result.region_of_triangle ? b64u32(state.result.region_of_triangle) : new Uint32Array(state.result.n_triangles);
+      const w = weld(g, this.diag * 1e-5);
+      const region = smoothRegions(raw, w.corner, w.n);
       const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.05, side: THREE.DoubleSide }));
       this.resultGroup.add(mesh);
       this.result = { mesh, region };
@@ -324,8 +480,12 @@ export class Scene3D {
       }
     }
 
-    for (const l of ents.loads) this.addLoad(l);
+    for (const l of ents.loads) this.addLoad(l, ents.surfaces);
     for (const f of ents.supports) this.addSupport(f);
+    // the surfaces a load / support sits on are painted in its colour (supports win over loads)
+    this.surfRole.clear();
+    for (const l of ents.loads) for (const t of l.targets) this.surfRole.set(t, this.pal.load);
+    for (const f of ents.supports) for (const t of f.targets) this.surfRole.set(t, this.pal.support);
 
     this.applyColors();
     this.applyDesignMode();
@@ -333,21 +493,30 @@ export class Scene3D {
     this.requestRender();
   }
 
-  private addLoad(l: LoadRow): void {
+  private addLoad(l: LoadRow, surfaces: SurfaceRow[]): void {
     if (!l.anchor) return;
     const dir = new THREE.Vector3(...l.direction);
     if (dir.lengthSq() < 1e-12) dir.set(0, 0, -1);
     dir.normalize();
-    const len = this.diag * 0.16;
-    const head = this.diag * 0.045;
-    const r = this.diag * 0.011;
-    const tip = new THREE.Vector3(...l.anchor).addScaledVector(dir, -this.diag * 0.006);
+    const len = this.diag * 0.12;
+    const head = this.diag * 0.035;
+    const r = this.diag * 0.005;
+    const coneR = r * 3.2;
+    // the arrow always stands outside its face: a push ends on the face, a pull starts on it, an in-plane load lies
+    // just above it (without a face: ends on the anchor)
+    const face = loadFace(l, surfaces, this.diag * 0.02);
+    const on = face ? face.p : new THREE.Vector3(...l.anchor);
+    const dn = face ? dir.dot(face.n) : -1;
+    let tip: THREE.Vector3;
+    if (face && dn > 0.3) tip = on.clone().addScaledVector(face.n, this.diag * 0.004).addScaledVector(dir, len);
+    else if (face && dn > -0.3) tip = on.clone().addScaledVector(face.n, coneR * 1.3);
+    else tip = on.clone().addScaledVector(face ? face.n : dir, (face ? 1 : -1) * this.diag * 0.004);
     const group = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({ color: this.pal.load, roughness: 0.5 });
+    const mat = new THREE.MeshBasicMaterial({ color: this.pal.load }); // flat, unlit: reads as a CAD glyph
     // local frame: the tip at the origin, the arrow extending along +Y (mapped to -dir below)
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len - head, 12), mat);
     shaft.position.y = head + (len - head) / 2;
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(r * 2.8, head, 16), mat);
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(coneR, head, 16), mat);
     cone.rotation.x = Math.PI; // apex towards -Y, i.e. along the force
     cone.position.y = head / 2;
     const arrow = new THREE.Group();
@@ -355,12 +524,14 @@ export class Scene3D {
     arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().negate());
     arrow.position.copy(tip);
     arrow.traverse((o) => (o.userData.label = l.label));
+    addXray(arrow);
     group.add(arrow);
     group.userData.label = l.label;
     this.markerGroup.add(group);
     this.markers.set(l.label, { group, kind: 'L' });
-    const tail = tip.clone().addScaledVector(dir, -len * 1.08);
-    this.anchors.set(l.label, { label: l.label, pos: tail, normal: null });
+    // the tag hangs off the free end of the arrow (the head of a pull, the tail otherwise)
+    const free = face && dn > 0.3 ? tip.clone() : tip.clone().addScaledVector(dir, -len * 1.04);
+    this.anchors.set(l.label, { label: l.label, pos: free, normal: null });
   }
 
   private addSupport(f: SupportRow): void {
@@ -368,20 +539,22 @@ export class Scene3D {
     const n = new THREE.Vector3(...(f.normal ?? [0, 0, 1]));
     if (n.lengthSq() < 1e-12) n.set(0, 0, 1);
     n.normalize();
-    const h = this.diag * 0.06;
-    const r = this.diag * 0.024;
-    const mat = new THREE.MeshStandardMaterial({ color: this.pal.support, roughness: 0.5 });
+    const h = this.diag * 0.045;
+    const r = this.diag * 0.018;
+    const mat = new THREE.MeshBasicMaterial({ color: this.pal.support }); // flat: the CAD fixture triangle
     const group = new THREE.Group();
     const pin = new THREE.Group();
     const cone = new THREE.Mesh(new THREE.ConeGeometry(r, h, 16), mat);
     cone.rotation.x = Math.PI; // tip at -Y
     cone.position.y = h / 2;
-    const cap = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.25, r * 1.25, h * 0.18, 20), mat);
-    cap.position.y = h * 1.05;
+    // the ground bar on top of the triangle
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(r * 3, h * 0.08, r * 3), mat);
+    cap.position.y = h * 1.04;
     pin.add(cone, cap);
     pin.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n); // stands on the surface, tip touching it
     pin.position.copy(new THREE.Vector3(...f.anchor));
     pin.traverse((o) => (o.userData.label = f.label));
+    addXray(pin);
     group.add(pin);
     group.userData.label = f.label;
     this.markerGroup.add(group);
@@ -397,12 +570,6 @@ export class Scene3D {
   setHover(label: string | null): void {
     if (label === this.hovered) return;
     this.hovered = label;
-    this.applyColors();
-  }
-
-  setTheme(dark: boolean): void {
-    this.dark = dark;
-    this.pal = dark ? DARK : LIGHT;
     this.applyColors();
   }
 
@@ -454,7 +621,9 @@ export class Scene3D {
       const allHover = this.hovered === 'B1';
       for (let t = 0; t < d.surf.length; t++) {
         const lab = d.surf[t] ? `S${d.surf[t]}` : '';
-        surfaceColor(d.surf[t]!, this.dark, c);
+        const role = lab ? this.surfRole.get(lab) : undefined;
+        if (role !== undefined) c.set(role);
+        else surfaceColor(d.surf[t]!, c);
         if (lab && this.selected.has(lab)) c.set(p.accent);
         else if (lab && lab === this.hovered) mix(c, p.hover, 0.55);
         else if (allSel) mix(c, p.accent, 0.35);
@@ -473,7 +642,7 @@ export class Scene3D {
       const arr = col.array as Float32Array;
       for (let t = 0; t < r.region.length; t++) {
         const lab = r.region[t] ? `R${r.region[t]}` : '';
-        regionColor(r.region[t]!, this.dark, c);
+        regionColor(r.region[t]!, c);
         if (lab && this.selected.has(lab)) c.set(p.accent);
         else if (lab && lab === this.hovered) mix(c, 0xffffff, 0.45);
         for (let k = 0; k < 3; k++) arr.set([c.r, c.g, c.b], (t * 3 + k) * 3);
@@ -485,18 +654,106 @@ export class Scene3D {
       const hex = this.selected.has(id) ? p.accent : id === this.hovered ? p.hover : base;
       const u = (b.mesh.material as THREE.ShaderMaterial).uniforms;
       u.color!.value.set(hex);
-      u.opacity!.value = this.selected.has(id) || id === this.hovered ? 0.32 : 0.2;
+      const hot = this.selected.has(id) || id === this.hovered;
+      // with a result shown, keep-in material is visible as the result itself: the zone keeps only its outline
+      u.opacity!.value = hot ? 0.32 : this.result && b.role === 'keep_in' ? 0 : 0.2;
       (b.edges.material as THREE.LineBasicMaterial).color.set(hex);
     }
     for (const [label, m] of this.markers) {
       const base = m.kind === 'L' ? p.load : p.support;
       const hex = this.selected.has(label) ? p.accent : label === this.hovered ? p.hover : base;
       m.group.traverse((o) => {
-        const mat = (o as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+        const mat = (o as THREE.Mesh).material as THREE.MeshBasicMaterial | undefined;
         mat?.color?.set(hex);
       });
     }
+    this.updateOverlay();
     this.requestRender();
+  }
+
+  /** Picked surfaces and regions: an evenly lit yellow fill, and for surfaces a border that shows through the part
+   *  dashed (a picked face on the far side is still visible). Rebuilt only when the selection changes. */
+  private updateOverlay(): void {
+    const key = `${this.designMode}|${[...this.selected].sort().join()}`;
+    if (key === this.overlayKey) return;
+    this.overlayKey = key;
+    for (const o of this.overlay) {
+      o.removeFromParent();
+      disposeTree(o);
+    }
+    this.overlay = [];
+    const nums = (k: string) => new Set([...this.selected].filter((l) => kindOf(l) === k).map(numOf));
+    const d = this.design;
+    const s = nums('S');
+    if (d && s.size) {
+      const fill = this.fillMesh(d.mesh.geometry, d.surf, s, this.designMode === 'ghost');
+      d.bounds ??= boundaryEdges(d.surf, d.corner, d.nv);
+      const pos = d.mesh.geometry.attributes.position!.array as Float32Array;
+      const pts: number[] = [];
+      for (const n of s) for (const c of d.bounds.get(n) ?? []) pts.push(pos[3 * c]!, pos[3 * c + 1]!, pos[3 * c + 2]!);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pts), 3));
+      const solid = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: this.pal.pickLine }));
+      solid.renderOrder = 3;
+      const dashed = new THREE.LineSegments(
+        geo,
+        new THREE.LineDashedMaterial({
+          color: this.pal.pickLine,
+          dashSize: this.diag * 0.008,
+          gapSize: this.diag * 0.006,
+          depthTest: false,
+          depthWrite: false,
+          transparent: true,
+        }),
+      );
+      dashed.computeLineDistances();
+      dashed.renderOrder = 5;
+      this.designGroup.add(fill, solid, dashed);
+      this.overlay.push(fill, solid, dashed);
+    }
+    const r = this.result;
+    const rs = nums('R');
+    if (r && rs.size) {
+      const fill = this.fillMesh(r.mesh.geometry, r.region, rs, false);
+      this.resultGroup.add(fill);
+      this.overlay.push(fill);
+    }
+  }
+
+  private fillMesh(g: THREE.BufferGeometry, labelOf: Uint32Array, nums: Set<number>, translucent: boolean): THREE.Mesh {
+    const pos = g.attributes.position!.array as Float32Array;
+    const nrm = g.attributes.normal!.array as Float32Array;
+    let n = 0;
+    for (let t = 0; t < labelOf.length; t++) if (nums.has(labelOf[t]!)) n++;
+    const p = new Float32Array(n * 9);
+    const q = new Float32Array(n * 9);
+    let o = 0;
+    for (let t = 0; t < labelOf.length; t++) {
+      if (!nums.has(labelOf[t]!)) continue;
+      p.set(pos.subarray(t * 9, t * 9 + 9), o);
+      q.set(nrm.subarray(t * 9, t * 9 + 9), o);
+      o += 9;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(p, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(q, 3));
+    const mat = new THREE.MeshStandardMaterial({
+      color: this.pal.accent,
+      emissive: this.pal.accent,
+      emissiveIntensity: 0.55, // reads as the flat pick yellow on lit and shaded sides alike
+      roughness: 0.9,
+      metalness: 0,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      transparent: translucent,
+      opacity: translucent ? 0.45 : 1,
+      depthWrite: !translucent,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = translucent ? 1 : 0;
+    return mesh;
   }
 
   // ------------------------------------------------------------------ density preview
@@ -569,7 +826,7 @@ export class Scene3D {
       const k = cells[3 * s + 2]!;
       m.makeScale(h * 0.96, h * 0.96, h * 0.96).setPosition(o[0] + h * (i + 0.5), o[1] + h * (j + 0.5), o[2] + h * (k + 0.5));
       d.inst.setMatrixAt(s, m);
-      d.inst.setColorAt(s, viridis(at(i, j, k) / 255, c));
+      d.inst.setColorAt(s, densityColor(at(i, j, k) / 255, c));
     }
     d.inst.count = n;
     d.inst.instanceMatrix.needsUpdate = true;
