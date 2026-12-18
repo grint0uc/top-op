@@ -851,3 +851,38 @@ def test_store_start_removes_stale_temp_files(tmp_path: Path, monkeypatch):
     with pytest.raises(OSError, match="No space"):
         _write_atomic(tmp_path / "x.json", b"{}")
     assert not (tmp_path / "x.json").exists() and not list(tmp_path.glob(".x.json.*"))
+
+
+def test_done_is_published_only_once_the_run_is_on_disk(
+    api: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Another process (the MCP tools, a second Session) reads runs/{id}.json: while that file is
+    being written, both the REST status and the Session status still say the run is running."""
+    from topop.server.store import Store
+
+    seen: list[str] = []
+    persist = Store.persist_run
+
+    def slow_persist(self, rec):
+        seen.append(rec.info.status)
+        time.sleep(0.2)  # widen the window a reader could slip into
+        persist(self, rec)
+
+    monkeypatch.setattr(Store, "persist_run", slow_persist)
+
+    pid = api.post("/api/examples/cantilever/project").json()["id"]
+    grid = api.get(f"/api/projects/{pid}").json()["grid"]
+    api.patch(
+        f"/api/projects/{pid}",
+        json={"grid": {**grid, "elements_along_longest": 12}, "params": {"max_iter": 3}},
+    )
+    rid = api.post("/api/runs", json={"project_id": pid}).json()["id"]
+    for _ in range(600):
+        if api.get(f"/api/runs/{rid}").json()["status"] == "done":
+            break
+        time.sleep(0.01)
+    assert Session(tmp_path).store.get_run(rid).info.status == "done"  # readable from disk
+
+    session = Session(tmp_path)
+    session.run(pid)
+    assert seen == ["running", "running"]

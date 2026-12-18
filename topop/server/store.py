@@ -107,6 +107,9 @@ class RunRecord:
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     subscribers: list = field(default_factory=list)  # jobs.Mailbox per WebSocket
+    # the terminal RunInfo while it is being written to disk; it replaces `info` only once
+    # runs/{id}.json exists, so nobody sees `done` for a run other processes cannot read yet
+    final: RunInfo | None = None
 
     @property
     def finished(self) -> bool:
@@ -456,12 +459,13 @@ class Store:
             return
         with rec.lock:
             rho, built, stress = rec.rho, rec.built, rec.stress
+            info = (rec.final or rec.info).model_copy(deep=True)
         if rho is not None and built is not None:
             _write_atomic(
                 self.run_dir / f"{rec.info.id}.npz",
                 to_npz_bytes(rho, built.grid, built.active, built.passive, stress),
             )
-        exp = RunExport(project=rec.project, run=rec.snapshot())
+        exp = RunExport(project=rec.project, run=info)
         _write_atomic(self.run_dir / f"{rec.info.id}.json", exp.model_dump_json().encode())
 
     def finish_run(self, rec: RunRecord) -> str | None:
@@ -476,8 +480,9 @@ class Store:
             note = f"result not persisted: {str(exc) or type(exc).__name__}"
             log.warning("run %s: %s", rec.info.id, note)
             with rec.lock:
-                msg = rec.info.message
-                rec.info.message = rec.message = f"{msg}; {note}" if msg else note
+                target = rec.final or rec.info
+                msg = target.message
+                target.message = rec.message = f"{msg}; {note}" if msg else note
             return note
         with rec.lock:
             rec.built = rec.rho = rec.stress = rec.latest_frame = None

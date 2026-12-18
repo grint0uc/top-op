@@ -250,15 +250,16 @@ class RunManager:
     ) -> None:
         final_frame = None
         with rec.lock:
-            if rec.info.status in TERMINAL:
+            if rec.info.status in TERMINAL or rec.final is not None:
                 return
-            rec.info.status = status
-            rec.info.finished_at = now_iso()
+            final = rec.final = rec.info.model_copy(deep=True)
+            final.status = status
+            final.finished_at = now_iso()
             rec.message = message
-            rec.info.message = message
-            rec.info.outcome = outcome or ("cancelled" if status == "cancelled" else "error")
+            final.message = message
+            final.outcome = outcome or ("cancelled" if status == "cancelled" else "error")
             if status == "error":
-                rec.info.error = message or "run failed"
+                final.error = message or "run failed"
             if rho is not None:
                 rec.rho, rec.stress = rho, stress
                 last_it = rec.info.history[-1].it if rec.info.history else 0
@@ -269,8 +270,9 @@ class RunManager:
         try:
             # before `done` goes out, so exports exist on disk; a failure is noted in the message
             self.store.finish_run(rec)
-        finally:  # whatever happened, subscribers get the final status and are closed
+        finally:  # whatever happened, the final status is published and subscribers are closed
             with rec.lock:
+                rec.info, rec.final = rec.final, None
                 if final_frame is not None:
                     self._push_locked(rec, final_frame)
                 info = rec.info.model_copy(deep=True)
