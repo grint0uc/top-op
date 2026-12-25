@@ -29,6 +29,7 @@ from topop.agent import (
     parse_selection,
     pretty_json,
 )
+from topop.server.build import core_load, resolve_sel
 from topop.server.schemas import (
     IDENTITY,
     LoadSpec,
@@ -551,7 +552,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         "bearing" = pin/bolt bearing on a HOLE: only the half of the bore wall the force pushes
         into is loaded, cosine-weighted (max where the wall faces the force), times the area.
         For bearing target the hole's surface (S# of kind cylinder, several holes allowed) or a
-        cylinder selection; needs a non-zero force perpendicular to the hole axis.
+        cylinder selection on the bore's axis (only the wall facing the axis is loaded: end faces
+        and outer surfaces inside the cylinder carry nothing); needs a non-zero force that is
+        not along the hole axis.
         EXAMPLE lever (mm, N): a camera on a pole in a socket whose wall is S8 (socket axis
         x=-40, y=0, top at z=50); the camera sits 1.14 m above the socket top. A 3.5 N sideways
         sway at the camera = add_load(target="S8", force=[0,3.5,0], point=[-40,0,1190]): the
@@ -560,7 +563,10 @@ def create_server(session: Session | None = None) -> MCPServer:
         add_load(target="S16", force=[0,0,35600], distribution="bearing").
         Loads with the same `case` act together; compliance is summed over cases (use different
         cases for load scenarios that never occur at the same time). Returns the stored load with
-        its id and label (L#) and what it resolved to; confirm it to the user by label."""
+        its id and label (L#) and what it resolved to; confirm it to the user by label. If the
+        load cannot be applied (bearing on a surface that is not a hole, a moment on one node,
+        ...) the reply has an "error": the load is stored but run refuses it, so fix it
+        (remove_load, add again) before running."""
         sel = _target_or_selection(project_id, target, selection)
         stored = session.add_load(
             project_id,
@@ -577,11 +583,18 @@ def create_server(session: Session | None = None) -> MCPServer:
         )
         project = session.get_project(project_id)
         index = next(i for i, x in enumerate(project.loads) if x.id == stored.id)
-        return {
+        out = {
             "label": f"L{index + 1}",
             "load": _dump(stored),
             "resolved": _resolved(project_id, stored.selection),
         }
+        problem = _load_problem(project_id, stored)
+        if problem:
+            out["error"] = (
+                f"{problem}. L{index + 1} is stored but run refuses it: remove_load it and add "
+                "it again with another target or distribution"
+            )
+        return out
 
     @tool(SELECTION_HELP)
     def add_support(
@@ -608,6 +621,23 @@ def create_server(session: Session | None = None) -> MCPServer:
             "support": _dump(stored),
             "resolved": _resolved(project_id, stored.selection),
         }
+
+    def _load_problem(project_id: str, ld: LoadSpec) -> str | None:
+        """Why build would refuse this load (moment, point or distribution), else None."""
+        if ld.distribution == "uniform" and ld.point is None and not any(ld.moment):
+            return None
+        try:
+            _, domain = session._domain(project_id)
+            nodes = resolve_sel(ld.selection.model_dump(), domain)
+        except (ValueError, LookupError):
+            return None  # reported by `resolved` / voxel_stats
+        if not nodes.size:
+            return None
+        try:
+            core_load(ld, nodes, domain, 0)
+        except ValueError as exc:
+            return str(exc)
+        return None
 
     def _resolved(project_id: str, selection: Any) -> dict:
         try:

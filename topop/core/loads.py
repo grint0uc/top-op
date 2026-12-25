@@ -25,6 +25,7 @@ from topop.core.problem import Grid, Load
 
 _RANK_TOL = 1e-10  # inertia eigenvalues below this x the largest one count as zero
 _MOMENT_TOL = 1e-9  # relative residual |I theta - M| / |M| a carried moment must reach
+_AXIAL_TOL = 1e-6  # |F_perp| / |F| below this: the force is along the hole axis
 
 
 def _vec3(v: Sequence[float] | None, what: str) -> np.ndarray:
@@ -108,21 +109,21 @@ def load_nodal_forces(load: Load, xyz: np.ndarray) -> np.ndarray:
 # ---- weights ----------------------------------------------------------------------------------
 
 
-def area_weights(grid: Grid, active: np.ndarray, node_ids: np.ndarray) -> np.ndarray:
-    """(n,) tributary area of each node on the selected part of the voxel surface.
-
-    Every exposed element face (active element next to an inactive one or the grid boundary)
-    whose 4 corners are all selected gives h^2/4 to each corner, so a flat patch gets interior
-    h^2, edge h^2/2, corner h^2/4. Selections that span no such face (a line of nodes) fall back
-    to h^2/4 per exposed face incident to the node."""
+def _surface_faces(
+    grid: Grid, active: np.ndarray, node_ids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Per selected node: (n,) count and (n, 3) summed outward unit normals of the exposed element
+    faces (active element next to an inactive one or the grid boundary) incident to it whose 4
+    corners are all selected; when no such face exists anywhere (a line of nodes), of all incident
+    exposed faces. The bool says which of the two it is (True = full faces)."""
     ids = np.asarray(node_ids, dtype=np.int64).ravel()
     act = np.pad(np.asarray(active, dtype=bool), 1)  # element (i,j,k) at [i+1, j+1, k+1]
     sel = np.zeros(grid.n_nodes, dtype=bool)
     sel[ids] = True
     sel = np.pad(sel.reshape(grid.node_shape), 1)  # node (i,j,k) at [i+1, j+1, k+1]
     ijk = np.stack(np.unravel_index(ids, grid.node_shape), axis=1) + 1
-    full = np.zeros(ids.size)
-    touch = np.zeros(ids.size)
+    full, touch = np.zeros(ids.size), np.zeros(ids.size)
+    full_n, touch_n = np.zeros((ids.size, 3)), np.zeros((ids.size, 3))
     for a in range(3):
         b, c = (a + 1) % 3, (a + 2) % 3
         for db in (-1, 0):
@@ -133,7 +134,9 @@ def area_weights(grid: Grid, active: np.ndarray, node_ids: np.ndarray) -> np.nda
                 e[:, c] += dc
                 lo = e.copy()
                 lo[:, a] -= 1
-                exposed = act[tuple(lo.T)] ^ act[tuple(e.T)]
+                solid_lo, solid_hi = act[tuple(lo.T)], act[tuple(e.T)]
+                exposed = solid_lo ^ solid_hi
+                outward = solid_lo.astype(np.float64) - solid_hi  # +1: the solid is below x_a
                 corners = np.ones(ids.size, dtype=bool)
                 for ob in (0, 1):
                     for oc in (0, 1):
@@ -142,11 +145,34 @@ def area_weights(grid: Grid, active: np.ndarray, node_ids: np.ndarray) -> np.nda
                         q[:, c] += dc + oc
                         corners &= sel[tuple(q.T)]
                 touch += exposed
+                touch_n[:, a] += outward
                 full += exposed & corners
-    w = full if full.any() else touch
+                full_n[:, a] += outward * corners
+    if full.any():
+        return full, full_n, True
+    return touch, touch_n, False
+
+
+def area_weights(grid: Grid, active: np.ndarray, node_ids: np.ndarray) -> np.ndarray:
+    """(n,) tributary area of each node on the selected part of the voxel surface.
+
+    Every exposed element face (active element next to an inactive one or the grid boundary)
+    whose 4 corners are all selected gives h^2/4 to each corner, so a flat patch gets interior
+    h^2, edge h^2/2, corner h^2/4. Selections that span no such face (a line of nodes) fall back
+    to h^2/4 per exposed face incident to the node."""
+    w, _, _ = _surface_faces(grid, active, node_ids)
     if not w.any():
         raise ValueError("area distribution: the selected nodes are not on the part's surface")
     return w * (grid.h * grid.h / 4.0)
+
+
+def vector_areas(grid: Grid, active: np.ndarray, node_ids: np.ndarray) -> np.ndarray:
+    """(n, 3) tributary outward vector area of each selected node (same faces as `area_weights`):
+    sum of h^2/4 x the outward unit normal of its faces, i.e. the local surface normal x area."""
+    w, n, _ = _surface_faces(grid, active, node_ids)
+    if not w.any():
+        raise ValueError("bearing distribution: the selected nodes are not on the part's surface")
+    return n * (grid.h * grid.h / 4.0)
 
 
 @dataclass(frozen=True)
@@ -227,9 +253,12 @@ def bearing_weights(
     force: Sequence[float],
     axes: Sequence[HoleAxis],
     area: np.ndarray | None = None,
+    vector_area: np.ndarray | None = None,
 ) -> np.ndarray:
-    """(n,) pin-bearing weights: max(0, n_i . F_hat) x area_i with n_i the outward-from-axis
-    direction of each node from the axis of its hole (the nearest axis surface)."""
+    """(n,) pin-bearing weights: max(0, n_i . F_hat) x a_i with n_i the outward-from-axis
+    direction of each node from the axis of its hole (the nearest axis surface) and a_i its area,
+    or with `vector_area` (n, 3) its wall area facing the axis, max(0, -A_i . n_i): end faces and
+    outer surfaces caught by the selection then carry nothing."""
     F = _vec3(force, "force")
     fn = float(np.linalg.norm(F))
     if fn == 0.0:
@@ -239,10 +268,21 @@ def bearing_weights(
         )
     if not axes:
         raise ValueError("bearing distribution: no hole axis")
+    F_hat = F / fn
+    # a fitted axis carries ~1e-16 of rounding noise: an axial force must not pick nodes by it
+    carried = np.array(
+        [np.linalg.norm(F_hat - (F_hat @ ax.direction) * ax.direction) > _AXIAL_TOL for ax in axes]
+    )
+    if not carried.any():
+        raise ValueError(
+            "bearing distribution: the force is parallel to the hole axis, so no part of the hole "
+            "wall faces it; use distribution 'area' (or 'uniform') for an axial load"
+        )
     xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
     best = np.full(len(xyz), np.inf)
     radial = np.zeros_like(xyz)
-    for ax in axes:
+    ok = np.zeros(len(xyz), dtype=bool)
+    for ax, carries in zip(axes, carried, strict=True):
         rel = xyz - ax.point
         rad = rel - np.outer(rel @ ax.direction, ax.direction)
         dist = np.linalg.norm(rad, axis=1)
@@ -250,12 +290,21 @@ def bearing_weights(
         better = gap < best
         best[better] = gap[better]
         radial[better] = rad[better] / np.maximum(dist[better, None], 1e-300)
-    w = np.maximum(0.0, radial @ (F / fn))
-    if area is not None:
+        ok[better] = carries
+    w = np.maximum(0.0, radial @ F_hat) * ok
+    if vector_area is not None:
+        wall = np.maximum(0.0, -np.einsum("ij,ij->i", np.asarray(vector_area), radial))
+        if not wall.any():
+            raise ValueError(
+                "bearing distribution: the selected surface does not face its axis, so it is not "
+                "the wall of a hole (a shaft, boss or end face?); target the bore's S#"
+            )
+        w = w * wall
+    elif area is not None:
         w = w * np.asarray(area, dtype=np.float64)
     if not w.any():
         raise ValueError(
-            "bearing distribution: the force is parallel to the hole axis, so no part of the hole "
-            "wall faces it; use distribution 'area' (or 'uniform') for an axial load"
+            "bearing distribution: no selected part of the hole wall is on the side the force "
+            "pushes into; select the whole bore"
         )
     return w

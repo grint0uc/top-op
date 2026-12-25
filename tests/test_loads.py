@@ -203,6 +203,19 @@ def test_bearing_weights_load_the_half_the_force_pushes_into():
         loads.bearing_weights(xyz, [0.0, 0.0, 3.0], [axis])
 
 
+def test_bearing_refuses_an_axial_force_despite_axis_rounding_noise():
+    # a fitted axis is never exactly the force direction: [0, -1, -1.4e-16] for a y bore
+    t = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    ring = np.column_stack([26 * np.cos(t), np.zeros_like(t), 26 * np.sin(t)])
+    xyz = np.concatenate([ring + [0.0, y, 0.0] for y in (-30.0, 0.0, 30.0)])
+    d = np.array([0.0, -1.0, -1.3793113e-16])
+    axis = loads.HoleAxis(point=np.zeros(3), direction=d / np.linalg.norm(d), radius=26.0)
+    with pytest.raises(ValueError, match="parallel to the hole axis"):
+        loads.bearing_weights(xyz, [0.0, 100.0, 0.0], [axis])
+    w = loads.bearing_weights(xyz, [0.0, 100.0, 1.0], [axis])  # slightly off-axis: still a pin
+    assert np.allclose(w / w.max(), np.maximum(0, np.tile(np.sin(t), 3)), atol=1e-9)
+
+
 def _tube(r_in=5.0, r_out=10.0, height=10.0, at=(0.0, 0.0, 0.0)) -> trimesh.Trimesh:
     m = trimesh.creation.annulus(r_min=r_in, r_max=r_out, height=height, sections=64)
     m.apply_translation(at)
@@ -261,13 +274,14 @@ def _built(project: ProjectIn):
     return build_problem(project, load_project_meshes(project, load_mesh))
 
 
-@pytest.mark.parametrize("how", ["facets", "cylinder"])
+@pytest.mark.parametrize("how", ["facets", "cylinder", "wide cylinder"])
 def test_bearing_load_on_a_bore(tube_path: str, how: str):
     if how == "facets":
         sel = FacetSelection(mesh_id=tube_path, facet_ids=[_bore_facet(tube_path)])
-    else:  # local Y -> world Z: rotate +90 deg about x; radius 6.5, height 12 at the origin
+    else:  # local Y -> world Z: rotate +90 deg about x; height 12 > the tube's 10, at the origin
         t = [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1]
-        sel = PrimitiveSelection(kind="cylinder", transform=t, size=[6.5, 12.0, 1.0])
+        radius = 6.5 if how == "cylinder" else 12.0  # 12: the whole tube, outer wall included
+        sel = PrimitiveSelection(kind="cylinder", transform=t, size=[radius, 12.0, 1.0])
     F = [1000.0, 0.0, 0.0]
     built = _built(
         _tube_project(tube_path, LoadSpec(id="pin", selection=sel, force=F, distribution="bearing"))
@@ -275,15 +289,42 @@ def test_bearing_load_on_a_bore(tube_path: str, how: str):
     ld = built.problem.loads[0]
     xyz = loads.node_xyz(built.grid, ld.nodes)
     assert ld.weights is not None and ld.weights.shape == (ld.nodes.size,)
+    h = built.grid.h
+    wall = np.linalg.norm(xyz[:, :2], axis=1) <= 5.0 + 1.5 * h
     loaded = ld.weights > 0
-    assert 0.25 < loaded.mean() < 0.75  # the +x half of the bore only
-    assert (xyz[loaded, 0] > -built.grid.h).all() and (xyz[~loaded, 0] < built.grid.h).all()
+    # only the bore wall: end faces and the outer wall inside the selection carry nothing
+    assert not (loaded & ~wall).any()
+    inner = wall & (np.abs(xyz[:, 2]) < 5.0 - h / 2)  # the wall away from the end faces
+    assert 0.25 < loaded[inner].mean() < 0.75  # the +x half of the bore only
+    assert (xyz[loaded, 0] > -h).all() and (xyz[inner & ~loaded, 0] < h).all()
     f = loads.load_nodal_forces(ld, xyz)
     assert np.allclose(f.sum(0), F)
     # cosine weighting: nodes facing +x carry more than those at the side of the bore
     front = loaded & (xyz[:, 0] > 4)
     side = loaded & (np.abs(xyz[:, 1]) > 4)
     assert ld.weights[front].mean() > 2 * ld.weights[side].mean()
+    # the same force per unit length of bore (away from its ends)
+    layer = np.round(xyz[:, 2] / h).astype(int)
+    fx = np.array([f[layer == k, 0].sum() for k in range(-3, 4)])
+    assert np.allclose(fx, fx.mean(), rtol=0.05)
+
+
+def test_bearing_on_a_tilted_tessellated_bore_refuses_an_axial_force(tmp_path: Path):
+    tube = _tube()
+    rot = trimesh.transformations.rotation_matrix(np.radians(37.0), [1.0, 0.3, 0.0])
+    tube.apply_transform(rot)
+    path = tmp_path / "tilted.stl"
+    tube.export(path)
+    bore = FacetSelection(mesh_id=str(path), facet_ids=[_bore_facet(str(path))])
+    axial = (rot[:3, :3] @ [0.0, 0.0, 1000.0]).tolist()
+    spec = LoadSpec(id="pin", selection=bore, force=axial, distribution="bearing")
+    project = _tube_project(str(path), spec)
+    z0 = float(tube.bounds[0, 2]) + 3.0
+    project.supports[0].selection = PlaneSelection(point=[0, 0, z0], normal=[0, 0, 1])
+    with pytest.raises(ProblemInvalid) as err:
+        _built(project)
+    (issue,) = err.value.issues
+    assert "parallel to the hole axis" in issue
 
 
 def test_area_load_and_remote_moment_are_built(tube_path: str):
@@ -387,7 +428,18 @@ def test_mcp_add_load_takes_moment_point_and_distribution(
             assert out["load"]["point"] == [100, 10, 10]
             assert out["load"]["moment"] == [0, 0, 2]
             assert out["load"]["distribution"] == "area"
+            assert "error" not in out
             ents = await agent("list_entities", project_id=pid)
+            bad = await agent(
+                "add_load",
+                project_id=pid,
+                force=[1, 0, 0],
+                distribution="bearing",
+                selection={"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]},
+            )
+            assert bad["label"] == "L2" and bad["resolved"]["count"] > 0
+            assert "bearing distribution needs the hole's surface" in bad["error"]
+            assert "run refuses it" in bad["error"]
             return ents
 
     from topop.entities import entity_line

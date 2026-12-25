@@ -326,11 +326,12 @@ def load_weights(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain) -> np.nda
     """Per-node weights of `ld.distribution` (None = equal split). ValueError if impossible."""
     if ld.distribution == "uniform" or nodes.size == 0:
         return None
-    area = loads.area_weights(domain.grid, domain.active, nodes)
     if ld.distribution == "area":
-        return area
+        return loads.area_weights(domain.grid, domain.active, nodes)
     axes = _bearing_axes(ld.selection.model_dump(), domain)
-    return loads.bearing_weights(loads.node_xyz(domain.grid, nodes), ld.force, axes, area)
+    wall = loads.vector_areas(domain.grid, domain.active, nodes)
+    xyz = loads.node_xyz(domain.grid, nodes)
+    return loads.bearing_weights(xyz, ld.force, axes, vector_area=wall)
 
 
 def core_load(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain, case: int) -> Load:
