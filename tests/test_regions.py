@@ -221,3 +221,113 @@ def test_fast_on_100k_elements():
     regions = segment_regions(rho)
     assert time.perf_counter() - t0 < 2.0
     assert sum(len(r.voxels) for r in regions) == int((rho >= 0.5).sum())
+
+
+# --- region quality: keep-ins, stubs, mirror symmetry, robust thickness, plates ---------------
+
+
+def test_passive_keep_in_is_not_a_region():
+    """Keep-in cells are their own B# body: no region takes them, and a bar ending in a boss is
+    one member (the boss does not become a node or extra members)."""
+    g = bar((5, 5), 30)
+    passive = np.zeros(g.shape, dtype=np.int8)
+    g[25:36, 1:13, 1:13] = 1  # a fat boss on the end of the bar
+    passive[25:36, 1:13, 1:13] = 1
+    regions = segment_regions(g, passive=passive)
+    assert kinds(regions) == ["member"]
+    covered = np.concatenate([r.voxels for r in regions])
+    assert not passive.ravel()[covered].any()
+    assert regions[0].length == pytest.approx(22.0, abs=1.5)
+    assert regions[0].thickness_mean == pytest.approx(5.0)  # the boss does not fatten the bar
+
+
+def test_short_stubs_go_into_the_member():
+    """Side stubs shorter than ~2x the bar's own thickness are absorbed, not members + nodes."""
+    g = np.zeros((60, 30, 14))
+    g[5:55, 11:17, 4:10] = 1  # 6 thick, 50 long
+    for x in (15, 30, 45):  # 5-long, 4 thick side bumps on both sides
+        g[x : x + 4, 6:11, 5:9] = 1
+        g[x : x + 4, 17:22, 5:9] = 1
+    regions = segment_regions(g)
+    assert kinds(regions) == ["member"]
+    assert regions[0].length == pytest.approx(50.0, abs=3.0)
+
+
+def _mirror_pairs(regions, shape, axis):
+    """{region id: id of the region that is its exact voxel mirror image}."""
+    keyed = {}
+    for r in regions:
+        ijk = np.stack(np.unravel_index(r.voxels, shape), 1)
+        ijk[:, axis] = shape[axis] - 1 - ijk[:, axis]
+        keyed[r.id] = frozenset(np.ravel_multi_index(tuple(ijk.T), shape).tolist())
+    by_set = {frozenset(r.voxels.tolist()): r.id for r in regions}
+    return {rid: by_set.get(s) for rid, s in keyed.items()}
+
+
+@pytest.mark.parametrize("seed", [1, 3])
+def test_mirror_symmetric_solid_gets_mirror_paired_regions(seed):
+    n = noise(seed, shape=(60, 40, 20), level=0.55)
+    sym = n | n[::-1]  # symmetric about the x mid plane (even size: no centre slice)
+    regions = segment_regions(sym.astype(float))
+    pairs = _mirror_pairs(regions, sym.shape, 0)
+    assert all(v is not None for v in pairs.values()), pairs
+    by_id = {r.id: r for r in regions}
+    for a, b in pairs.items():
+        assert by_id[a].kind == by_id[b].kind
+        assert by_id[a].length == pytest.approx(by_id[b].length)
+
+
+def test_symmetric_truss_is_few_regions():
+    """A symmetric N-truss (two chords, posts and diagonals) reads as its bars and joints."""
+    g = np.zeros((84, 40, 8), dtype=bool)
+    g[2:82, 4:9, 2:7] = True  # bottom chord
+    g[2:82, 31:36, 2:7] = True  # top chord
+    for x0, x1 in ((2, 7), (40, 44), (77, 82)):  # end posts and the centre post (on the plane)
+        g[x0:x1, 4:36, 2:7] = True
+    for t in np.linspace(0, 1, 400):  # diagonals, mirror images of each other
+        x, y = round(4 + t * 36), round(6 + t * 27)
+        g[x - 2 : x + 3, y - 2 : y + 3, 2:7] = True
+        g[83 - x - 2 : 83 - x + 3, y - 2 : y + 3, 2:7] = True
+    regions = segment_regions(g.astype(float))
+    assert 8 <= len(regions) <= 20, kinds(regions)
+    pairs = _mirror_pairs(regions, g.shape, 0)
+    assert all(v is not None for v in pairs.values())
+
+
+def test_thickness_p10_ignores_a_pinch():
+    g = bar((6, 6), 100)
+    g[50, 3:9, 3:7] = 0  # one slice pinched to 6 x 2
+    (r,) = segment_regions(g)
+    assert r.kind == "member"
+    assert r.thickness_min <= 3.0
+    assert r.thickness_p10 == pytest.approx(6.0, abs=0.5)
+    assert region_summary([r])[0]["thickness_p10"] == r.thickness_p10
+
+
+def test_flat_plate_is_one_plate():
+    g = np.zeros((50, 40, 9))
+    g[5:45, 5:35, 3:6] = 1  # 40 x 30, wall 3
+    (r,) = segment_regions(g)
+    assert r.kind == "plate"
+    assert sorted([r.length, r.width]) == pytest.approx([30.0, 40.0], abs=2.0)
+    assert r.thickness_mean == pytest.approx(3.0, abs=0.5)
+    assert abs(r.normal[2]) == pytest.approx(1.0, abs=1e-6)
+    assert r.polyline.shape == (5, 3)  # closed outline
+    row = region_summary([r])[0]
+    assert row["kind"] == "plate" and row["normal"] == [float(x) for x in r.normal]
+
+
+def test_box_beam_is_four_walls():
+    """A thin-walled box beam: four plates (top/bottom, two webs), not a lattice of members."""
+    g = np.zeros((80, 40, 34))
+    g[5:75, 5:35, 5:29] = 1
+    g[5:75, 8:32, 8:26] = 0  # walls 3 thick
+    regions = segment_regions(g)
+    assert kinds(regions) == ["plate"] * 4  # the corner seams go into the walls
+    normals = sorted(tuple(np.round(np.abs(p.normal)).astype(int)) for p in regions)
+    assert normals == [(0, 0, 1), (0, 0, 1), (0, 1, 0), (0, 1, 0)]
+    for p in regions:
+        assert p.thickness_mean == pytest.approx(3.0, abs=0.6)
+        assert p.length == pytest.approx(70.0, abs=4.0)
+    pairs = _mirror_pairs(regions, g.shape, 2)
+    assert all(v is not None for v in pairs.values())

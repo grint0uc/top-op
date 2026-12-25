@@ -34,6 +34,7 @@ export const ICONS = {
   support: '<path d="M8 4l4 6H4z M2.5 12.5h11 M4 12.5l-1.5 1.5M7 12.5l-1.5 1.5M10 12.5l-1.5 1.5M13 12.5l-1.5 1.5"/>',
   'region-member': '<path d="M4 12L12 4"/><circle cx="4" cy="12" r="1.5"/><circle cx="12" cy="4" r="1.5"/>',
   'region-node': '<circle cx="8" cy="8" r="2"/><path d="M8 6V2.5M6.3 9L3 11M9.7 9L13 11"/>',
+  'region-plate': '<path d="M2.5 10.5L6 4.5H13.5L10 10.5Z"/>',
   mark: MARK,
 } as const;
 
