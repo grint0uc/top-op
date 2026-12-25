@@ -523,6 +523,12 @@ def _add_boundaries(store: Store, project: Project, model: EntityModel, anchors:
             "selection": ld.selection.kind,
             "targets": _targets(ld.selection, design_id),
         }
+        if any(ld.moment):
+            row["moment"] = ld.moment
+        if ld.point is not None:
+            row["point"] = ld.point
+        if ld.distribution != "uniform":
+            row["distribution"] = ld.distribution
         if load_nodes is not None and grid is not None:
             row.update(_anchor(grid, load_nodes[i]))
         model.loads.append(_r(row))
@@ -1001,7 +1007,13 @@ def entity_line(row: dict) -> str:
     if label[0] == "L":
         on = compress_labels(row["targets"]) if row.get("targets") else row["selection"]
         nodes = f", {row['n_nodes']} nodes" if "n_nodes" in row else ""
-        return f"{label} force {_vec(row['force'])} on {on} (case {row['case']}{nodes})"
+        extra = f" moment {_vec(row['moment'])}" if row.get("moment") is not None else ""
+        if row.get("point") is not None:
+            extra += f" acting at {_vec(row['point'])}"
+        dist = f", {row['distribution']} distribution" if row.get("distribution") else ""
+        return (
+            f"{label} force {_vec(row['force'])}{extra} on {on}{dist} (case {row['case']}{nodes})"
+        )
     if label[0] == "F":
         on = compress_labels(row["targets"]) if row.get("targets") else row["selection"]
         fix = "".join(a for a, f in zip("xyz", row["fix"], strict=True) if f) or "none"

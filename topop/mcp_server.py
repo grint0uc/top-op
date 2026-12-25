@@ -520,19 +520,60 @@ def create_server(session: Session | None = None) -> MCPServer:
         selection: dict | None = None,
         case: int = 0,
         name: str = "",
+        moment: list[float] | None = None,
+        point: list[float] | None = None,
+        distribution: Literal["uniform", "area", "bearing"] = "uniform",
     ) -> dict:
-        """Apply a force to the surface nodes of `target` or of a `selection`. target = surface
-        labels from show_model / list_entities / get_selection, e.g. "S7" or "S7,S9-S11" (stored
-        as a facets selection on the design mesh); selection = a JSON selection (below) for regions
-        no surface covers. Give exactly one. force is the TOTAL force vector [fx,fy,fz] in your
-        unit system, split equally over the selected nodes. Loads with the same `case` act
-        together; compliance is summed over cases (use different cases for load scenarios that
-        never occur at the same time). Returns the stored load with its id and label (L#) and what
-        it resolved to; confirm it to the user by label."""
+        """Apply a force (and optionally a moment) to the surface nodes of `target` or of a
+        `selection`. target = surface labels from show_model / list_entities / get_selection, e.g.
+        "S7" or "S7,S9-S11" (stored as a facets selection on the design mesh); selection = a JSON
+        selection (below) for regions no surface covers. Give exactly one.
+        force = TOTAL force vector [fx,fy,fz] on the part, in your unit system (e.g. N).
+        moment = TOTAL moment vector [mx,my,mz] (force x length, e.g. N*mm when lengths are mm),
+        right-hand rule: [0,0,5] turns counter-clockwise about +z seen from +z. Without `point` it
+        acts about the (weighted) centroid of the selected nodes. A load case whose forces are
+        all [0,0,0] is refused for now ("zero total force"), so a pure torque must share its case
+        with a force.
+        point = [x,y,z] world point where force AND moment act: a remote load, e.g. a lever, pole,
+        tyre patch or pin centre off the part. It is moved onto the selection exactly (adds
+        (point - centroid) x force to the moment), so a force at a point far away needs no hand
+        built couples, and it is recomputed on every resolution.
+        Nodal split (RBE3-like spider): node i gets w_i*force + w_i*(theta x r_i) with r_i the arm
+        from the centroid, so the nodes carry exactly the total force and moment. A moment needs
+        nodes that are not all on one line (or the moment must not be about that line). The
+        spider spreads a moment along the rigid rotation (shear along the surface included), like
+        a bonded or press-fit part; a loose pin or pole that only pushes on the wall where it
+        touches loads the part more locally and less stiffly (bearing, or separate contact
+        patches), so for a slip fit check both.
+        distribution = how the weights w_i are taken: "uniform" (default) = equal per node;
+        "area" = per node tributary surface area, i.e. a uniform pressure/traction (use it for
+        distributed loads on a face: deck, floor, pressure; uniform over-loads the face edges);
+        "bearing" = pin/bolt bearing on a HOLE: only the half of the bore wall the force pushes
+        into is loaded, cosine-weighted (max where the wall faces the force), times the area.
+        For bearing target the hole's surface (S# of kind cylinder, several holes allowed) or a
+        cylinder selection; needs a non-zero force perpendicular to the hole axis.
+        EXAMPLE lever (mm, N): a camera on a pole in a socket whose wall is S8 (socket axis
+        x=-40, y=0, top at z=50); the camera sits 1.14 m above the socket top. A 3.5 N sideways
+        sway at the camera = add_load(target="S8", force=[0,3.5,0], point=[-40,0,1190]): the
+        socket wall carries 3.5 N plus the ~4.0e3 N*mm lever moment, no hand-built couples.
+        EXAMPLE pin: a clevis pin in bore S16 pulling 35.6 kN along +z =
+        add_load(target="S16", force=[0,0,35600], distribution="bearing").
+        Loads with the same `case` act together; compliance is summed over cases (use different
+        cases for load scenarios that never occur at the same time). Returns the stored load with
+        its id and label (L#) and what it resolved to; confirm it to the user by label."""
         sel = _target_or_selection(project_id, target, selection)
         stored = session.add_load(
             project_id,
-            LoadSpec(id="", name=name, selection=sel, force=force, case=case),
+            LoadSpec(
+                id="",
+                name=name,
+                selection=sel,
+                force=force,
+                case=case,
+                moment=moment or [0.0, 0.0, 0.0],
+                point=point,
+                distribution=distribution,
+            ),
         )
         project = session.get_project(project_id)
         index = next(i for i, x in enumerate(project.loads) if x.id == stored.id)
