@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+from unittest import mock
 
 import numpy as np
 import pytest
 import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 
+import topop.core.optimize as opt
 from topop.core.benchmarks import cantilever, l_bracket
 from topop.core.fem import Assembler, hex8_stiffness
 from topop.core.optimize import SimpModel, optimize
@@ -571,7 +573,10 @@ def compare_with_top88(nelx, nely, nu, plane, rmin, max_iter, volfrac=0.5):
     m, p = mbb_pair(nelx, nely, nu, plane)
     F, fixed = half_mbb_2d(m)
     params = RunParams(volfrac=volfrac, penal=3.0, rmin=rmin, max_iter=max_iter, tol=0.01)
-    res3 = optimize(p, dataclasses.replace(params, solver="direct"))
+    # top88 is plain OC that stops on max change < tol only: compare without the per-cell move
+    # damping and the objective-plateau stop (test_default_oc_rules_reach_the_88_line_optimum)
+    with mock.patch.multiple(opt, PLATEAU_RTOL=0.0, OC_FLIPS=10**9):
+        res3 = optimize(p, dataclasses.replace(params, solver="direct"))
     rho2, hist2 = m.run(F, fixed, volfrac, 3.0, rmin, max_iter, bisect_tol=1e-12)
     return res3, rho2, hist2
 
@@ -599,6 +604,22 @@ def test_converged_mbb_matches_the_88_line_port(nu, plane, rmin):
     res3, rho2, hist2 = compare_with_top88(60, 20, nu, plane, rmin=rmin, max_iter=300)
     assert res3.status == "converged"
     assert_same_run(res3, rho2, hist2)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("nu", "plane"), MBB_CASES)
+def test_default_oc_rules_reach_the_88_line_optimum(nu, plane):
+    # with the OC move damping and the objective-plateau stop (both on by default) the run
+    # converges to within 1 % of the compliance top88 reaches with plain OC (in fewer iterations:
+    # the plateau stop trades the last fraction of a percent for the slow OC tail)
+    m, p = mbb_pair(60, 20, nu, plane)
+    F, fixed = half_mbb_2d(m)
+    _, hist2 = m.run(F, fixed, 0.5, 3.0, 1.5, 300, bisect_tol=1e-12)
+    params = RunParams(volfrac=0.5, penal=3.0, rmin=1.5, max_iter=300, tol=0.01, solver="direct")
+    res = optimize(p, params)
+    assert res.status == "converged" and len(res.history) < len(hist2)
+    assert res.history[-1].compliance == pytest.approx(hist2[-1][0], rel=1e-2)
+    assert abs(res.history[-1].volume - 0.5) < 1e-6
 
 
 # ---- 4. optimizer properties ------------------------------------------------------------------

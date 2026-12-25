@@ -70,6 +70,23 @@ STRESS_MMA_C = (1e6, 1e4)  # MMA artificial-variable costs: volume row (hard), s
 OSC_FLIP_FRACTION = 0.4  # dx flips sign on more than this share of the moving variables ...
 OSC_DAMP_ITERS = 5  # ... -> the move limit is halved for this many iterations
 OSC_MIN_STEP = 1e-3  # "moving": |dx| above this in both iterations
+# The stress row is dropped (no adjoint solve, the normal move limit) once the constraint has been
+# far from active, g < STRESS_DROP_G, for STRESS_DROP_ITERS iterations after the warm-up; it comes
+# back as soon as g > STRESS_RESUME_G, and always for the last STRESS_DROP_ITERS iterations.
+STRESS_DROP_G = -0.3
+STRESS_RESUME_G = -0.2
+STRESS_DROP_ITERS = 5
+# Objective plateau: stop once the compliance of the last PLATEAU_ITERS iterations (all at the
+# final penalization / projection / p-norm) spreads by less than PLATEAU_RTOL, relative (0: off).
+PLATEAU_ITERS = 10
+PLATEAU_RTOL = 1e-3
+# OC per-cell move limits: halved for a cell that flip-flops near its move bounds (its step
+# reverses sign with both steps >= OC_AT_BOUND x its move limit, OC_FLIPS times in a row),
+# regrown by OC_MOVE_GROW per iteration otherwise, never below OC_MOVE_MIN x move.
+OC_AT_BOUND = 0.75
+OC_FLIPS = 1
+OC_MOVE_GROW = 1.2
+OC_MOVE_MIN = 1.0 / 64
 
 
 def _linear_volume(v0: float, dv: np.ndarray, x0: np.ndarray, x: np.ndarray) -> float:
@@ -136,6 +153,8 @@ class Responses:
     stress_max: float
     stress_pnorm: float | None = None  # (sum_ce stress^p)^(1/p) over cases and active cells
     dpn: np.ndarray | None = None  # its gradient
+    case_compliance: tuple[float, ...] = ()
+    case_stress_max: tuple[float, ...] = ()
 
 
 class SimpModel:
@@ -178,6 +197,7 @@ class SimpModel:
         self.L: np.ndarray | None = None  # last stress adjoint (warm start)
         self._dproj: np.ndarray | None = None
         self._g_full = np.zeros(problem.grid.nel)
+        self._adjoint: tuple | None = None  # last p-norm evaluation, for `stress_gradient`
         self.dv_phys = self.free / self.n_free  # d mean(x_phys[free]) / d x_phys
         # mean(x_phys[free]) is linear in x without projection and AM filter
         self.linear_volume = not params.heaviside and self.am is None
@@ -233,13 +253,18 @@ class SimpModel:
         change: float | None = None,
         *,
         pnorm: float | None = None,
+        adjoint: bool = True,
     ) -> Responses:
-        """Solve at physical density `xp` (from `physical`); `pnorm` adds the stress p-norm."""
+        """Solve at physical density `xp` (from `physical`); `pnorm` adds the stress p-norm.
+
+        With `adjoint=False` the p-norm gradient `dpn` is left None; `stress_gradient(r)` adds it.
+        """
         asm, E0, Emin = self.asm, self.E0, self.Emin
         xe = xp.ravel()[self.eids]
         K = asm.assemble(Emin + xe**penal * (E0 - Emin))
         U = self.U = self.solve(K, asm.F_free, self.U, change)
-        c = float(np.sum(asm.F_free * U))
+        cc = np.sum(asm.F_free * U, axis=0)  # per load case
+        c = float(cc.sum())
         energies, sigma = asm.element_energies_and_stress(U)
         # dc/dx_phys = -p x^(p-1) (E0 - Emin) u_e^T k_e u_e
         dE = penal * xe ** (penal - 1) * (E0 - Emin)
@@ -249,14 +274,27 @@ class SimpModel:
         rho_q = xe**STRESS_Q
         s = rho_q[None, :] * vm
         r = Responses(c, dc, float(xp[self.free].mean()), dv, s, float(s.max(initial=0.0)))
+        r.case_compliance = tuple(float(v) for v in np.atleast_1d(cc))
+        r.case_stress_max = tuple(float(v) for v in s.max(axis=1, initial=0.0))
+        self._adjoint = None
         if pnorm is None:
             return r
 
         # sigma_PN = (sum s^p)^(1/p), s = rho^q vm; scaled by max(s) against overflow
-        p, q = float(pnorm), STRESS_Q
+        p = float(pnorm)
         smax = r.stress_max if r.stress_max > 0 else 1.0
         pn = smax * float(np.sum((s / smax) ** p)) ** (1.0 / p)
-        t = (s / pn) ** (p - 1)  # d pn / d s
+        r.stress_pnorm = pn
+        self._adjoint = (K, U, sigma, s, rho_q, xe, dE, p, change)
+        if adjoint:
+            self.stress_gradient(r)
+        return r
+
+    def stress_gradient(self, r: Responses) -> None:
+        """Set r.dpn, the p-norm gradient of the last `evaluate` (one adjoint solve)."""
+        asm, q = self.asm, STRESS_Q
+        K, U, sigma, s, rho_q, xe, dE, p, change = self._adjoint
+        t = (s / r.stress_pnorm) ** (p - 1)  # d pn / d s
         # direct term d s / d rho = q rho^(q-1) vm (finite: t ~ rho^(q(p-1)), q p > 1)
         drho = np.divide(q * s, xe[None, :], out=np.zeros_like(s), where=xe[None, :] > 0)
         direct = np.sum(t * drho, axis=0)
@@ -265,9 +303,7 @@ class SimpModel:
         rhs = rhs.reshape(asm.F_free.shape)
         L = self.L = self.solve(K, rhs, self.L, change)
         indirect = -dE * asm.element_cross_energies(U, L)
-        r.stress_pnorm = pn
         r.dpn = self._to_free(direct + indirect)
-        return r
 
     def stress_field(self, xp: np.ndarray, penal: float) -> np.ndarray:
         """Full-grid relaxed von Mises (max over load cases) of `xp`: one more FE solve."""
@@ -353,12 +389,13 @@ def problem_rows(
     r: Responses, params: RunParams, c0: float, ck: float | None
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """MMA form (f0, df0, g, dg) on the free variables: compliance / c0, then the constraints
-    g_0 = volume / volfrac - 1 and, with a stress limit, g_1 = sigma_PN ck / limit - 1."""
+    g_0 = volume / volfrac - 1 and, with a stress limit, g_1 = sigma_PN ck / limit - 1 (zero
+    gradient when r.dpn is None: a dropped row)."""
     g = [r.volume / params.volfrac - 1.0]
     dg = [r.dv / params.volfrac]
     if params.stress_limit is not None:
         g.append(r.stress_pnorm * ck / params.stress_limit - 1.0)
-        dg.append(r.dpn * (ck / params.stress_limit))
+        dg.append(np.zeros_like(r.dv) if r.dpn is None else r.dpn * (ck / params.stress_limit))
     return r.compliance / c0, r.dc / c0, np.array(g), np.stack(dg)
 
 
@@ -374,7 +411,9 @@ class StressControl:
 
     Per iteration `begin(change)` returns the p-norm exponent for the evaluation, `step` makes
     the MMA update (adaptive normalization, a bounded step target on the stress row, a hard volume
-    row, move caps) and `track` watches the applied step for oscillation.
+    row, move caps) and `track` watches the applied step for oscillation. `observe` measures the
+    stress row first and says whether the step needs its gradient: the row is dropped (no adjoint
+    solve, the normal move) while it stays far from active.
     """
 
     def __init__(self, params: RunParams, n_free: int):
@@ -391,6 +430,11 @@ class StressControl:
         self.dx_prev: np.ndarray | None = None
         self.damp_left = 0
         self.notes: list[str] = []
+        self.max_iter: int | None = None  # set by `optimize`: the row is kept to the end
+        self.far = 0  # consecutive post-warm-up iterations with g < STRESS_DROP_G
+        self.dropped = False
+        self.n_dropped = 0  # iterations without the stress gradient
+        self._observed = 0  # iteration `observe` last ran for
         mma = self.mma = MMA(n_free, 2, 0.0, 1.0, params.move, c=np.array(STRESS_MMA_C))
         mma.asyinit, mma.asyincr, mma.asydecr = STRESS_MMA_ASY
 
@@ -425,8 +469,34 @@ class StressControl:
 
     def move(self) -> float:
         near = self.it > STRESS_WARMUP and self.g is not None and self.g > STRESS_NEAR_ACTIVE
-        m = min(self.params.move, STRESS_MOVE[1] if near else STRESS_MOVE[0])
+        if self.dropped:
+            m = self.params.move
+        else:
+            m = min(self.params.move, STRESS_MOVE[1] if near else STRESS_MOVE[0])
         return 0.5 * m if self.damp_left > 0 else m
+
+    def observe(self, r: Responses) -> bool:
+        """Measure the stress row at r (normalization, g); True if the step needs r.dpn."""
+        if self._observed == self.it:
+            return not self.dropped
+        self._observed = self.it
+        ratio = r.stress_max / r.stress_pnorm if r.stress_pnorm > 0 else 1.0
+        a = STRESS_NORM_ALPHA
+        self.ck = ratio if self.ck is None else a * ratio + (1 - a) * self.ck
+        self.g = g = r.stress_pnorm * self.ck / self.params.stress_limit - 1.0
+        self.far = self.far + 1 if self.it > STRESS_WARMUP and g < STRESS_DROP_G else 0
+        ending = self.max_iter is not None and self.it > self.max_iter - STRESS_DROP_ITERS
+        if self.dropped and (g > STRESS_RESUME_G or ending):
+            self.dropped = False
+        elif not self.dropped and self.far >= STRESS_DROP_ITERS and not ending:
+            self.dropped = True
+            if not any(n.startswith("stress: constraint inactive") for n in self.notes):
+                self.notes.append(
+                    f"stress: constraint inactive (g < {STRESS_DROP_G:g}) from iteration "
+                    f"{self.it}: adjoint skipped while it stays below {STRESS_RESUME_G:g}"
+                )
+        self.n_dropped += self.dropped
+        return not self.dropped
 
     def track(self, dx: np.ndarray) -> None:
         """Halve the move for OSC_DAMP_ITERS iterations when most moving variables reverse.
@@ -440,18 +510,18 @@ class StressControl:
             return
         if np.mean(np.sign(dx[moving]) != np.sign(prev[moving])) > OSC_FLIP_FRACTION:
             self.damp_left = OSC_DAMP_ITERS
-            if not self.notes:
+            if not any(n.startswith("stress: oscillation") for n in self.notes):
                 self.notes.append(
                     f"stress: oscillation damped (move halved) from iteration {self.it}"
                 )
 
     def step(self, xf: np.ndarray, r: Responses, c0: float) -> tuple[np.ndarray, np.ndarray]:
         """MMA update of the free variables at responses r; returns (x_new, [g_vol, g_stress])."""
-        ratio = r.stress_max / r.stress_pnorm if r.stress_pnorm > 0 else 1.0
-        a = STRESS_NORM_ALPHA
-        self.ck = ratio if self.ck is None else a * ratio + (1 - a) * self.ck
+        self.observe(r)
         f0, df0, g, dg = problem_rows(r, self.params, c0, self.ck)
         self.g = float(g[1])
+        if self.dropped:
+            dg[1] = 0.0  # far from active: the row stays satisfied by a margin and has no say
         fval = g.copy()
         fval[1] = self.g - stress_step_target(self.g)  # the row asks for g_new <= target
         self.mma.move = self.move()
@@ -459,6 +529,16 @@ class StressControl:
             self.damp_left -= 1
         # after `MMA.reset()` the next two updates re-initialize the asymptotes whatever `it` is
         return self.mma.update(self.it, xf, f0, df0, fval, dg), g
+
+
+def _plateau(window: list[IterationInfo]) -> bool:
+    """Relative compliance spread of the window below PLATEAU_RTOL, stress feasible throughout."""
+    c = np.array([h.compliance for h in window])
+    if not np.all(np.isfinite(c)) or abs(c[-1]) == 0.0:
+        return False
+    if any(h.constraint is not None and h.constraint > STRESS_FEAS_TOL for h in window):
+        return False
+    return float(c.max() - c.min()) < PLATEAU_RTOL * abs(c[-1])
 
 
 def optimize(
@@ -498,6 +578,7 @@ def optimize(
     mma, ctl = None, None
     if stress_on:
         ctl = StressControl(params, model.n_free)
+        ctl.max_iter = params.max_iter
         mma = ctl.mma
     elif params.optimizer == "mma":
         mma = MMA(model.n_free, 1, 0.0, 1.0, params.move)
@@ -518,6 +599,10 @@ def optimize(
     status, message = "max_iter", ""
     beta_since, change = 0, 1.0
     c0 = None  # MMA objective scale: first compliance
+    oc_scale = np.ones(model.n_free)  # OC per-cell move limits, in units of the move
+    dx_prev = move_prev = None
+    oc_flips = np.zeros(model.n_free, dtype=np.int64)  # consecutive near-bound reversals
+    settled_since: int | None = None  # first iteration at the final penal / beta / p-norm
     for it in range(1, params.max_iter + 1):
         if cancel is not None and cancel():
             status, message = "cancelled", f"cancelled before iteration {it}"
@@ -540,11 +625,14 @@ def optimize(
         if params.continuation:
             p = 1.0 + (params.penal - 1.0) * min(1.0, (it - 1) / CONTINUATION_ITERS)
 
-        r = model.evaluate(xp, p, change, pnorm=ctl.begin(change) if ctl is not None else None)
+        pnorm = ctl.begin(change) if ctl is not None else None
+        r = model.evaluate(xp, p, change, pnorm=pnorm, adjoint=False)
         c = r.compliance
         if not np.isfinite(c):
             status, message = "error", f"non-finite compliance at iteration {it}"
             break
+        if ctl is not None and ctl.observe(r):
+            model.stress_gradient(r)
         if sym is not None:
             r.dc, r.dv = sym.apply(r.dc), sym.apply(r.dv)
             r.dpn = sym.apply(r.dpn) if r.dpn is not None else None
@@ -559,7 +647,7 @@ def optimize(
                 volume = partial(model.projected_volume, x)
             # OC oscillates on a sharp projection unless the step shrinks as beta grows
             move = params.move / np.sqrt(model.beta) if params.heaviside else params.move
-            x_new = oc_update(xf, r.dc, r.dv, params.volfrac, move, volume=volume)
+            x_new = oc_update(xf, r.dc, r.dv, params.volfrac, move * oc_scale, volume=volume)
         else:
             if c0 is None:
                 c0 = abs(c) if c != 0 else 1.0
@@ -572,9 +660,26 @@ def optimize(
             feasible = g[0] <= MMA_FEAS_TOL and (g_stress is None or g_stress <= STRESS_FEAS_TOL)
         if sym is not None:
             x_new = sym.apply(x_new)
+        dx = x_new - xf
         if ctl is not None:
-            ctl.track(x_new - xf)
-        change = float(np.abs(x_new - xf).max())
+            ctl.track(dx)
+        elif mma is None:
+            # cells flip-flopping between their move bounds (e.g. at the overhang filter's print
+            # front) get a halved move per reversal; the others regrow to the full move
+            cell_move = move * oc_scale
+            if dx_prev is not None:
+                # both steps (nearly) used the move, in opposite directions
+                flip = (dx * dx_prev < 0) & (np.abs(dx) >= OC_AT_BOUND * cell_move)
+                flip &= np.abs(dx_prev) >= OC_AT_BOUND * move_prev
+                flip &= np.abs(dx) > OSC_MIN_STEP
+                oc_flips = np.where(flip, oc_flips + 1, 0)
+                oc_scale = np.where(
+                    oc_flips >= OC_FLIPS,
+                    np.maximum(0.5 * oc_scale, OC_MOVE_MIN),
+                    np.minimum(OC_MOVE_GROW * oc_scale, 1.0),
+                )
+            dx_prev, move_prev = dx, cell_move
+        change = float(np.abs(dx).max())
         x[free] = x_new
         xp = model.physical(x)
         info = IterationInfo(
@@ -585,6 +690,8 @@ def optimize(
             time.perf_counter() - t0,
             stress_max=r.stress_max,
             constraint=g_stress,
+            case_compliance=r.case_compliance,
+            case_stress_max=r.case_stress_max,
         )
         history.append(info)
 
@@ -600,6 +707,23 @@ def optimize(
         )
         if change < params.tol and settled and feasible:
             status, message = "converged", f"converged after {it} iterations"
+            break
+        if settled and settled_since is None:
+            settled_since = it
+        if (
+            settled
+            and feasible
+            and it - settled_since + 1 >= PLATEAU_ITERS
+            and info.volume / params.volfrac - 1.0 <= MMA_FEAS_TOL
+            and _plateau(history[-PLATEAU_ITERS:])
+        ):
+            n_moving = int(np.count_nonzero(np.abs(dx) > params.tol))
+            status = "converged"
+            message = (
+                f"converged after {it} iterations on the objective plateau (compliance within "
+                f"{100 * PLATEAU_RTOL:g} % over the last {PLATEAU_ITERS} iterations); "
+                f"{n_moving} cells still change by more than tol={params.tol:g}"
+            )
             break
     else:
         if params.max_iter > 0:
