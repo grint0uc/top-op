@@ -32,7 +32,7 @@ import trimesh
 from scipy import ndimage
 
 from topop.core.problem import Grid
-from topop.core.regions import Region, region_summary, segment_regions
+from topop.core.regions import Region, keep_in_cells, region_summary, segment_regions
 from topop.core.selection import compute_facets, node_xyz
 from topop.core.step import META_FACE_TO_FACET
 from topop.core.voxelize import transform_matrix
@@ -793,7 +793,7 @@ def _result_part(
     res = store.run_result(rec)
     if res is None:
         return None
-    rho, grid, active, _ = res
+    rho, grid, active, passive = res
     rho = np.where(active, rho, 0.0)
     mesh = density_to_mesh(rho, grid, threshold, RESULT_SMOOTH)
     if not len(mesh.faces):
@@ -801,9 +801,13 @@ def _result_part(
     lab = np.zeros(grid.shape, dtype=np.uint32)
     for reg in regions:
         lab.flat[np.asarray(reg.voxels, dtype=np.int64)] = reg.id
+    # keep-in cells are B# bodies: their surface is no region's (sentinel, then 0)
+    keep = np.uint32(np.iinfo(np.uint32).max)
+    lab[keep_in_cells(rho, active, passive, threshold)] = keep
     if (lab > 0).any():
         idx = ndimage.distance_transform_edt(lab == 0, return_distances=False, return_indices=True)
         nearest = lab[tuple(idx)]
+        nearest[nearest == keep] = 0
     else:
         nearest = lab
     centre = mesh.triangles_center

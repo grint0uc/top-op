@@ -4,11 +4,15 @@ The solid (rho >= threshold, inside `active`) minus the keep-in cells (passive s
 B# bodies, not regions) is split in two: plates, where the neighbourhood is flat (local second
 moments, grouped by agreeing normals; walls of shells and box beams), and bars, the rest. The
 bars are thinned to a curve skeleton, split at junction clusters into branches (members) and
-clusters (nodes); spurs and links shorter than about twice their thickness go into their nodes,
-and two branches through a former junction merge when they run on within KINK_ANGLE. Every solid
+clusters (nodes); spurs and links shorter than about twice their thickness go into their nodes
+(a branch that ends on a keep-in is held by it and stays a member), and two branches through a
+former junction merge when they run on within KINK_ANGLE. Every solid
 voxel goes to its nearest seed (skeleton branch / node, plate core) of the same connected
 component, so the regions partition the free solid exactly. Components without a real branch
-(compact lumps) are single blobs. A mirror-symmetric solid gets mirror-symmetric regions.
+(compact lumps) are single blobs. A mirror-symmetric solid gets mirror-symmetric regions (on an
+odd-width centre slice, a cell two twins share can only go to one of them unless a region that
+is its own mirror image borders it); mirror twins report identical numbers. Plate normals point
+away from the solid's centre.
 Lengths/thicknesses are in world units (h per voxel); thickness = 2 x (distance transform - h/2)
 along the member's skeleton / across the wall (+h on even sections); thickness_p10 is the 10th
 percentile (one pinched voxel sets thickness_min, not p10).
@@ -36,7 +40,8 @@ PLATE_SPREAD = 0.3  # ... and the middle one above this x the largest
 PLATE_WINDOW = 3.0  # flatness window half-width, x the median ridge depth (about 1.5 walls)
 PLATE_ANGLE = 20.0  # neighbouring core voxels whose normals differ more belong to different plates
 PLATE_MIN = 1.0  # a plate core has at least this x window-face area voxels
-SPECK_VOX, SPECK_FRACTION = 32, 0.01  # free solid bits this small that touch a keep-in join it
+ANCHOR_SLACK = 2.0  # a skeleton tip within its section radius + this of a keep-in ends on it
+SPECK_VOX = 32  # free solid bits smaller than this (voxels) that touch a keep-in join it
 
 _OFFSETS = np.array([o for o in itertools.product((-1, 0, 1), repeat=3) if o != (0, 0, 0)])
 _HALF = np.array([o for o in _OFFSETS if tuple(o) > (0, 0, 0)])  # one of each +-pair
@@ -125,7 +130,7 @@ def _orbit_ok(img: np.ndarray, orbit: list[tuple[int, int, int]], weights: np.nd
     return ok
 
 
-def _thin(mask: np.ndarray) -> np.ndarray:
+def _thin(mask: np.ndarray, hold: np.ndarray | None = None) -> np.ndarray:
     """Curve skeleton of a 3D boolean mask (end voxels are kept, so branches survive). A mask that
     is mirror-symmetric gets a mirror-symmetric skeleton: removals are decided on one half (one
     quadrant/octant for several mirror axes), with the opposite peel direction on the other side,
@@ -137,18 +142,24 @@ def _thin(mask: np.ndarray) -> np.ndarray:
     sl = ndimage.find_objects(mask.astype(np.int8))[0]
     lo = np.array([s.start for s in sl])
     img = np.pad(mask[sl], 1)
+    fix = None if hold is None else np.pad(hold[sl], 1)
     sym = mirror_axes(mask)
+    if fix is not None:
+        sym = [a for a in sym if np.array_equal(fix, np.flip(fix, a))]
     if sym:
         # an even-thickness strip lying on a mirror plane stays two voxels thick when thinned
         # symmetrically: the plain pass afterwards thins just those strips (to one side)
-        _peel(img, lo % 2, sym)
-    _peel(img, lo % 2, [])
+        _peel(img, lo % 2, sym, fix)
+    _peel(img, lo % 2, [], fix)
     out[sl] = img[1:-1, 1:-1, 1:-1]
     return out
 
 
-def _peel(img: np.ndarray, shift: np.ndarray, sym: list[int]) -> None:
-    """Thin the padded image in place (see `_thin`); `shift` = parity offset of the crop."""
+def _peel(
+    img: np.ndarray, shift: np.ndarray, sym: list[int], fix: np.ndarray | None = None
+) -> None:
+    """Thin the padded image in place (see `_thin`); `shift` = parity offset of the crop; `fix`
+    cells are never removed."""
     m = np.asarray(img.shape)
     weights = np.left_shift(np.int64(1), np.arange(26, dtype=np.int64))
     faces = [np.array(d) for d in ((-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1))]
@@ -175,7 +186,7 @@ def _peel(img: np.ndarray, shift: np.ndarray, sym: list[int]) -> None:
         for d in faces:
             # border voxels in direction d, fixed for the whole direction pass so one pass
             # peels at most one layer (keeps the skeleton centred)
-            border = np.argwhere(img & canon)
+            border = np.argwhere(img & canon if fix is None else img & canon & ~fix)
             border = border[~img[tuple((border + d).T)]]
             # end voxels are judged on the image at the start of the pass: a voxel that only
             # becomes an end because its subfield neighbours were just peeled is a comb tooth
@@ -461,11 +472,34 @@ def _simplify(
     dt_sk: np.ndarray,
     mask: np.ndarray,
     min_length_vox: float,
+    dt_free: np.ndarray | None = None,
+    keep_near: np.ndarray | None = None,
+    anchored: np.ndarray | None = None,
 ):
+    """Prune / merge / contract the skeleton graph. `dt_free`: per-vertex depth in the free
+    solid (stub thickness; the void-based `dt_sk` is inflated next to a keep-in). A branch
+    whose free end is held by a keep-in (tip vertex `anchored`: a keep-in within its section
+    radius + ANCHOR_SLACK, or its tangent runs out of the solid into `keep_near`, the cells at
+    or next to a keep-in) is a member ending on a boss, never a spur."""
     n = A.shape[0]
+    dt_stub = dt_sk if dt_free is None else dt_free
+    shape = np.asarray(mask.shape)
 
     def thick(br: _Branch) -> float:
-        return 2 * float(np.median(dt_sk[br.path])) if br.path else 0.0
+        return 2 * float(np.median(dt_stub[br.path])) if br.path else 0.0
+
+    def held(br: _Branch) -> bool:
+        if anchored is not None and br.path and anchored[br.path[0 if br.ends[0] < 0 else -1]]:
+            return True
+        if keep_near is None or len(br.points) < 2:
+            return False
+        pts = br.points if br.ends[0] < 0 else br.points[::-1]
+        d = pts[0] - pts[min(3, len(pts) - 1)]
+        nd = float(np.linalg.norm(d))
+        if nd < 1e-9:
+            return False
+        cell = np.floor(pts[0] + 0.75 * d / nd).astype(np.int64)
+        return bool(np.all((cell >= 0) & (cell < shape)) and keep_near[tuple(cell)])
 
     alive = np.ones(n, dtype=bool)
     forced = np.zeros(n, dtype=bool)
@@ -483,7 +517,7 @@ def _simplify(
             if (a < 0) != (b < 0):
                 c = max(a, b)
                 limit = max(min_length_vox, SPUR_FACTOR * radius[c], STUB_FACTOR * thick(br))
-                if cdeg[c] >= 3 and br.length < limit:
+                if cdeg[c] >= 3 and br.length < limit and not held(br):
                     spurs.setdefault(c, []).append(i)
         changed = False
         for c, idx in sorted(spurs.items()):
@@ -563,9 +597,26 @@ def _keep_in(solid: np.ndarray, forced: np.ndarray) -> np.ndarray:
     near = ndimage.binary_dilation(keep, structure=np.ones((3, 3, 3), dtype=bool))
     touch = np.zeros(n + 1, dtype=bool)
     touch[np.unique(comp[near & free])] = True
-    speck = touch & (vol < max(SPECK_VOX, SPECK_FRACTION * free.sum()))
+    speck = touch & (vol < SPECK_VOX)
     speck[0] = False
     return keep | speck[comp]
+
+
+def keep_in_cells(
+    rho: np.ndarray,
+    active: np.ndarray | None = None,
+    passive: np.ndarray | None = None,
+    threshold: float = 0.5,
+) -> np.ndarray:
+    """Boolean mask of the solid cells that belong to keep-in bodies, not to any R# (what
+    `segment_regions(..., passive=...)` leaves out)."""
+    rho = np.asarray(rho, dtype=np.float64)
+    solid = rho >= threshold
+    if active is not None:
+        solid &= np.asarray(active, dtype=bool).reshape(rho.shape)
+    if passive is None:
+        return np.zeros(rho.shape, dtype=bool)
+    return _keep_in(solid, np.asarray(passive).reshape(rho.shape) == 1)
 
 
 def _orientation_classes(normal: np.ndarray, min_count: float, sym: list[int]) -> np.ndarray:
@@ -703,26 +754,59 @@ def _symmetrize(labels: np.ndarray, mask: np.ndarray) -> list[tuple[int, int]]:
     onto each other (or onto themselves, on the plane) get the far half copied from the near
     half. Fixes the voxel ties the nearest-seed assignment breaks one way on each side. Returns
     the (label, mirror twin label) pairs of distinct regions."""
-    pairs: list[tuple[int, int]] = []
-    for a in mirror_axes(mask):
-        sl = ndimage.find_objects(mask.astype(np.int8))[0]
-        lab = labels[sl]  # a view: written below
-        flip = np.flip(lab, a).copy()
-        inside = mask[sl]
-        n = int(labels.max()) + 1
-        counts = np.bincount(lab[inside] * n + flip[inside], minlength=n * n).reshape(n, n)
-        twin = np.argmax(counts, axis=1)
-        paired = twin[twin] == np.arange(n)
-        m = lab.shape[a]
-        far = np.zeros(lab.shape, dtype=bool)
-        idx = [slice(None)] * 3
-        idx[a] = slice((m + 1) // 2, None)
-        far[tuple(idx)] = True
-        far &= inside
-        src = flip[far]
-        lab[far] = np.where(paired[src], twin[src], lab[far])
-        pairs += [(i, int(twin[i])) for i in range(1, n) if paired[i] and twin[i] > i]
-    return pairs
+    axes = mirror_axes(mask)
+    pairs: set[tuple[int, int]] = set()
+    for _round in range(4):  # a pass along one axis can break the symmetry along another
+        before = labels.copy() if len(axes) > 1 else None
+        pairs = set()
+        for a in axes:
+            sl = ndimage.find_objects(mask.astype(np.int8))[0]
+            lab = labels[sl]  # a view: written below
+            flip = np.flip(lab, a).copy()
+            inside = mask[sl]
+            n = int(labels.max()) + 1
+            counts = np.bincount(lab[inside] * n + flip[inside], minlength=n * n).reshape(n, n)
+            # twin = the region its mirror image overlaps most; ties go to one whose own twin
+            # it is, then to itself
+            own = np.arange(n)
+            mutual = counts.T == counts.max(axis=1)[None, :]  # [i, j]: i is j's best
+            twin = np.argmax(4 * counts + 2 * mutual + np.eye(n, dtype=np.int64), axis=1)
+            paired = twin[twin] == own
+            m = lab.shape[a]
+            far = np.zeros(lab.shape, dtype=bool)
+            idx = [slice(None)] * 3
+            idx[a] = slice((m + 1) // 2, None)
+            far[tuple(idx)] = True
+            far &= inside
+            # an unpaired region that crosses the plane (its mirror image lies in another region)
+            # is made its own mirror image
+            idx[a] = slice((m - 1) // 2, m // 2 + 1)
+            crosses = np.zeros(n, dtype=bool)
+            crosses[np.unique(lab[tuple(idx)])] = True
+            crosses[0] = False
+            src = flip[far]
+            lab[far] = np.where(paired[src], twin[src], np.where(crosses[src], src, lab[far]))
+            if m % 2:
+                # a cell on an odd centre slice is its own mirror image: one held by one twin of a
+                # pair goes to a neighbouring region that is its own mirror image, if there is one
+                idx[a] = slice(m // 2, m // 2 + 1)
+                mid = lab[tuple(idx)]  # a view
+                selfish = paired & (twin == own)
+                selfish[0] = False
+                for _step in range(mid.size):
+                    odd = (mid > 0) & paired[mid] & (twin[mid] != mid) & inside[tuple(idx)]
+                    host = np.where(selfish[mid], mid, 0)
+                    if not odd.any() or not host.any():
+                        break
+                    d, ind = ndimage.distance_transform_edt(host == 0, return_indices=True)
+                    grab = odd & (d < 1.5)
+                    if not grab.any():
+                        break
+                    mid[grab] = host[tuple(ind)][grab]
+            pairs |= {(i, int(twin[i])) for i in range(1, n) if paired[i] and twin[i] > i}
+        if before is None or np.array_equal(before, labels):
+            break
+    return sorted(pairs)
 
 
 def _plate_geometry(cells: np.ndarray, core: np.ndarray, dt: np.ndarray, feat: np.ndarray):
@@ -753,6 +837,18 @@ def _plate_normal(cells: np.ndarray) -> np.ndarray:
     return np.linalg.eigh(c.T @ c)[1][:, 0] if len(cells) > 3 else np.array([0.0, 0.0, 1.0])
 
 
+def _outward(normal: np.ndarray, offset: np.ndarray) -> np.ndarray:
+    """The unit normal pointing away from the solid's centre (`offset` = plate centre - solid
+    centre, voxels); for a plate within half a voxel of the centre, its largest component
+    positive. Float noise below 1e-6 is snapped to 0."""
+    n = np.where(np.abs(normal) < 1e-6, 0.0, normal)
+    n = n / np.linalg.norm(n)
+    side = float(n @ offset)
+    if abs(side) < 0.5:
+        side = float(n[np.argmax(np.abs(n))])
+    return (-n if side < 0 else n) + 0.0  # + 0.0: no -0.0
+
+
 def _outline(cells: np.ndarray, normal: np.ndarray) -> tuple[tuple[float, float], np.ndarray]:
     """In-plane (length, width) of voxel cells around their principal in-plane axes, and the
     four corners of that rectangle (voxel space)."""
@@ -771,6 +867,59 @@ def _outline(cells: np.ndarray, normal: np.ndarray) -> tuple[tuple[float, float]
         [mean + a * e1 + b * e2 for a, b in ((a0, b0), (a1, b0), (a1, b1), (a0, b1))]
     )
     return (a1 - a0, b1 - b0), corners
+
+
+def _twin_numbers(regions: list[dict], twins: list[tuple[int, int]]) -> None:
+    """Mirror twins are the same shape: report the same numbers (the skeleton paths of two can
+    differ by a voxel where they meet the mirror plane). Twins of twins (two or three mirror
+    planes) form one group, which takes the numbers of its lowest label."""
+    by_label = {r["label"]: r for r in regions}
+    root = {lab: lab for lab in by_label}
+
+    def find(x: int) -> int:
+        while root[x] != x:
+            root[x] = root[root[x]]
+            x = root[x]
+        return x
+
+    for a, b in twins:
+        if a in by_label and b in by_label and by_label[a]["kind"] == by_label[b]["kind"]:
+            ra, rb = find(a), find(b)
+            root[max(ra, rb)] = min(ra, rb)
+    for lab, r in by_label.items():
+        rep = by_label[find(lab)]
+        if rep is not r:
+            for key in ("length", "thickness_mean", "thickness_min", "thickness_p10", "width"):
+                if key in rep:
+                    r[key] = rep[key]
+
+
+def _reach_keep_ins(
+    skel: np.ndarray,
+    bars: np.ndarray,
+    bcomp: np.ndarray,
+    keep: np.ndarray,
+    near_keep: np.ndarray,
+    anchored: np.ndarray,
+    struct: np.ndarray,
+) -> np.ndarray:
+    """The skeleton of a free component must end on every keep-in body it is joined to (a short
+    fat arm between a hub and a boss thins away otherwise). A component whose skeleton misses
+    one is thinned again together with the keep-ins, each held at its core, and cut there."""
+    kl, nk = ndimage.label(keep, structure=struct)
+    touch = ndimage.binary_dilation(keep, structure=struct) & bars
+    joined = set(zip(bcomp[touch].tolist(), kl[tuple(near_keep[:, touch])].tolist(), strict=True))
+    deg = ndimage.convolve(skel.astype(np.int8), struct.astype(np.int8), mode="constant")
+    tips = skel & (deg <= 2) & anchored  # skeleton ends (deg counts the voxel itself)
+    reached = set(zip(bcomp[tips].tolist(), kl[tuple(near_keep[:, tips])].tolist(), strict=True))
+    redo = sorted({k for k, _ in joined - reached})
+    if not redo:
+        return skel
+    kd = ndimage.distance_transform_edt(keep)
+    core = keep & (kd == ndimage.maximum(kd, kl, np.arange(1, nk + 1))[kl - 1])
+    again = _thin(bars | keep, core) & bars
+    swap = np.isin(bcomp, redo)
+    return np.where(swap, again, skel)
 
 
 def segment_regions(
@@ -814,13 +963,31 @@ def segment_regions(
         bars = mask & (ndimage.distance_transform_edt(plate_lab == 0) > reach)
     bcomp, nbar = ndimage.label(bars, structure=struct)
 
+    keep = solid & ~mask
     skel = _thin(bars)
+    dt_free = keep_near = anchored_cell = None
+    if keep.any():
+        dt_free = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1, 1:-1]
+        dk, near_keep = ndimage.distance_transform_edt(~keep, return_indices=True)
+        anchored_cell = dk <= dt_free + ANCHOR_SLACK
+        keep_near = ndimage.binary_dilation(keep, structure=struct)
+        skel = _reach_keep_ins(skel, bars, bcomp, keep, near_keep, anchored_cell, struct)
     ijk, A = _graph(skel)
     pos = ijk + 0.5
     dt_sk = dt[tuple(ijk.T)] if len(ijk) else np.zeros(0)
 
     if len(ijk):
-        junc, cl, centre, radius, branches = _simplify(A, pos, dt_sk, bars, min_length_vox)
+        sk = tuple(ijk.T)
+        junc, cl, centre, radius, branches = _simplify(
+            A,
+            pos,
+            dt_sk,
+            bars,
+            min_length_vox,
+            None if dt_free is None else dt_free[sk],
+            keep_near,
+            None if anchored_cell is None else anchored_cell[sk],
+        )
     else:
         junc, cl = np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int64)
         centre, radius, branches = np.zeros((0, 3)), np.zeros(0), []
@@ -929,6 +1096,7 @@ def segment_regions(
     twins = _symmetrize(labels, mask)
 
     # region geometry
+    mask_centre = np.argwhere(mask).mean(axis=0)
     flat = labels.ravel()
     order = np.argsort(flat, kind="stable")
     bounds = np.searchsorted(flat[order], np.arange(len(specs) + 2))
@@ -967,6 +1135,7 @@ def segment_regions(
             t_mean = t_min = t_p10 = 2 * float(radius_of(np.array([radius[c]]))[0]) * h
         elif spec["kind"] == "plate":
             normal, (length, width), corners, rr = _plate_geometry(cells, spec["core"], dt, feat)
+            normal = _outward(normal, cells.mean(axis=0) - mask_centre)
             poly = origin + h * np.concatenate([corners, corners[:1]])
             length *= h
             t_mean, t_min = 2 * float(rr.mean()) * h, 2 * float(rr.min()) * h
@@ -992,14 +1161,7 @@ def segment_regions(
             }
         )
 
-    # mirror twins are the same shape: report the same numbers (the skeleton paths of the two
-    # can differ by a voxel where they meet the mirror plane)
-    by_label = {r["label"]: r for r in regions}
-    for a, b in twins:
-        if a in by_label and b in by_label and by_label[a]["kind"] == by_label[b]["kind"]:
-            for key in ("length", "thickness_mean", "thickness_min", "thickness_p10", "width"):
-                if key in by_label[a]:
-                    by_label[b][key] = by_label[a][key]
+    _twin_numbers(regions, twins)
     regions.sort(key=lambda r: (-round(r["length"], 9), *np.round(r["centroid"], 9).tolist()))
     new_id = np.zeros(len(specs) + 1, dtype=np.int64)
     for rid, r in enumerate(regions, start=1):

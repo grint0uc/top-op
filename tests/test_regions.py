@@ -331,3 +331,129 @@ def test_box_beam_is_four_walls():
         assert p.length == pytest.approx(70.0, abs=4.0)
     pairs = _mirror_pairs(regions, g.shape, 2)
     assert all(v is not None for v in pairs.values())
+
+
+# --- review fixes: members ending on keep-ins, specks, twin groups, odd centre slice, normals ---
+
+
+def _bosses(g: np.ndarray, passive: np.ndarray, centres, half: int = 6) -> None:
+    for c in centres:
+        sl = tuple(slice(max(x - half, 0), x + half) for x in c)
+        g[sl] = 1
+        passive[sl] = 1
+
+
+def test_arms_ending_in_keep_in_bosses_stay_members():
+    """A Y of bars from a hub to three keep-in bosses (a bracket's base and pin eye at coarse
+    resolution): every arm is a member, none is pruned as a spur next to its boss (the depth
+    measured through the boss made the arms look like stubs)."""
+    g = np.zeros((90, 90, 16))
+    passive = np.zeros(g.shape, dtype=np.int8)
+    hub = np.array([45.0, 40.0])
+    ends = [hub + 20 * np.array(d) / np.linalg.norm(d) for d in ((-1, -1), (1, -1), (0, 1))]
+    for e in ends:
+        for t in np.linspace(0, 1, 300):
+            x, y = np.round(hub + t * (e - hub)).astype(int)
+            g[x - 3 : x + 3, y - 3 : y + 3, 5:11] = 1  # 6 thick
+    _bosses(g, passive, [(*np.round(e).astype(int), 8) for e in ends], half=7)
+    regions = segment_regions(g, passive=passive)
+    assert kinds(regions) == ["member"] * 3 + ["node"], [(r.kind, r.length) for r in regions]
+    for r in regions[:3]:
+        assert r.length > 8  # hub to boss face
+    covered = np.concatenate([r.voxels for r in regions])
+    assert not passive.ravel()[covered].any()
+
+
+def test_thin_tie_between_keep_ins_stays_a_member():
+    """A thin bar of its own between two keep-ins is a member even when the rest of the free
+    solid is large (only real specks join a keep-in)."""
+    g = np.zeros((84, 60, 30))
+    passive = np.zeros(g.shape, dtype=np.int8)
+    g[0:12, 2:58, 2:28] = passive[0:12, 2:58, 2:28] = 1  # two keep-in walls
+    g[72:84, 2:58, 2:28] = passive[72:84, 2:58, 2:28] = 1
+    g[12:72, 4:30, 3:27] = 1  # a fat beam (37 440 voxels)
+    g[12:72, 50:52, 14:16] = 1  # a 2 x 2 tie, 240 voxels, its own component
+    regions = segment_regions(g, passive=passive)
+    covered = np.zeros(g.size, dtype=bool)
+    for r in regions:
+        covered[r.voxels] = True
+    tie = np.zeros(g.shape, dtype=bool)
+    tie[12:72, 50:52, 14:16] = True
+    assert covered[tie.ravel()].all()
+    owner = [r for r in regions if np.isin(np.flatnonzero(tie), r.voxels).all()]
+    assert len(owner) == 1 and owner[0].kind == "member"
+    assert owner[0].length == pytest.approx(60.0, abs=3.0)
+
+
+def _assert_twins_agree(regions, shape, axes):
+    by_id = {r.id: r for r in regions}
+    for ax in axes:
+        pairs = _mirror_pairs(regions, shape, ax)
+        assert all(v is not None for v in pairs.values()), (ax, pairs)
+        for a, b in pairs.items():
+            ra, rb = by_id[a], by_id[b]
+            assert ra.kind == rb.kind
+            for key in ("length", "thickness_mean", "thickness_min", "thickness_p10", "width"):
+                assert getattr(ra, key) == getattr(rb, key), (ax, a, b, key)
+
+
+@pytest.mark.parametrize("seed", [2, 5, 7])
+def test_two_mirror_planes_twins_report_identical_numbers(seed):
+    n = noise(seed, shape=(56, 44, 16), level=0.55)
+    sym = n | n[::-1] | n[:, ::-1] | n[::-1, ::-1]
+    regions = segment_regions(sym.astype(float))
+    _assert_twins_agree(regions, sym.shape, (0, 1))
+
+
+@pytest.mark.parametrize(
+    ("seed", "shape"), [(1, (61, 40, 20)), (3, (45, 31, 16)), (4, (59, 25, 14))]
+)
+def test_odd_width_symmetric_solid_gets_mirror_paired_regions(seed, shape):
+    """Odd widths (a centre slice that is its own mirror image), as on the customers' grids."""
+    n = noise(seed, shape=shape, level=0.55)
+    sym = n | n[::-1]
+    regions = segment_regions(sym.astype(float))
+    _assert_twins_agree(regions, sym.shape, (0,))
+
+
+def test_plate_normals_point_outward_without_float_noise():
+    g = np.zeros((80, 40, 34))
+    g[5:75, 5:35, 5:29] = 1
+    g[5:75, 8:32, 8:26] = 0
+    regions = segment_regions(g)
+    centre = np.array([40.0, 20.0, 17.0])
+    for p in regions:
+        assert p.kind == "plate"
+        assert float(p.normal @ (p.centroid - centre)) > 0
+        assert set(np.abs(p.normal).tolist()) <= {0.0, 1.0}
+    flat = np.zeros((50, 40, 9))
+    flat[5:45, 5:35, 3:6] = 1
+    (p,) = segment_regions(flat)
+    assert p.normal.tolist() == [0.0, 0.0, 1.0]  # through the centre: largest component +
+
+
+def test_twin_groups_over_two_planes_share_one_set_of_numbers():
+    """Pairs from two mirror planes chain (22-49, 23-48 across x; 22-23, 48-49 across y): all
+    four report the numbers of one of them, whatever the pair order."""
+    from topop.core.regions import _twin_numbers
+
+    for twins in (
+        [(22, 49), (23, 48), (22, 23), (48, 49)],
+        [(48, 49), (22, 23), (23, 48), (22, 49)],
+        [(2, 9), (1, 9)],
+    ):
+        labels = sorted({x for p in twins for x in p})
+        rows = [
+            {
+                "label": lab,
+                "kind": "member",
+                "length": float(lab),
+                "thickness_mean": lab / 10,
+                "thickness_min": 1.0,
+                "thickness_p10": 2.0,
+            }
+            for lab in labels
+        ]
+        _twin_numbers(rows, twins)
+        assert {r["length"] for r in rows} == {float(labels[0])}, twins
+        assert {r["thickness_mean"] for r in rows} == {labels[0] / 10}

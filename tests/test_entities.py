@@ -235,6 +235,46 @@ def test_regions_leave_the_keep_ins_out(tmp_path):
     assert not (passive.ravel()[covered] == 1).any()
 
 
+def test_bracket_regions_reach_the_keep_ins_and_paint_none(tmp_path):
+    """Bracket sample at 40 elements: the members running into the pin eye and the bolt bosses
+    are members (not pruned as stubs next to the keep-ins), and the result surface over keep-in
+    cells is no R# (not coloured, picked or tagged as the nearest region)."""
+    from scipy import ndimage
+
+    from topop.core.regions import keep_in_cells
+    from topop.server.routes_examples import SAMPLES_DIR
+
+    session = Session(tmp_path)
+    pid = session.load_case(SAMPLES_DIR / "bracket.json").id
+    session.set_grid(pid, elements_along_longest=40)
+    session.set_params(pid, max_iter=12)
+    info = session.run(pid)
+    rec = session.store.get_run(info.id)
+    _, grid, _, passive = session.store.run_result(rec)
+    res = ent.viewer_state(session.store, pid, info.id)["result"]
+    tri = _decode(res["indices"], "<u4").reshape(-1, 3)
+    xyz = _decode(res["positions"], "<f4").reshape(-1, 3)
+    lab = _decode(res["region_of_triangle"], "<u4")
+    centre = xyz[tri].mean(axis=1)
+    ijk = np.floor((centre - np.asarray(grid.origin)) / grid.h).astype(int)
+    ijk = np.clip(ijk, 0, np.asarray(grid.shape) - 1)
+    on_keep = passive[tuple(ijk.T)] == 1
+    assert on_keep.sum() > 100
+    assert not (lab[on_keep] > 0).any()
+    assert (lab[~on_keep] > 0).mean() > 0.8  # the free solid is still painted by its regions
+
+    regions, _ = ent.run_regions(session.store, rec)
+    rho, _, active, _ = session.store.run_result(rec)
+    bodies, n = ndimage.label(keep_in_cells(rho, active, passive), np.ones((3, 3, 3)))
+    assert n == 3  # pin eye + two bolt bosses
+    members = [r for r in regions if r.kind == "member"]
+    assert len(members) >= 4
+    assert max(len(r.voxels) for r in regions) < 0.5 * sum(len(r.voxels) for r in regions)
+    for body in range(1, n + 1):
+        near = ndimage.binary_dilation(bodies == body, np.ones((3, 3, 3), dtype=bool)).ravel()
+        assert sum(near[r.voxels].any() for r in members) >= 2, body  # two arms each
+
+
 def test_lookup_errors_name_what_exists(tmp_path, examples_dir):
     session = Session(tmp_path)
     pid = _project(session, examples_dir / "cantilever.stl")

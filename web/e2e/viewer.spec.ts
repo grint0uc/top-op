@@ -231,12 +231,11 @@ test('labels move to a visible part of their entity: bolt holes from the top, lo
   };
   await expect.poll(() => missing(holes), { timeout: 10_000 }).toEqual([]);
 
-  // after a run: the longest members (R1-R3) are labelled in the default iso view. (The beam: a small bracket
-  // run is one web between its keep-in bosses and eye, and keep-ins are B# bodies, not R# regions.)
-  const beam = await openExample(request, 'beam');
-  const run = await startSmallRun(request, beam, 40);
+  // after a run: the longest members (R1-R3: the legs to the bolt bosses and the arm to the pin eye; the
+  // keep-ins are B# bodies, not regions) are labelled in the default iso view
+  const run = await startSmallRun(request, p, 40);
   await waitRunDone(request, run);
-  await page.goto(`/viewer?project=${beam.id}&run=${run}`);
+  await page.goto(`/viewer?project=${p.id}&run=${run}`);
   await waitReady(page);
   await expect.poll(() => page.evaluate(() => window.__topopViewer!.state?.run_id), { timeout: 20_000 }).toBe(run);
   const longest = await page.evaluate(() => window.__topopViewer!.state!.entities.regions.slice(0, 3).map((r) => r.label));
