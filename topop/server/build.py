@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import trimesh
 
+from topop.core import loads
 from topop.core.problem import (
     Grid,
     Load,
@@ -32,7 +33,7 @@ from topop.core.problem import (
     Support,
     SymmetryPlane,
 )
-from topop.core.selection import facet_faces, resolve_selection
+from topop.core.selection import faces_from_normal, facet_faces, resolve_selection
 from topop.core.step import facet_triangles
 from topop.core.voxelize import (
     apply_transform,
@@ -41,7 +42,7 @@ from topop.core.voxelize import (
     domain_stats,
     transform_matrix,
 )
-from topop.server.schemas import MaterialSpec, ParamsSpec, ProjectIn
+from topop.server.schemas import LoadSpec, MaterialSpec, ParamsSpec, ProjectIn
 
 DESIGN = "design"
 SLOW_ACTIVE = 150_000
@@ -292,6 +293,67 @@ def _label(kind: str, item) -> str:
     return f"{kind} {item.name or item.id!r}"
 
 
+def _bearing_axes(sel: Mapping, domain: BuiltDomain) -> list[loads.HoleAxis]:
+    kind = sel.get("kind")
+    if kind == "cylinder":
+        return [loads.cylinder_selection_axis(sel.get("transform"), sel.get("size"))]
+    if kind not in ("faces", "facets", "normal"):
+        raise ValueError(
+            f"bearing distribution needs the hole's surface (S# target, or a faces/facets/normal "
+            f"or cylinder selection), not a {kind} selection"
+        )
+    meshes = domain.meshes_world
+    if kind == "normal":
+        mesh = meshes.get(sel.get("mesh_id"))
+        if mesh is None:
+            raise ValueError(f"selection refers to unknown mesh {sel.get('mesh_id')!r}")
+        within = sel.get("within")
+        box = None if within is None else np.asarray(within, dtype=np.float64).reshape(2, 3)
+        ids = faces_from_normal(mesh, sel["direction"], float(sel.get("angle_deg", 10.0)), box)
+        return loads.hole_axes(mesh, ids)
+    sel = facets_to_faces(sel, meshes, domain.meshes_raw)
+    mesh = meshes.get(sel.get("mesh_id"))
+    if mesh is None:
+        raise ValueError(f"selection refers to unknown mesh {sel.get('mesh_id')!r}")
+    if sel.get("kind") == "facets":
+        ids = facet_faces(mesh, float(sel.get("angle_deg", 5.0)), sel.get("facet_ids", []))
+    else:
+        ids = np.asarray(sel.get("face_ids", []), dtype=np.int64)
+    return loads.hole_axes(mesh, ids)
+
+
+def load_weights(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain) -> np.ndarray | None:
+    """Per-node weights of `ld.distribution` (None = equal split). ValueError if impossible."""
+    if ld.distribution == "uniform" or nodes.size == 0:
+        return None
+    if ld.distribution == "area":
+        return loads.area_weights(domain.grid, domain.active, nodes)
+    axes = _bearing_axes(ld.selection.model_dump(), domain)
+    wall = loads.vector_areas(domain.grid, domain.active, nodes)
+    xyz = loads.node_xyz(domain.grid, nodes)
+    return loads.bearing_weights(xyz, ld.force, axes, vector_area=wall)
+
+
+def core_load(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain, case: int) -> Load:
+    """The `core.Load` of a resolved `LoadSpec`; ValueError when it cannot be applied (a moment on
+    a single node, bearing on a surface that is not a hole, ...)."""
+    out = Load(
+        nodes=nodes,
+        force=tuple(ld.force),
+        case=case,
+        moment=tuple(ld.moment),
+        point=None if ld.point is None else tuple(ld.point),
+        weights=load_weights(ld, nodes, domain),
+    )
+    if nodes.size:
+        loads.load_nodal_forces(out, loads.node_xyz(domain.grid, nodes))  # raises if not carried
+    return out
+
+
+def _plain(ld: LoadSpec) -> bool:
+    return ld.distribution == "uniform" and ld.point is None and not any(ld.moment)
+
+
 def resolve_project_selections(
     project: ProjectIn, domain: BuiltDomain
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[str], list[str]]:
@@ -310,6 +372,12 @@ def resolve_project_selections(
         return nodes
 
     load_nodes = [resolve("load", ld) for ld in project.loads]
+    for ld, nodes in zip(project.loads, load_nodes, strict=True):
+        if nodes.size and not _plain(ld):
+            try:
+                core_load(ld, nodes, domain, ld.case)
+            except ValueError as exc:
+                errors.append(f"{_label('load', ld)}: {exc}")
     support_nodes = [resolve("support", sp) for sp in project.supports]
     return load_nodes, support_nodes, warnings, errors
 
@@ -363,15 +431,18 @@ def build_problem(
     load_nodes, support_nodes, sel_warnings, sel_errors = resolve_project_selections(
         project, domain
     )
+    core_loads = []
+    for ld, n in zip(project.loads, load_nodes, strict=True):
+        try:
+            core_loads.append(core_load(ld, n, domain, case_index[ld.case]))
+        except ValueError:  # reported in sel_errors by resolve_project_selections
+            core_loads.append(Load(nodes=n, force=tuple(ld.force), case=case_index[ld.case]))
     problem = Problem(
         grid=domain.grid,
         active=domain.active,
         passive=domain.passive,
         material=material(project.material),
-        loads=[
-            Load(nodes=n, force=tuple(ld.force), case=case_index[ld.case])
-            for ld, n in zip(project.loads, load_nodes, strict=True)
-        ],
+        loads=core_loads,
         supports=[
             Support(nodes=n, fix=tuple(sp.fix))
             for sp, n in zip(project.supports, support_nodes, strict=True)

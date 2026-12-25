@@ -9,6 +9,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.csgraph import reverse_cuthill_mckee
 
+from topop.core.loads import load_nodal_forces
 from topop.core.problem import HEX8_OFFSETS, Problem
 from topop.core.solver import _BLAS
 
@@ -189,8 +190,9 @@ class Assembler:
             cn = self.node_map[np.asarray(ld.nodes, dtype=np.int64)]
             if cn.size == 0 or (cn < 0).any():
                 raise ValueError("load references nodes outside the active domain")
+            f = load_nodal_forces(ld, self.node_coords_compressed[cn])  # (n, 3)
             for axis in range(3):
-                np.add.at(F[:, ld.case], 3 * cn + axis, ld.force[axis] / cn.size)
+                np.add.at(F[:, ld.case], 3 * cn + axis, f[:, axis])
         self.F = F
         self.F_free = np.ascontiguousarray(F[free])
 
