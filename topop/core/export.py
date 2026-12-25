@@ -99,6 +99,36 @@ def trim_to_design(
     return out, []
 
 
+def mesh_bodies(mesh: trimesh.Trimesh, h: float) -> tuple[trimesh.Trimesh, dict]:
+    """(mesh without degenerate slivers, shell report) of an exported surface.
+
+    Connected shells with volume > 0 are bodies, < 0 inner surfaces of sealed cavities; shells
+    with |volume| below 1% of a voxel (h^3) are degenerate slivers and are dropped.
+    """
+    if not len(mesh.faces):
+        return mesh, {"bodies": 0, "cavity_shells": 0, "slivers_removed": 0}
+    if mesh.body_count <= 1:
+        v = float(mesh.volume)
+        return mesh, {"bodies": int(v > 0), "cavity_shells": int(v < 0), "slivers_removed": 0}
+    parts = mesh.split(only_watertight=False)
+    tiny = 0.01 * float(h) ** 3
+    with np.errstate(invalid="ignore", divide="ignore"):  # zero-volume slivers
+        vols = [float(p.volume) for p in parts]
+    keep = [p for p, v in zip(parts, vols, strict=True) if abs(v) >= tiny]
+    bodies = sorted((v for v in vols if v >= tiny), reverse=True)
+    cavities = sorted(v for v in vols if v <= -tiny)
+    info = {
+        "bodies": len(bodies),
+        "cavity_shells": len(cavities),
+        "slivers_removed": len(parts) - len(keep),
+        "body_volumes": bodies[:10],
+        "cavity_volumes": [-v for v in cavities[:10]],
+    }
+    if len(keep) < len(parts) and keep:
+        mesh = trimesh.util.concatenate(keep)
+    return mesh, info
+
+
 # ---- VTK ImageData -------------------------------------------------------------------------------
 
 

@@ -244,10 +244,25 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
         out["constraint"] = hist[
             -1
         ].constraint  # stress constraint g (<= 0 satisfied), null if none
+        if hist[-1].case_compliance is not None:
+            out["case_compliance"] = hist[-1].case_compliance
+        if hist[-1].case_stress_max is not None:
+            out["case_stress_max"] = hist[-1].case_stress_max
     if info.stats:
         s = info.stats
         out["grid"] = {"shape": [s.nx, s.ny, s.nz], "h": s.h, "n_active": s.n_active}
         out["warnings"] = s.warnings
+    if info.checks:  # the part thresholded at 0.5: separate bodies, cavities, bare loads
+        c = info.checks
+        cav = c.get("cavities") or {}
+        out["checks"] = {
+            "threshold": c.get("threshold"),
+            "n_bodies": c.get("n_bodies"),
+            "face_pieces": c.get("face_pieces"),
+            "cavities": cav.get("count", 0),
+            "cavity_volume": cav.get("volume", 0.0),
+        }
+        out["warnings"] = [*out.get("warnings", []), *c.get("warnings", [])]
     if info.error:
         out["error"] = info.error
     if info.status == "done":
@@ -688,8 +703,14 @@ def create_server(session: Session | None = None) -> MCPServer:
         stress_limit is set: <= 0 satisfied, null otherwise; a run that ends with constraint > 0.01
         needs more iterations or a higher limit), wall seconds, and the history every 10th iteration
         plus the last (with stress_max and constraint per iteration). With symmetry/overhang/
-        stress_limit set the run is slower and may need 100+ iterations to settle. Raises with the issue list if the project is not
-        runnable (no loads/supports, a selection that resolves to 0 nodes, ...)."""
+        stress_limit set the run is slower and may need 100+ iterations to settle. With several
+        load cases, case_compliance / case_stress_max give the last iteration per case
+        (compliance is their sum). `checks` describes the part thresholded at density 0.5
+        (n_bodies, face_pieces, sealed cavities) and `warnings` then also says when the result
+        falls apart: a keep-in body or a piece not connected to the part, a load/support whose
+        nodes touch no solid element, sealed cavities (resin/powder traps). Act on those before
+        exporting. Raises with the issue list if the project is not runnable (no loads/supports,
+        a selection that resolves to 0 nodes, ...)."""
         cancel = threading.Event()
         total = max_iter or session.get_project(project_id).params.max_iter
 
@@ -750,6 +771,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         smooth: int = 0,
         trim: bool = False,
         overwrite: bool = False,
+        fill_cavities: bool = False,
     ) -> dict:
         """Write the result as a binary STL (marching-cubes iso-surface of the density at
         threshold; smooth = Laplacian smoothing iterations, 0-10, more shrinks thin members).
@@ -760,13 +782,33 @@ def create_server(session: Session | None = None) -> MCPServer:
         STL is written and the reason is returned under "warnings".
         path: ABSOLUTE (this server's working directory is not yours), ending in .stl; parent
         directories are created. An existing file is only replaced with overwrite=true (and only
-        a regular .stl file). Returns path, byte size and triangle count."""
+        a regular .stl file). fill_cavities=true makes sealed internal voids solid before meshing
+        (no trapped resin/powder, no inner cavity shells). Returns path, byte size, triangle
+        count, bodies (separate shells of the STL), cavity_shells, slivers_removed (degenerate
+        shells dropped), filled_cavities, and "warnings": why a trim was skipped plus the solid
+        checks at this threshold (separate bodies, floating keep-ins, loads/supports with nodes
+        on no solid element, sealed cavities)."""
         out = _output_path(path, ".stl", overwrite)
-        data, warnings = session.export_stl(run_id, threshold, smooth, trim)
+        data, warnings, report = session.export_stl_report(
+            run_id, threshold, smooth, trim, fill_cavities
+        )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
-        result = {"path": str(out), "bytes": len(data), "triangles": (len(data) - 84) // 50}
-        return {**result, "warnings": warnings} if warnings else result
+        result: dict[str, Any] = {
+            "path": str(out),
+            "bytes": len(data),
+            "triangles": (len(data) - 84) // 50,
+            "bodies": report["bodies"],
+            "cavity_shells": report["cavity_shells"],
+        }
+        if report.get("slivers_removed"):
+            result["slivers_removed"] = report["slivers_removed"]
+        if "filled_cavities" in report:
+            result["filled_cavities"] = report["filled_cavities"]
+        warnings = [*warnings, *((report.get("checks") or {}).get("warnings") or [])]
+        if report["bodies"] > 1:
+            warnings.append(f"the STL has {report['bodies']} separate shells (bodies)")
+        return _round({**result, "warnings": warnings} if warnings else result)
 
     @tool()
     def export_files(
@@ -784,7 +826,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         export_stl. directory: ABSOLUTE (this server's working directory is not yours), created
         if missing; if any of those five files already exists nothing is written unless
         overwrite=true. Returns the written paths and, under "errors", any file that could not be
-        made and, under "warnings", why a trim was skipped."""
+        made, under "warnings", why a trim was skipped and, under "checks", what the solid
+        checks of result.stl found (separate bodies, cavities, loads on no solid element)."""
         out = _absolute(directory)
         if out.exists() and not out.is_dir():
             raise ValueError(f"{out} exists and is not a directory")
@@ -800,6 +843,10 @@ def create_server(session: Session | None = None) -> MCPServer:
         stress_limit, `stress_limit` and `max_over_limit`. The field is the density-weighted voxel
         stress, so grey voxels count less and sharp inner corners overshoot; use it to see whether
         a stress_limit held and where the hot spot is, then look at that place with result_preview.
+        `at_bc` = true when the max sits on an element touching a load or support node: that peak
+        is set by the point-like boundary condition (a singularity), not by the design; quote
+        `max_excluding_bc` (with `location_excluding_bc`) against yield instead. With several load
+        cases, `case_compliance` and `case_stress_max` give the values per case.
         The full field is in result.vti ("stress") and density.npz."""
         return session.stress_summary(run_id)
 

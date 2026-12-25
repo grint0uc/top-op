@@ -15,9 +15,18 @@ import numpy as np
 from fastapi import Request
 
 from topop.core.optimize import optimize
-from topop.core.problem import IterationInfo
+from topop.core.problem import Grid, IterationInfo
+from topop.core.solidcheck import solid_report
+from topop.core.voxelize import voxelize_mesh
 from topop.server.build import BuiltProblem, run_params
-from topop.server.schemas import IterationRecord, ParamsSpec, ProgressMsg, RunInfo, StatusMsg
+from topop.server.schemas import (
+    IterationRecord,
+    ParamsSpec,
+    ProgressMsg,
+    Project,
+    RunInfo,
+    StatusMsg,
+)
 from topop.server.store import TERMINAL, RunRecord, Store, now_iso, store_of
 
 log = logging.getLogger(__name__)
@@ -53,7 +62,69 @@ def iteration_record(info: IterationInfo) -> IterationRecord:
         t_iter=float(info.t_iter),
         stress_max=None if info.stress_max is None else float(info.stress_max),
         constraint=None if info.constraint is None else float(info.constraint),
+        case_compliance=_floats(info.case_compliance),
+        case_stress_max=_floats(info.case_stress_max),
     )
+
+
+def _floats(values) -> list[float] | None:
+    return None if values is None else [float(v) for v in values]
+
+
+def solid_checks(
+    project: Project,
+    grid: Grid,
+    active: np.ndarray,
+    passive: np.ndarray,
+    rho: np.ndarray,
+    load_nodes: list[np.ndarray],
+    support_nodes: list[np.ndarray],
+    meshes_world: dict | None = None,
+    threshold: float = 0.5,
+) -> dict:
+    """`core.solidcheck.solid_report` with the project's labels: L#/F# in project order, keep-in
+    reference models as B# (voxelized only when a separate body holds passive solid)."""
+    n = 2 if project.design_mesh is not None and project.design_mesh.mesh_id else 1
+
+    def keep_in() -> dict[str, np.ndarray]:
+        masks = {}
+        for i, ref in enumerate(project.ref_models):
+            mesh = (meshes_world or {}).get(f"ref:{ref.id}")
+            if ref.mode == "keep_in" and mesh is not None:
+                masks[f"B{n + i}"] = voxelize_mesh(mesh, grid)[0] & active
+        return masks
+
+    return solid_report(
+        rho,
+        active,
+        passive,
+        grid,
+        {f"L{i + 1}": np.asarray(x) for i, x in enumerate(load_nodes)},
+        {f"F{i + 1}": np.asarray(x) for i, x in enumerate(support_nodes)},
+        threshold,
+        keep_in=keep_in,
+    )
+
+
+def run_checks(rec: RunRecord, rho: np.ndarray | None) -> dict | None:
+    """RunInfo.checks of a finished run (None without a result); never raises."""
+    built = rec.built
+    if rho is None or built is None:
+        return None
+    try:
+        return solid_checks(
+            rec.project,
+            built.grid,
+            built.active,
+            built.passive,
+            rho,
+            [ld.nodes for ld in built.problem.loads],
+            [sp.nodes for sp in built.problem.supports],
+            built.meshes_world,
+        )
+    except Exception:  # a failed check must never fail the run
+        log.exception("run %s: solid checks failed", rec.info.id)
+        return None
 
 
 def _status_msg(kind: str, info: RunInfo, message: str | None = None) -> dict:
@@ -249,6 +320,7 @@ class RunManager:
         stress: np.ndarray | None = None,
     ) -> None:
         final_frame = None
+        checks = run_checks(rec, rho)
         with rec.lock:
             if rec.info.status in TERMINAL or rec.final is not None:
                 return
@@ -260,6 +332,7 @@ class RunManager:
             final.outcome = outcome or ("cancelled" if status == "cancelled" else "error")
             if status == "error":
                 final.error = message or "run failed"
+            final.checks = checks
             if rho is not None:
                 rec.rho, rec.stress = rho, stress
                 last_it = rec.info.history[-1].it if rec.info.history else 0
