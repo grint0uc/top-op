@@ -18,7 +18,7 @@ const ROLE: Record<string, string> = {
   keep_out: 'Keep-out zone',
 };
 const SURFACE: Record<string, string> = { plane: 'Plane', cylinder: 'Cylinder', sphere: 'Sphere' };
-const REGION: Record<string, string> = { member: 'Member', node: 'Node', blob: 'Blob' };
+const REGION: Record<string, string> = { member: 'Member', node: 'Node', plate: 'Plate', blob: 'Blob' };
 
 /** "Ø12", "Ø6", "Ø2.5" */
 const dia = (r: number) => `Ø${num(2 * r).replace(/\.0$/, '')}`;
@@ -62,9 +62,9 @@ export function cols(row: Row): { name: string; value: string } {
       return { name: fixText(row as SupportRow), value: '' };
     case 'R': {
       const r = row as RegionRow;
-      return r.kind === 'member'
-        ? { name: 'Member', value: `L ${num(r.length)}` }
-        : { name: regionName(r), value: `t ${num(r.thickness_mean)}` };
+      if (r.kind === 'member') return { name: 'Member', value: `L ${num(r.length)}` };
+      if (r.kind === 'plate') return { name: 'Plate', value: `${num(r.length)} × ${num(r.width ?? 0)}` };
+      return { name: regionName(r), value: `t ${num(r.thickness_mean)}` };
     }
     default:
       return { name: '', value: '' };
@@ -90,7 +90,8 @@ export function iconFor(row: Row): { name: IconName; cls: string } {
     case 'F':
       return { name: 'support', cls: 'k-F' };
     default:
-      return { name: (row as RegionRow).kind === 'member' ? 'region-member' : 'region-node', cls: 'k-R' };
+      const k = (row as RegionRow).kind;
+      return { name: k === 'member' ? 'region-member' : k === 'plate' ? 'region-plate' : 'region-node', cls: 'k-R' };
   }
 }
 
@@ -123,7 +124,10 @@ export function describe(row: Row): string {
       const r = row as RegionRow;
       const parts = [regionName(r)];
       if (r.kind === 'member') parts.push(`L ${num(r.length)}`);
-      parts.push(`t ${num(r.thickness_mean)} (min ${num(r.thickness_min)})`);
+      if (r.kind === 'plate') parts.push(`${num(r.length)} × ${num(r.width ?? 0)}`);
+      const p10 = r.thickness_p10 !== undefined ? `p10 ${num(r.thickness_p10)}, ` : '';
+      parts.push(`${r.kind === 'plate' ? 'wall' : 't'} ${num(r.thickness_mean)} (${p10}min ${num(r.thickness_min)})`);
+      if (r.kind === 'plate' && r.normal) parts.push(`normal ${vec(r.normal)}`);
       return parts.join(' · ');
     }
     default:

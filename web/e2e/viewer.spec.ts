@@ -231,7 +231,8 @@ test('labels move to a visible part of their entity: bolt holes from the top, lo
   };
   await expect.poll(() => missing(holes), { timeout: 10_000 }).toEqual([]);
 
-  // after a run: the longest members (R1-R3) are labelled in the default iso view
+  // after a run: the longest members (R1-R3: the legs to the bolt bosses and the arm to the pin eye; the
+  // keep-ins are B# bodies, not regions) are labelled in the default iso view
   const run = await startSmallRun(request, p, 40);
   await waitRunDone(request, run);
   await page.goto(`/viewer?project=${p.id}&run=${run}`);
@@ -240,4 +241,26 @@ test('labels move to a visible part of their entity: bolt holes from the top, lo
   const longest = await page.evaluate(() => window.__topopViewer!.state!.entities.regions.slice(0, 3).map((r) => r.label));
   expect(longest).toEqual(['R1', 'R2', 'R3']);
   await expect.poll(() => missing(longest), { timeout: 10_000 }).toEqual([]);
+});
+
+test('a support on two bolt holes draws a fixture on each hole, not one between them', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  const { f1, holes } = await page.evaluate(() => {
+    const e = window.__topopViewer!.state!.entities;
+    const f = e.supports.find((s) => s.label === 'F1')!;
+    return { f1: f, holes: e.surfaces.filter((s) => f.targets.includes(s.label)) };
+  });
+  expect(holes).toHaveLength(2);
+  expect(f1.anchors).toHaveLength(2);
+  const glyphs = await page.evaluate(() => window.__topopViewer!.glyphs('F1'));
+  expect(glyphs).toHaveLength(2);
+  // each fixture triangle stands in one of the two bores (within a grid cell of its bbox)
+  const inBox = (w: number[], b: number[][]) => w.every((v, k) => v >= b[0]![k]! - 2 && v <= b[1]![k]! + 2);
+  for (const h of holes) expect(glyphs.some((g) => inBox(g.world, h.bbox))).toBe(true);
+  // one tag for the support, on its first fixture
+  await expect(page.locator('.lbl[data-label="F1"]')).toHaveCount(1);
+  // the load on the single pin bore keeps a single arrow
+  expect(await page.evaluate(() => window.__topopViewer!.glyphs('L1').length)).toBe(1);
 });

@@ -30,6 +30,8 @@ export interface ViewerDebug {
   /** client-space point of a label's 3D anchor (and whether its overlay label is drawn) */
   point: (label: string) => { x: number; y: number; drawn: boolean } | null;
   visibleLabels: () => string[];
+  /** a load's / support's glyphs (one per patch of its nodes): world and client-space points */
+  glyphs: (label: string) => { world: [number, number, number]; x: number; y: number }[];
   /** the entity under a client-space point */
   pick: (x: number, y: number) => string | null;
   renderCount: () => number;
@@ -89,6 +91,13 @@ export class ViewerApp {
         return { x: r.left + p.x, y: r.top + p.y, drawn: this.labels.visible.has(label) };
       },
       visibleLabels: () => [...this.labels.visible].sort(),
+      glyphs: (label) => {
+        const r = this.scene.canvas.getBoundingClientRect();
+        return this.scene.glyphPositions(label).map((w) => {
+          const p = this.scene.project(w);
+          return { world: [w.x, w.y, w.z], x: r.left + p.x, y: r.top + p.y };
+        });
+      },
       pick: (x, y) => this.scene.pick(x, y),
       renderCount: () => this.scene.renderCount,
       densityCells: () => this.scene.densityCount(),

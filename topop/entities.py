@@ -7,7 +7,7 @@ B1.. bodies     B1 = the design part, B2.. = the reference models in project ord
                 keep_out zones).
 L1.. loads      the project's loads in order; F1.. supports (fixtures) likewise. Removing one
                 renumbers the ones after it.
-R1.. regions    members / nodes / blobs of a finished run (`core.regions`), longest first.
+R1.. regions    members / nodes / plates / blobs of a finished run (`core.regions`), longest first.
 
 Everything here works on a `Store`, so `topop mcp` (through `agent.Session`) and `topop serve`
 (REST) build the same model. The viewer's selection is a small JSON file per project in the data
@@ -32,7 +32,7 @@ import trimesh
 from scipy import ndimage
 
 from topop.core.problem import Grid
-from topop.core.regions import Region, region_summary, segment_regions
+from topop.core.regions import Region, keep_in_cells, region_summary, segment_regions
 from topop.core.selection import compute_facets, node_xyz
 from topop.core.step import META_FACE_TO_FACET
 from topop.core.voxelize import transform_matrix
@@ -238,7 +238,7 @@ def run_regions(
     res = store.run_result(rec)
     if res is None:
         raise ValueError(f"run {rec.info.id} has no density result (status {rec.info.status})")
-    rho, grid, active, _ = res
+    rho, grid, active, passive = res
     key = (str(store.root), rec.info.id, float(threshold))
     with _REGION_LOCK:
         hit = _REGION_CACHE.get(key)
@@ -246,7 +246,12 @@ def run_regions(
             _REGION_CACHE.move_to_end(key)
             return hit, grid
     regions = segment_regions(
-        rho, active, h=grid.h, origin=tuple(grid.origin), threshold=float(threshold)
+        rho,
+        active,
+        h=grid.h,
+        origin=tuple(grid.origin),
+        threshold=float(threshold),
+        passive=passive,
     )
     with _REGION_LOCK:
         _REGION_CACHE[key] = regions
@@ -378,13 +383,39 @@ def _targets(selection: Any, design_mesh_id: str | None) -> list[str]:
     return [f"S{i + 1}" for i in selection.facet_ids]
 
 
+def node_clusters(grid: Grid, nodes: np.ndarray) -> list[np.ndarray]:
+    """Indices into `nodes` of each connected patch (grid nodes at most two steps apart join),
+    largest first (ties: lowest node id)."""
+    nodes = np.asarray(nodes, dtype=np.int64)
+    ijk = np.stack(np.unravel_index(nodes, grid.node_shape), 1)
+    lo = ijk.min(0)
+    vol = np.zeros(tuple(ijk.max(0) - lo + 1), dtype=bool)
+    vol[tuple((ijk - lo).T)] = True
+    lab, n = ndimage.label(
+        ndimage.binary_dilation(vol, np.ones((3, 3, 3), dtype=bool)), np.ones((3, 3, 3))
+    )
+    of = lab[tuple((ijk - lo).T)]
+    groups = [np.flatnonzero(of == k) for k in range(1, n + 1)]
+    groups = [g for g in groups if g.size]
+    groups.sort(key=lambda g: (-g.size, int(nodes[g].min())))
+    return groups
+
+
 def _anchor(grid: Grid, nodes: np.ndarray) -> dict:
+    """Where to draw a load / support: one anchor per connected node patch, each the node nearest
+    the patch centroid (on the part, also for a ring of nodes round a bore). `anchor` is the
+    first (largest patch's)."""
     if nodes.size == 0:
-        return {"n_nodes": 0, "anchor": None}
+        return {"n_nodes": 0, "anchor": None, "anchors": []}
     xyz = node_xyz(grid, nodes)
+    anchors = []
+    for g in node_clusters(grid, nodes):
+        pts = xyz[g]
+        anchors.append(pts[np.argmin(np.linalg.norm(pts - pts.mean(0), axis=1))].tolist())
     return {
         "n_nodes": int(nodes.size),
-        "anchor": xyz.mean(0).tolist(),
+        "anchor": anchors[0],
+        "anchors": anchors,
         "bbox": [xyz.min(0).tolist(), xyz.max(0).tolist()],
     }
 
@@ -586,12 +617,15 @@ def _add_regions(store: Store, project: Project, run_id: str | None, model: Enti
             "length": row["length"],
             "thickness_mean": row["thickness_mean"],
             "thickness_min": row["thickness_min"],
+            "thickness_p10": row["thickness_p10"],
             "volume": row["volume"],
             "centroid": row["centroid"],
             "n_voxels": row["n_voxels"],
             "neighbors": [f"R{n}" for n in row["neighbors"]],
             "polyline": _thin_polyline(np.asarray(reg.polyline)).tolist(),
         }
+        if reg.kind == "plate":
+            out["width"], out["normal"] = row["width"], row["normal"]
         model.regions.append(_r(out))
 
 
@@ -765,7 +799,7 @@ def _result_part(
     res = store.run_result(rec)
     if res is None:
         return None
-    rho, grid, active, _ = res
+    rho, grid, active, passive = res
     rho = np.where(active, rho, 0.0)
     mesh = density_to_mesh(rho, grid, threshold, RESULT_SMOOTH)
     if not len(mesh.faces):
@@ -773,9 +807,13 @@ def _result_part(
     lab = np.zeros(grid.shape, dtype=np.uint32)
     for reg in regions:
         lab.flat[np.asarray(reg.voxels, dtype=np.int64)] = reg.id
+    # keep-in cells are B# bodies: their surface is no region's (sentinel, then 0)
+    keep = np.uint32(np.iinfo(np.uint32).max)
+    lab[keep_in_cells(rho, active, passive, threshold)] = keep
     if (lab > 0).any():
         idx = ndimage.distance_transform_edt(lab == 0, return_distances=False, return_indices=True)
         nearest = lab[tuple(idx)]
+        nearest[nearest == keep] = 0
     else:
         nearest = lab
     centre = mesh.triangles_center
@@ -1020,10 +1058,16 @@ def entity_line(row: dict) -> str:
         nodes = f", {row['n_nodes']} nodes" if "n_nodes" in row else ""
         return f"{label} support fixing {fix} on {on}{nodes}"
     joins = f", joins {', '.join(row['neighbors'])}" if row.get("neighbors") else ""
+    thick = (
+        f"{_fmt(row['thickness_mean'])} (p10 {_fmt(row.get('thickness_p10', 0.0))},"
+        f" min {_fmt(row['thickness_min'])})"
+    )
     if row["kind"] == "member":
+        return f"{label} member length {_fmt(row['length'])}, thickness {thick}{joins}"
+    if row["kind"] == "plate":
         return (
-            f"{label} member length {_fmt(row['length'])}, thickness "
-            f"{_fmt(row['thickness_mean'])} (min {_fmt(row['thickness_min'])}){joins}"
+            f"{label} plate {_fmt(row['length'])} x {_fmt(row.get('width', 0.0))} at "
+            f"{_vec(row['centroid'])}, normal {_vec(row.get('normal'))}, wall {thick}{joins}"
         )
     return f"{label} {row['kind']} at {_vec(row['centroid'])}, volume {_fmt(row['volume'])}{joins}"
 
