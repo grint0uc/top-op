@@ -33,6 +33,12 @@ from topop.core.solver import LinearSolver
 log = logging.getLogger(__name__)
 
 BETA_MAX = 64.0
+# Heaviside beta doubles after BETA_EVERY[0] iterations once change < 0.05, after BETA_EVERY[1] at
+# the latest; both shrink (not below BETA_EVERY_MIN) so beta reaches BETA_MAX by BETA_FINISH x
+# max_iter, leaving the rest of the run for the stop rules at the final projection.
+BETA_EVERY = (20, 40)
+BETA_EVERY_MIN = 10
+BETA_FINISH = 0.7
 CONTINUATION_ITERS = 20
 # loose CG rtol while the design moves a lot (change >= 0.1), 1e-6 once change <= 0.02
 ADAPTIVE_TOL: float | None = 1e-4
@@ -80,6 +86,9 @@ STRESS_DROP_ITERS = 5
 # final penalization / projection / p-norm) spreads by less than PLATEAU_RTOL, relative (0: off).
 PLATEAU_ITERS = 10
 PLATEAU_RTOL = 1e-3
+# ... and the window's linear trend must not promise more than PLATEAU_RTOL over this many more
+# iterations (a steady 0.01 %/it decline spreads < 0.1 % over 10 its but is not settled)
+PLATEAU_AHEAD = 20
 # OC per-cell move limits: halved for a cell that flip-flops near its move bounds (its step
 # reverses sign with both steps >= OC_AT_BOUND x its move limit, OC_FLIPS times in a row),
 # regrown by OC_MOVE_GROW per iteration otherwise, never below OC_MOVE_MIN x move.
@@ -87,6 +96,14 @@ OC_AT_BOUND = 0.75
 OC_FLIPS = 1
 OC_MOVE_GROW = 1.2
 OC_MOVE_MIN = 1.0 / 64
+
+
+def beta_intervals(max_iter: int) -> tuple[int, int]:
+    """(early, latest) iterations between Heaviside beta doublings for a run of max_iter."""
+    doublings = round(float(np.log2(BETA_MAX)))
+    late = int(BETA_FINISH * max_iter) // doublings
+    late = max(BETA_EVERY_MIN, min(BETA_EVERY[1], late))
+    return min(BETA_EVERY[0], late), late
 
 
 def _linear_volume(v0: float, dv: np.ndarray, x0: np.ndarray, x: np.ndarray) -> float:
@@ -543,13 +560,17 @@ class StressControl:
 
 
 def _plateau(window: list[IterationInfo]) -> bool:
-    """Relative compliance spread of the window below PLATEAU_RTOL, stress feasible throughout."""
+    """Relative compliance spread of the window below PLATEAU_RTOL, no falling trend that would
+    gain PLATEAU_RTOL within PLATEAU_AHEAD more iterations, stress feasible throughout."""
     c = np.array([h.compliance for h in window])
     if not np.all(np.isfinite(c)) or abs(c[-1]) == 0.0:
         return False
     if any(h.constraint is not None and h.constraint > STRESS_FEAS_TOL for h in window):
         return False
-    return float(c.max() - c.min()) < PLATEAU_RTOL * abs(c[-1])
+    if not float(c.max() - c.min()) < PLATEAU_RTOL * abs(c[-1]):
+        return False
+    slope = float(np.polyfit(np.arange(c.size, dtype=np.float64), c, 1)[0]) if c.size > 1 else 0.0
+    return max(0.0, -slope) * PLATEAU_AHEAD < PLATEAU_RTOL * abs(c[-1])
 
 
 def optimize(
@@ -609,9 +630,11 @@ def optimize(
     history: list[IterationInfo] = []
     status, message = "max_iter", ""
     beta_since, change = 0, 1.0
+    beta_early, beta_late = beta_intervals(params.max_iter)
     c0 = None  # MMA objective scale: first compliance
     oc_scale = np.ones(model.n_free)  # OC per-cell move limits, in units of the move
     dx_prev = move_prev = None
+    last_step = step_before = None  # the last two design steps (for the stop message)
     oc_flips = np.zeros(model.n_free, dtype=np.int64)  # consecutive near-bound reversals
     settled_since: int | None = None  # first iteration at the final penal / beta / p-norm
     for it in range(1, params.max_iter + 1):
@@ -622,7 +645,7 @@ def optimize(
         if (
             params.heaviside
             and model.beta < BETA_MAX
-            and ((beta_since >= 20 and change < 0.05) or beta_since >= 40)
+            and ((beta_since >= beta_early and change < 0.05) or beta_since >= beta_late)
         ):
             model.beta, beta_since = 2 * model.beta, 0
             xp = model.physical(x)
@@ -650,14 +673,14 @@ def optimize(
 
         xf = x[free]
         g_stress, feasible = None, True
+        # OC and MMA oscillate on a sharp projection unless the step shrinks as beta grows
+        move = params.move / np.sqrt(model.beta) if params.heaviside else params.move
         if mma is None:  # OC: compliance and the volume row only (unscaled: OC is scale-free)
             if model.linear_volume:
                 # mean(H x) over free cells is linear in x: exact, no filtering per bisection
                 volume = partial(_linear_volume, float(xp[free].mean()), r.dv, xf)
             else:
                 volume = partial(model.projected_volume, x)
-            # OC oscillates on a sharp projection unless the step shrinks as beta grows
-            move = params.move / np.sqrt(model.beta) if params.heaviside else params.move
             x_new = oc_update(xf, r.dc, r.dv, params.volfrac, move * oc_scale, volume=volume)
         else:
             if c0 is None:
@@ -667,6 +690,7 @@ def optimize(
                 g_stress = float(g[1])
             else:
                 f0, df0, g, dg = problem_rows(r, params, c0, None)
+                mma.move = move
                 x_new = mma.update(it, xf, f0, df0, g, dg)
             feasible = g[0] <= MMA_FEAS_TOL and (g_stress is None or g_stress <= STRESS_FEAS_TOL)
         if sym is not None:
@@ -691,6 +715,7 @@ def optimize(
                 )
             dx_prev, move_prev = dx, cell_move
         change = float(np.abs(dx).max())
+        step_before, last_step = last_step, dx
         x[free] = x_new
         xp = model.physical(x)
         info = IterationInfo(
@@ -733,17 +758,28 @@ def optimize(
             status, message = "converged", f"converged after {it} iterations"
             break
         if plateau:
-            n_moving = int(np.count_nonzero(np.abs(dx) > params.tol))
+            moving = np.abs(dx) > params.tol
+            n_moving = int(np.count_nonzero(moving))
             status = "converged"
             message = (
                 f"converged after {it} iterations on the objective plateau (compliance within "
-                f"{100 * PLATEAU_RTOL:g} % over the last {PLATEAU_ITERS} iterations); "
-                f"{n_moving} cells still change by more than tol={params.tol:g}"
+                f"{100 * PLATEAU_RTOL:g} % over the last {PLATEAU_ITERS} iterations, no "
+                f"downward trend); {n_moving} cells still change by more than tol={params.tol:g}"
             )
+            if n_moving and step_before is not None:
+                # flip-flopping cells (step reversed) leave the design as it is on average
+                n_flip = int(np.count_nonzero(moving & (dx * step_before < 0)))
+                message += f" ({n_flip} flip-flop between two values, {n_moving - n_flip} drift)"
             break
     else:
         if params.max_iter > 0:
             message = f"stopped at max_iter={params.max_iter}"
+            if params.heaviside and model.beta < BETA_MAX:
+                # neither stop rule can fire before the projection is at its final sharpness
+                message += (
+                    f"; projection unfinished (beta={model.beta:g} of {BETA_MAX:g}): "
+                    "raise max_iter to let it finish"
+                )
 
     if ctl is not None and ctl.notes:
         message = "; ".join([message, *ctl.notes]) if message else "; ".join(ctl.notes)

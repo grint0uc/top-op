@@ -36,7 +36,13 @@ from topop.core.regions import Region, keep_in_cells, region_summary, segment_re
 from topop.core.selection import compute_facets, node_xyz
 from topop.core.step import META_FACE_TO_FACET
 from topop.core.voxelize import transform_matrix
-from topop.server.build import DESIGN, load_project_meshes, resolve_project_selections
+from topop.server.build import (
+    DESIGN,
+    load_project_meshes,
+    load_summary,
+    plain_load,
+    resolve_project_selections,
+)
 from topop.server.schemas import FacetSelection, Project
 from topop.server.store import NotFoundError, RunRecord, Store, now_iso
 
@@ -401,17 +407,18 @@ def node_clusters(grid: Grid, nodes: np.ndarray) -> list[np.ndarray]:
     return groups
 
 
-def _anchor(grid: Grid, nodes: np.ndarray) -> dict:
+def _anchor(grid: Grid, nodes: np.ndarray, weights: np.ndarray | None = None) -> dict:
     """Where to draw a load / support: one anchor per connected node patch, each the node nearest
-    the patch centroid (on the part, also for a ring of nodes round a bore). `anchor` is the
-    first (largest patch's)."""
+    the patch centroid (on the part, also for a ring of nodes round a bore; with `weights`, the
+    weighted centroid). `anchor` is the first (largest patch's)."""
     if nodes.size == 0:
         return {"n_nodes": 0, "anchor": None, "anchors": []}
     xyz = node_xyz(grid, nodes)
     anchors = []
     for g in node_clusters(grid, nodes):
         pts = xyz[g]
-        anchors.append(pts[np.argmin(np.linalg.norm(pts - pts.mean(0), axis=1))].tolist())
+        c = pts.mean(0) if weights is None else (weights[g] / weights[g].sum()) @ pts
+        anchors.append(pts[np.argmin(np.linalg.norm(pts - c, axis=1))].tolist())
     return {
         "n_nodes": int(nodes.size),
         "anchor": anchors[0],
@@ -528,7 +535,7 @@ def _add_bodies(
 def _add_boundaries(store: Store, project: Project, model: EntityModel, anchors: bool) -> None:
     load_nodes: list[np.ndarray] | None = None
     support_nodes: list[np.ndarray] | None = None
-    grid = None
+    grid = domain = None
     if anchors and (project.loads or project.supports):
         try:
             domain = store.get_domain(project)
@@ -561,7 +568,17 @@ def _add_boundaries(store: Store, project: Project, model: EntityModel, anchors:
         if ld.distribution != "uniform":
             row["distribution"] = ld.distribution
         if load_nodes is not None and grid is not None:
-            row.update(_anchor(grid, load_nodes[i]))
+            nodes = load_nodes[i]
+            row.update(_anchor(grid, nodes))
+            summary = {} if plain_load(ld) else load_summary(ld, nodes, domain)
+            mag = summary.pop("nodal_force", None)
+            if summary:
+                row.update(summary)
+            if mag is not None and summary["n_loaded"] < nodes.size:
+                # draw where the force acts (the loaded half of a bearing bore)
+                on = mag > 1e-12 * float(mag.sum())
+                at = _anchor(grid, nodes[on], mag[on])
+                row["anchor"], row["anchors"] = at["anchor"], at["anchors"]
         model.loads.append(_r(row))
     for i, sp in enumerate(project.supports):
         targets = _targets(sp.selection, design_id)
@@ -1045,12 +1062,19 @@ def entity_line(row: dict) -> str:
     if label[0] == "L":
         on = compress_labels(row["targets"]) if row.get("targets") else row["selection"]
         nodes = f", {row['n_nodes']} nodes" if "n_nodes" in row else ""
+        if "n_loaded" in row and row["n_loaded"] != row.get("n_nodes"):
+            nodes = f", {row['n_loaded']} of {row['n_nodes']} nodes loaded"
         extra = f" moment {_vec(row['moment'])}" if row.get("moment") is not None else ""
         if row.get("point") is not None:
             extra += f" acting at {_vec(row['point'])}"
         dist = f", {row['distribution']} distribution" if row.get("distribution") else ""
+        applied = ""
+        m = row.get("moment_at_centroid")
+        if m is not None and any(abs(v) > 0 for v in m) and row.get("centroid") is not None:
+            applied = f" = force {_vec(row['force'])} + moment {_vec(m)} at {_vec(row['centroid'])}"
         return (
-            f"{label} force {_vec(row['force'])}{extra} on {on}{dist} (case {row['case']}{nodes})"
+            f"{label} force {_vec(row['force'])}{extra}{applied} on {on}{dist} "
+            f"(case {row['case']}{nodes})"
         )
     if label[0] == "F":
         on = compress_labels(row["targets"]) if row.get("targets") else row["selection"]

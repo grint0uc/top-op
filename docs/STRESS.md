@@ -12,9 +12,9 @@ through the filter / overhang / projection chain. A stress limit forces MMA (row
 **What to set.** `stress_limit` in the units of E (stress = E x strain: E in MPa gives MPa, whatever
 the length unit), chosen relative to the max stress of an unconstrained run. `stress_pnorm` is
 optional: the FINAL exponent of the p continuation (default 64), which starts at min(8,
-`stress_pnorm`). `move` only caps the step: while the constraint is active the move is at most 0.1,
-and 0.05 once the constraint is near-active. 100 iterations suffice when the limit is reachable at
-the volume. Nothing else is needed.
+`stress_pnorm`). `move` only caps the step: while the stress row is on the move is at most 0.1, and
+0.05 once the constraint is near-active; a row far from active is dropped and uses the full `move`
+(below). 100 iterations suffice when the limit is reachable at the volume. Nothing else is needed.
 
 **Automatic conditioning** (`StressControl`, `topop/core/optimize.py`; no-limit runs are unchanged):
 
@@ -23,7 +23,9 @@ the volume. Nothing else is needed.
 | hard volume | MMA artificial-variable cost c = 1e6 on the volume row, 1e4 on the stress row |
 | step target | each MMA step asks for `g_new <= min(0.95 g, g - 0.02)` (not below 0) while g > 0, not `g_new <= 0` |
 | p continuation | `min(stress_pnorm, 8)`, doubled every 15 iterations or when change < 0.02, up to exactly `stress_pnorm` (default 64); never while the move is halved (below) nor within 5 iterations of an asymptote restart; c_k and the asymptotes (`MMA.reset`) restart at each doubling, the asymptotes also when the Heaviside beta doubles |
-| normalization, moves | a = 0.3; move `min(move, 0.1)` for 10 iterations and while g <= -0.1, else `min(move, 0.05)` |
+| normalization, moves | a = 0.3; move `min(move, 0.1)` for 10 iterations and while g <= -0.1, else `min(move, 0.05)`; `move` while the row is dropped |
+| dropped row | after the 10-iteration warm-up, g < -0.3 for 5 iterations drops the stress row: no adjoint solve, zero row gradient, the full `move` (c_k and g are still measured every iteration, at no extra solve). It comes back as soon as g > -0.2, for the last 5 iterations before `max_iter`, and whenever a stop rule fires on a dropped step (the stop waits one checked iteration). Noted once in `Result.message` ("stress: constraint inactive ...") |
+| stop | converged when change < `tol` or on the objective plateau (compliance within 0.1 % over 10 iterations), both only at the final p and with the constraints satisfied (stress g <= 0.01) |
 | MMA, damping | asymptotes 0.2 / 1.1 / 0.6; the applied step (after the symmetry projection) reversing on > 40 % of the moving variables halves the move for 5 iterations (noted once in `Result.message`) |
 
 Why: the grey start's relaxed stress ~ volfrac^(q - penal) is 7-19x the limit. A step that must reach

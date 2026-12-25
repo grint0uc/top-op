@@ -61,6 +61,10 @@ export class ViewerApp {
   private sendSeq = 0;
   private pollTimer = 0;
   private liveRun: string | null = null;
+  /** The page was opened on an explicit ?run=: stay on it until a run starts after the page loaded. */
+  private pinnedRun = false;
+  /** Id of the project's newest run at the last watch tick (undefined before the first). */
+  private newestSeen: string | null | undefined = undefined;
   private lastSelStamp: string | null = null;
   private loading: Promise<void> | null = null;
   private readonly budget = BUDGET;
@@ -128,6 +132,7 @@ export class ViewerApp {
     } catch {
       // the viewer-state request reports a missing project properly
     }
+    this.pinnedRun = !!q.get('run');
     this.watch();
     await this.show({ project_id: project, run_id: q.get('run'), ...(name ? { project_name: name } : {}) });
   }
@@ -262,9 +267,15 @@ export class ViewerApp {
         try {
           if (!this.liveRun) {
             const r = await this.api.latestRun(m.project_id);
-            if (r && r.id !== this.state?.run_id) {
-              if (ACTIVE_RUN.has(r.status)) this.followRun(r.id);
+            const first = this.newestSeen === undefined;
+            const fresh = !first && !!r && r.id !== this.newestSeen; // started since the last tick
+            this.newestSeen = r?.id ?? null;
+            // an explicitly requested run (show_model run_id=...) stays until a new run starts
+            if (r && r.id !== this.state?.run_id && (fresh || (first && !this.pinnedRun))) {
+              const live = ACTIVE_RUN.has(r.status);
+              if (live) this.followRun(r.id);
               else if (r.status === 'done') await this.reload(r.id);
+              if (live || r.status === 'done') this.setRunParam(r.id);
             }
           }
           const s = await this.api.getSelection(m.project_id);
@@ -279,6 +290,14 @@ export class ViewerApp {
       window.setTimeout(() => void tick(), 2500);
     };
     window.setTimeout(() => void tick(), 2500);
+  }
+
+  /** Keep ?run= in the address bar in step with the run shown. */
+  private setRunParam(runId: string): void {
+    const url = new URL(location.href);
+    if (url.searchParams.get('run') === runId || !url.searchParams.has('project')) return;
+    url.searchParams.set('run', runId);
+    history.replaceState(history.state, '', url);
   }
 
   // ------------------------------------------------------------------ selection

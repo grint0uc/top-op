@@ -79,6 +79,31 @@ def _fmt(x: float) -> str:
     return f"{x:.4g}"
 
 
+def _pct(share: float) -> str:
+    pct = 100.0 * share
+    return f"{pct:.2g} %" if pct < 10 else f"{pct:.0f} %"
+
+
+def loaded_nodes(
+    nodes_by_label: Mapping[str, np.ndarray],
+    forces_by_label: Mapping[str, np.ndarray | None] | None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """(force magnitudes, nodes) per label, keeping only the nodes that carry force; a label
+    without (matching) magnitudes keeps all its nodes and gets no magnitudes."""
+    forces: dict[str, np.ndarray] = {}
+    out: dict[str, np.ndarray] = {}
+    for lab, nodes in nodes_by_label.items():
+        nodes = np.asarray(nodes).ravel()
+        f = None if forces_by_label is None else forces_by_label.get(lab)
+        f = None if f is None else np.abs(np.asarray(f, dtype=np.float64).ravel())
+        if f is None or f.shape != nodes.shape or not f.sum() > 0:
+            out[lab] = nodes
+            continue
+        carried = f > 1e-12 * float(f.sum())
+        out[lab], forces[lab] = nodes[carried], f[carried]
+    return forces, out
+
+
 def _xyz(grid: Grid, cell_xyz: np.ndarray) -> list[float]:
     return [round(float(v), 6) for v in np.asarray(grid.origin) + grid.h * (cell_xyz + 0.5)]
 
@@ -92,6 +117,7 @@ def solid_report(
     support_nodes_by_label: Mapping[str, np.ndarray],
     threshold: float = 0.5,
     keep_in: MaskSource = None,
+    load_forces_by_label: Mapping[str, np.ndarray | None] | None = None,
 ) -> dict:
     """What the part thresholded at `threshold` looks like as a solid.
 
@@ -99,13 +125,18 @@ def solid_report(
     support (the largest overall when none does): a keep-in ring around a clamped bolt touches
     more support nodes than the part, but it is not the part. `keep_in` maps a body
     label ("B3") to its element mask (or is a callable returning that mapping, only called when a
-    separate body contains passive solid). Returns a JSON-ready dict with plain-English `warnings`.
+    separate body contains passive solid). `load_forces_by_label` maps a load label to the force
+    magnitude on each of its nodes: nodes that carry no force (the unloaded half of a bearing
+    bore) are then left out, and the warnings give the share of the force on void. Returns a
+    JSON-ready dict with plain-English `warnings`.
     """
     shape = tuple(int(s) for s in grid.shape)
     active = np.asarray(active, dtype=bool)
     rho = np.nan_to_num(np.asarray(rho, dtype=np.float64))
     solid = active & (rho >= threshold)
     h3 = float(grid.h) ** 3
+    selected = {lab: len(np.asarray(v).ravel()) for lab, v in load_nodes_by_label.items()}
+    load_forces, load_nodes_by_label = loaded_nodes(load_nodes_by_label, load_forces_by_label)
     labels, n = ndimage.label(solid, structure=_FULL)
     flat = labels.ravel()
     sizes = np.bincount(flat, minlength=n + 1)
@@ -153,6 +184,11 @@ def solid_report(
                 "off_solid": int((~on_any).sum()),
                 "off_main": int((~on_main).sum()),
             }
+            f = load_forces.get(lab) if kind == "load" else None
+            if f is not None:
+                row["n_selected"] = selected[lab]
+                total = float(f.sum())
+                row["off_solid_force"] = float(f[~on_any].sum() / total) if total > 0 else 0.0
             if row["off_solid"]:
                 near = a[~on_any]
                 near = near[near >= 0]
@@ -171,8 +207,11 @@ def solid_report(
                 )
             elif row["off_solid"] and kind == "load":
                 # a support face the part only partly uses is normal (fixed void nodes do nothing)
+                what = f"{len(a)} nodes"
+                if f is not None:
+                    what = f"{len(a)} loaded nodes ({_pct(row['off_solid_force'])} of the force)"
                 warnings.append(
-                    f"{lab}: {row['off_solid']} of {len(a)} nodes touch no solid element "
+                    f"{lab}: {row['off_solid']} of {what} touch no solid element "
                     f"(density >= {_fmt(threshold)}; max nearby {row['max_rho_off']}); cover the "
                     f"{kind} faces with a keep-in or lower the export threshold"
                 )
@@ -203,7 +242,9 @@ def solid_report(
             return []
         if masks is None:
             masks = keep_in() if callable(keep_in) else keep_in
-        return [b for b, m in masks.items() if np.any(np.asarray(m) & (labels == comp))]
+        hit = [b for b, m in masks.items() if np.any(np.asarray(m) & (labels == comp))]
+        # "B5 (mirror image)" (cells a symmetric run added) is only named apart from B5
+        return [b for b in hit if b.split(" (")[0] == b or b.split(" (")[0] not in hit]
 
     def body(comp: int) -> dict:
         out = {
@@ -223,15 +264,20 @@ def solid_report(
     if others:
         extra = sizes[order].sum()
         for b in others:
+            carries = ""
+            if b["loads"]:
+                these = "this load has" if len(b["loads"]) == 1 else "these loads have"
+                path = "" if b["supports"] else f": {these} no path to a support"
+                carries = f"; it carries {', '.join(b['loads'])}{path}"
             for k in b.get("keep_in", []):
                 warnings.append(
                     f"keep-in {k} is a separate body not connected to the part "
-                    f"({b['voxels']} voxels around {b['centroid']})"
+                    f"({b['voxels']} voxels around {b['centroid']}){carries}"
                 )
             if b["passive"] and not b.get("keep_in"):
                 warnings.append(
                     f"a keep-in (passive solid) body around {b['centroid']} is not connected to "
-                    "the part"
+                    f"the part{carries}"
                 )
         floating = [b for b in others if not b["supports"]]
         msg = (
@@ -241,10 +287,10 @@ def solid_report(
         if floating:
             k = len(floating) if len(order) <= MAX_LISTED else "some"
             msg += f"; {k} of them touch{'es' if k == 1 else ''} no support"
-        warnings.append(
-            msg + "): an exported STL has several shells; raise volfrac, refine the grid or "
-            "lower the export threshold, or add a load/support to floating keep-ins"
-        )
+        advice = "raise volfrac, refine the grid or lower the export threshold"
+        if any(b["passive"] for b in floating):
+            advice += ", or add a load/support to floating keep-ins"
+        warnings.append(msg + f"): an exported STL has several shells; {advice}")
 
     # face connectivity of the main body (edge/corner-only joins are hinges in the FE model)
     face_pieces = weak = 0
@@ -312,10 +358,68 @@ def solid_report(
     return out
 
 
+def unsupported_cells(solid: np.ndarray, active: np.ndarray, direction: str) -> np.ndarray:
+    """bool (nx,ny,nz): cells of `solid` that overhang for build `direction` ("+z", "-x", ...):
+    none of the cell below and its 4 face neighbours (the 45-degree rule of the AM filter,
+    `core.filters.AMFilter`) is solid. The base plate (the first layer holding an active cell)
+    is supported."""
+    axis, flip = "xyz".index(direction[1]), direction[0] == "-"
+
+    def canon(a: np.ndarray) -> np.ndarray:
+        c = np.moveaxis(np.asarray(a, dtype=bool), axis, 0)
+        return c[::-1] if flip else c
+
+    sol, act = canon(solid), canon(active)
+    has = act.reshape(act.shape[0], -1).any(axis=1)
+    k0 = int(np.argmax(has)) if has.any() else 0
+    plus = ndimage.generate_binary_structure(2, 1)
+    out = np.zeros(sol.shape, dtype=bool)
+    for k in range(k0 + 1, sol.shape[0]):
+        if sol[k].any():
+            out[k] = sol[k] & ~ndimage.binary_dilation(sol[k - 1], plus)
+    out = out[::-1] if flip else out
+    return np.ascontiguousarray(np.moveaxis(out, 0, axis))
+
+
+def keep_in_overhang(
+    solid: np.ndarray,
+    active: np.ndarray,
+    passive: np.ndarray,
+    grid: Grid,
+    direction: str,
+    keep_in: MaskSource = None,
+) -> tuple[dict, list[str]]:
+    """Passive solid (keep-in) cells that overhang for build `direction` with `solid` as the
+    material around them: ({"cells", "by_body": {B#: n}}, warnings). The AM filter keeps free
+    cells printable but cannot touch keep-ins, so a keep-in over void needs support structure."""
+    keep = (np.asarray(passive) == 1) & np.asarray(active, dtype=bool)
+    bad = unsupported_cells(np.asarray(solid, dtype=bool) | keep, active, direction) & keep
+    n = int(bad.sum())
+    info: dict = {"direction": direction, "cells": n}
+    if not n:
+        return info, []
+    masks = keep_in() if callable(keep_in) else (keep_in or {})
+    by_body = {b: int((np.asarray(m) & bad).sum()) for b, m in masks.items()}
+    by_body = {b: k for b, k in by_body.items() if k}
+    info["by_body"] = by_body
+    named = ", ".join(f"{b} ({k} cells)" for b, k in by_body.items()) or f"{n} keep-in cells"
+    where = _xyz(grid, np.argwhere(bad).mean(axis=0))
+    msg = (
+        f"overhang {direction}: keep-in {named} overhang{'s' if len(by_body) <= 1 else ''} "
+        f"(no solid in the cell below or its 4 neighbours; around {where}); the overhang filter "
+        "cannot add material under a keep-in: it needs support structure, or a keep-in or "
+        "more volume below it"
+    )
+    return info, [msg]
+
+
 __all__ = [
     "bc_element_mask",
     "enclosed_voids",
     "fill_cavities",
+    "keep_in_overhang",
+    "loaded_nodes",
     "node_elements",
     "solid_report",
+    "unsupported_cells",
 ]

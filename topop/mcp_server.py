@@ -10,6 +10,7 @@ import inspect
 import sys
 import threading
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,7 +30,7 @@ from topop.agent import (
     parse_selection,
     pretty_json,
 )
-from topop.server.build import core_load, resolve_sel
+from topop.server.build import core_load, resolve_sel, typical_total_seconds
 from topop.server.schemas import (
     IDENTITY,
     LoadSpec,
@@ -49,10 +50,12 @@ these tools; the user sees a viewer in their browser (show_model) with NUMBERED 
 to talk about the part:
   S1, S2.. surfaces of the design mesh (planes, cylinders/holes, other; S<n> = facet id n-1 of
            describe_mesh, largest first, the same numbers every session)
-  B1, B2.. bodies: B1 the design part, B2.. reference bodies (keep_in solid / keep_out void zones)
-  L1.. loads and F1.. supports (fixtures) you created, drawn as arrows / pins (they renumber after
-           a removal)
-  R1, R2.. result regions of a finished run: members (with length and thickness), nodes, blobs
+  B1, B2.. bodies: B1 the design part, B2.. reference bodies (keep_in solid / keep_out void zones,
+           also those from add_zone and thicken_region); warnings name zones by B#
+  L1.. loads and F1.. supports (fixtures) you created, drawn as arrows / pins, one per connected
+           patch (they renumber after a removal)
+  R1, R2.. result regions of a finished run: members (length, thickness), plates (length x width,
+           wall thickness, normal), nodes, blobs; keep-in cells belong to their B#, not to an R#
 WORKFLOW
 1. load_mesh (or open_sample / load_case) -> create_project -> show_model(project_id). Always show
    the model before setting up loads, and again after every change worth seeing.
@@ -61,14 +64,19 @@ WORKFLOW
    (labels plus geometry); never guess a surface the user can point at.
 3. add_support(project_id, target="S3") / add_load(project_id, target="S7,S8", force=[0,0,-100]).
    Confirm back by label ("F1 clamps S3; L1 pushes S7 down with 100 N") and check the node counts.
+   A lever, pole or pin off the part is ONE load: add_load(..., point=[x,y,z]) (and moment=[..]);
+   distribution="area" for a pressure on a face, "bearing" for a pin in a hole. If add_load
+   returns an "error", the load cannot be applied: remove it and add it differently.
    Raw selections (normal / plane / box ...) remain for things no surface covers.
-4. voxel_stats (size, warnings) -> run (coarse first: 30-40 elements, or max_iter 4 as a smoke test)
-   -> show_model(run_id=...) to show the result and its R# regions.
+4. voxel_stats (size, est_total_s, warnings) -> run (coarse first: 30-40 elements, or max_iter 4 as
+   a smoke test) -> read the run's message, checks and warnings (separate bodies, floating keep-ins,
+   loads on void, sealed cavities) -> show_model(run_id=...) to show the result and its R# regions.
 5. Discuss the result by R#: lengths, thicknesses, which members join (list_entities kind="regions",
    describe_entity). To keep or reinforce a member: thicken_region(project_id, "R2", extra=...)
    locks it as solid (a new keep_in body B#); mode="keep_out" forbids material there. Then re-run.
    Clearance or must-keep volumes of your own: add_zone (box / sphere / cylinder, keep_in|keep_out).
-6. export_stl (trim=true clips to the CAD surface) / export_files.
+6. export_stl (trim=true clips to the CAD surface; fill_cavities=true fills sealed voids) /
+   export_files. Quote result_stress_summary's max_excluding_bc when at_bc is true.
 Remove loads, supports or reference bodies by label with remove_entities (or remove_load "L1").
 Optional design rules via set_params: symmetry (mirror planes), stress_limit (von Mises, forces the
 mma optimizer; check it with result_stress_summary) and overhang (additive-manufacturing build
@@ -223,6 +231,24 @@ def _guard(fn: Callable) -> Callable:
     return wrapper
 
 
+def _stored_outcome(info: RunInfo) -> dict:
+    """outcome / message / wall_s from the run record (a run of another process or session)."""
+    out: dict[str, Any] = {}
+    if info.outcome is not None:
+        out["outcome"] = info.outcome
+    if info.message:
+        out["message"] = info.message
+    if info.finished_at:
+        try:
+            wall = datetime.fromisoformat(info.finished_at) - datetime.fromisoformat(
+                info.created_at
+            )
+            out["wall_s"] = wall.total_seconds()
+        except ValueError:
+            pass
+    return out
+
+
 def summarize_run(session: Session, info: RunInfo) -> dict:
     """Run result for the model: outcome, convergence numbers, thinned history (<= 12 its: all)."""
     hist = info.history
@@ -233,6 +259,7 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
         "run_id": info.id,
         "project_id": info.project_id,
         "status": info.status,
+        **_stored_outcome(info),
         **session.run_outcome(info.id),
         "iterations": len(hist),
         "history": [_dump(r) for r in keep],
@@ -448,10 +475,16 @@ def create_server(session: Session | None = None) -> MCPServer:
     ) -> dict:
         """Change optimizer parameters; omitted ones keep their value. volfrac (0..1) target volume
         fraction of free elements; penal (1..6) SIMP penalty; rmin >= 1 filter radius in voxels;
-        max_iter (1..2000); tol = stop when the largest density change per iteration is below it
-        (0.01); move = OC move limit (0.2); heaviside = projection for crisper edges; continuation
-        = ramp penal 1 -> penal over 20 iterations (helps avoid local minima); solver auto|amg|
-        direct; dtype float32 halves memory.
+        max_iter (1..2000); tol (0.01): a run converges when the largest density change of an
+        iteration is below tol, or on the objective plateau (compliance within 0.1 % over the last
+        10 iterations with no downward trend worth 0.1 % in 20 more, all at the final penal /
+        projection / p-norm, volume met, stress feasible; the run message then says how many cells
+        still change by more than tol, and how many of those flip-flop or drift). move = OC move
+        limit (0.2; cells that flip-flop at it get their own move halved). heaviside = projection
+        for crisper edges: beta doubles 1 -> 64 on a schedule fitted to max_iter (done by about
+        70 % of it, at iteration 61 at the earliest; a shorter run ends with "projection
+        unfinished (beta=N of 64)" in its message); continuation = ramp penal 1 -> penal over 20
+        iterations (helps avoid local minima); solver auto|amg|direct; dtype float32 halves memory.
         optimizer: "oc" (default, volume constraint only, fastest) or "mma" (handles the stress
         constraint; slower per iteration).
         symmetry: mirror planes, e.g. [{"axis":"y","position":null}]; position is a world coordinate
@@ -461,16 +494,18 @@ def create_server(session: Session | None = None) -> MCPServer:
         load case and its mirror image (the design is then a compromise): voxel_stats and run warn
         per plane about a load case whose mirror image is neither +F nor -F of a case, supports
         (node sets or fix flags) without a mirror image, an asymmetric domain and keep_in/keep_out
-        bodies (B#) that are not mirror-symmetric. Keep-in cells are mirrored (made solid on both
-        sides) for the run. Pass [] to remove all planes.
+        bodies (B#) that are not mirror-symmetric. Keep-in cells are mirrored (their mirror images,
+        about every plane, are made solid too) for the run. Pass [] to remove all planes.
         stress_limit: von Mises limit in the units of E (pass 0 to remove it). Sets a p-norm
         aggregated stress constraint on the design and forces optimizer mma; the design gets heavier
         and stiffer where stress concentrates. Check it afterwards: run reports `stress_max` and
         `constraint` (g <= 0 means satisfied, within 0.01) and result_stress_summary gives the field's
         max and where it is. Stresses are voxel stresses: sharp corners overshoot, so give some margin.
         stress_pnorm (4..256, default 64): FINAL exponent of the p-norm continuation, which starts
-        at min(8, stress_pnorm) and doubles up to it as the run settles; while the constraint is
-        active the move limit is capped at 0.1 (0.05 near the limit). Rarely needs changing.
+        at min(8, stress_pnorm) and doubles up to it as the run settles. The move limit is capped
+        at 0.1 (0.05 once g > -0.1); while the constraint stays far from active (g < -0.3 for 5
+        iterations) the stress row is dropped (no adjoint solve, the full move) until g > -0.2, and
+        it is always on for the last 5 iterations and before a stop. Rarely needs changing.
         overhang: additive-manufacturing build direction ("+z" = printed upward): a 45-degree
         overhang filter keeps every material voxel supported from below. The base plate is the
         domain's min face along that axis for "+x/+y/+z" and its max face for "-x/-y/-z" (the part
@@ -553,9 +588,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         force = TOTAL force vector [fx,fy,fz] on the part, in your unit system (e.g. N).
         moment = TOTAL moment vector [mx,my,mz] (force x length, e.g. N*mm when lengths are mm),
         right-hand rule: [0,0,5] turns counter-clockwise about +z seen from +z. Without `point` it
-        acts about the (weighted) centroid of the selected nodes. A load case whose forces are
-        all [0,0,0] is refused for now ("zero total force"), so a pure torque must share its case
-        with a force.
+        acts about the (weighted) centroid of the selected nodes (a bearing load: about the hole
+        axis, so a pin force has no moment about the pin). A pure torque (force [0,0,0]
+        with a moment) is allowed.
         point = [x,y,z] world point where force AND moment act: a remote load, e.g. a lever, pole,
         tyre patch or pin centre off the part. It is moved onto the selection exactly (adds
         (point - centroid) x force to the moment), so a force at a point far away needs no hand
@@ -579,7 +614,11 @@ def create_server(session: Session | None = None) -> MCPServer:
         EXAMPLE lever (mm, N): a camera on a pole in a socket whose wall is S8 (socket axis
         x=-40, y=0, top at z=50); the camera sits 1.14 m above the socket top. A 3.5 N sideways
         sway at the camera = add_load(target="S8", force=[0,3.5,0], point=[-40,0,1190]): the
-        socket wall carries 3.5 N plus the ~4.0e3 N*mm lever moment, no hand-built couples.
+        socket wall carries 3.5 N plus the ~4.0e3 N*mm lever moment, no hand-built couples. That
+        spider is a BONDED (glued, press-fit) pole; a pole that slips into the socket only pushes
+        on the walls it touches, so for a slip fit use distribution="bearing" with the same point
+        (or run both and keep the design that is stiff under both: the spider design was ~30 %
+        softer under contact loads in a trial). Check "applied".moment_at_centroid in the reply.
         EXAMPLE pin: a clevis pin in bore S16 pulling 35.6 kN along +z =
         add_load(target="S16", force=[0,0,35600], distribution="bearing").
         Loads with the same `case` act together; compliance is summed over cases (use different
@@ -587,7 +626,11 @@ def create_server(session: Session | None = None) -> MCPServer:
         its id and label (L#) and what it resolved to; confirm it to the user by label. If the
         load cannot be applied (bearing on a surface that is not a hole, a moment on one node,
         ...) the reply has an "error": the load is stored but run refuses it, so fix it
-        (remove_load, add again) before running."""
+        (remove_load, add again) before running. With a moment, point or distribution the reply
+        has "applied": n_loaded (nodes that carry force: about half the bore for bearing),
+        loaded_bbox, the weighted centroid and moment_at_centroid (the total moment the part
+        gets there, the lever moment of `point` included: check it), and warnings (e.g. a
+        bearing force largely along the hole axis)."""
         sel = _target_or_selection(project_id, target, selection)
         stored = session.add_load(
             project_id,
@@ -610,6 +653,13 @@ def create_server(session: Session | None = None) -> MCPServer:
             "resolved": _resolved(project_id, stored.selection),
         }
         problem = _load_problem(project_id, stored)
+        if not problem:
+            try:
+                applied = session.load_applied(project_id, stored.id)
+            except (ValueError, LookupError):
+                applied = {}
+            if applied:
+                out["applied"] = _round(applied)
         if problem:
             out["error"] = (
                 f"{problem}. L{index + 1} is stored but run refuses it: remove_load it and add "
@@ -756,8 +806,9 @@ def create_server(session: Session | None = None) -> MCPServer:
     def voxel_stats(project_id: str) -> dict:
         """Voxelize the project (cached) and report: grid shape nx,ny,nz and voxel size h, n_active
         elements (free / passive solid / passive void), nodes, dofs, estimated memory (bytes),
-        est_sec_per_iter and est_total_s (a run of max_iter iterations plus set-up; runs usually
-        reach max_iter), plus warnings (non-watertight mesh, disconnected parts, keep_in/keep_out
+        est_sec_per_iter, est_total_s (max_iter iterations plus set-up: an upper bound) and
+        est_typical_s (a run that stops on the objective plateau, at about 70 % of max_iter, 85 %
+        with heaviside: quote this one as the expected time), plus warnings (non-watertight mesh, disconnected parts, keep_in/keep_out
         bodies B# that cover nothing, too many elements, loads/supports that resolve to nothing,
         symmetry planes the loads/supports/keep-ins do not respect, and notes on parameters such
         as the mma optimizer being forced by a stress_limit or where the overhang base plate is).
@@ -766,9 +817,14 @@ def create_server(session: Session | None = None) -> MCPServer:
         jobs on the machine slow it down proportionally. Halving elements_along_longest cuts the
         time about 6x (more on slender parts); call voxel_stats again after set_grid to read the
         new est_total_s. `boundaries` lists, per load and support, the number of grid nodes it
-        resolved to and their bbox: check these before running."""
+        resolved to and their bbox, and for loads with a moment, point or distribution also
+        moment / point / distribution, n_loaded and loaded_bbox (the nodes that carry force),
+        the weighted centroid and moment_at_centroid: check these before running."""
         stats = session.voxel_stats(project_id)
-        return _round({**_dump(stats), "boundaries": session.boundaries(project_id)})
+        params = session.get_project(project_id).params
+        typical = typical_total_seconds(params, stats.est_sec_per_iter)
+        out = {**_dump(stats), "est_typical_s": typical}
+        return _round({**out, "boundaries": session.boundaries(project_id)})
 
     @tool(SELECTION_HELP)
     def resolve_selection(project_id: str, selection: dict) -> dict:
@@ -782,9 +838,12 @@ def create_server(session: Session | None = None) -> MCPServer:
     async def run(project_id: str, max_iter: int | None = None, ctx: Context | None = None) -> dict:
         """Run the optimization and wait for it (minutes for large grids; progress notifications are
         sent per iteration). max_iter overrides params.max_iter for this run only (e.g. 4 for a quick
-        smoke test). Returns status (done | cancelled | error), outcome (converged | max_iter),
-        compliance first/last (should fall and flatten), volume (should sit at volfrac), change (largest
-        density change of the last iteration; converged when below tol), stress_max (max von Mises of
+        smoke test). Returns status (done | cancelled | error), outcome (converged | max_iter) and
+        message (how it stopped: max change below tol, or the objective plateau with the number of
+        cells still moving; "projection unfinished" when heaviside had no time to reach beta 64;
+        stress and symmetry notes), compliance first/last (should fall and flatten), volume
+        (should sit at volfrac), change (largest density change of the last iteration; below tol,
+        or above it after a plateau stop), stress_max (max von Mises of
         the last evaluated design, units of E) and constraint (the stress constraint value when a
         stress_limit is set: <= 0 satisfied, null otherwise; a run that ends with constraint > 0.01
         needs more iterations or a higher limit), wall seconds, and the history every 10th iteration
@@ -860,6 +919,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         trim: bool = False,
         overwrite: bool = False,
         fill_cavities: bool = False,
+        drop_debris: bool = True,
     ) -> dict:
         """Write the result as a binary STL (marching-cubes iso-surface of the density at
         threshold; smooth = Laplacian smoothing iterations, 0-10, more shrinks thin members).
@@ -871,14 +931,16 @@ def create_server(session: Session | None = None) -> MCPServer:
         path: ABSOLUTE (this server's working directory is not yours), ending in .stl; parent
         directories are created. An existing file is only replaced with overwrite=true (and only
         a regular .stl file). fill_cavities=true makes sealed internal voids solid before meshing
-        (no trapped resin/powder, no inner cavity shells). Returns path, byte size, triangle
+        (no trapped resin/powder, no inner cavity shells). drop_debris (default true) leaves out
+        separate specks under 8 voxels that touch no load, support or keep-in (reported as
+        debris_dropped). Returns path, byte size, triangle
         count, bodies (separate shells of the STL), cavity_shells, slivers_removed (degenerate
         shells dropped), filled_cavities, and "warnings": why a trim was skipped plus the solid
         checks at this threshold (separate bodies, floating keep-ins, loads/supports with nodes
         on no solid element, sealed cavities)."""
         out = _output_path(path, ".stl", overwrite)
         data, warnings, report = session.export_stl_report(
-            run_id, threshold, smooth, trim, fill_cavities
+            run_id, threshold, smooth, trim, fill_cavities, drop_debris
         )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
@@ -893,6 +955,8 @@ def create_server(session: Session | None = None) -> MCPServer:
             result["slivers_removed"] = report["slivers_removed"]
         if "filled_cavities" in report:
             result["filled_cavities"] = report["filled_cavities"]
+        if "debris_dropped" in report:
+            result["debris_dropped"] = report["debris_dropped"]
         warnings = [*warnings, *((report.get("checks") or {}).get("warnings") or [])]
         if report["bodies"] > 1:
             warnings.append(f"the STL has {report['bodies']} separate shells (bodies)")
@@ -906,12 +970,16 @@ def create_server(session: Session | None = None) -> MCPServer:
         smooth: int = 0,
         trim: bool = False,
         overwrite: bool = False,
+        fill_cavities: bool = False,
+        drop_debris: bool = True,
     ) -> dict:
         """Write everything into a directory: result.stl, result.png (iso), result.vti (ParaView
         density + passive mask + von Mises "stress" cell data), density.npz (numpy arrays, with a
         "stress" key) and run.json (project + run record; `topop run run.json` re-runs it
         headlessly). trim=true clips result.stl (and the png) to the design surface, see
-        export_stl. directory: ABSOLUTE (this server's working directory is not yours), created
+        export_stl; fill_cavities=true makes sealed internal voids solid in result.stl and the png
+        (as export_stl does; result.vti / density.npz keep the optimizer's field); drop_debris as
+        in export_stl. directory: ABSOLUTE (this server's working directory is not yours), created
         if missing; if any of those five files already exists nothing is written unless
         overwrite=true. Returns the written paths and, under "errors", any file that could not be
         made, under "warnings", why a trim was skipped and, under "checks", what the solid
@@ -921,7 +989,9 @@ def create_server(session: Session | None = None) -> MCPServer:
             raise ValueError(f"{out} exists and is not a directory")
         for name in OUTPUT_FILES:
             _output_path(str(out / name), Path(name).suffix, overwrite)
-        return session.write_outputs(run_id, out, threshold, smooth, trim)
+        return session.write_outputs(
+            run_id, out, threshold, smooth, trim, fill_cavities, drop_debris
+        )
 
     @tool()
     def result_stress_summary(run_id: str) -> dict:
@@ -933,9 +1003,12 @@ def create_server(session: Session | None = None) -> MCPServer:
         a stress_limit held and where the hot spot is, then look at that place with result_preview.
         `at_bc` = true when the max sits on an element touching a load or support node: that peak
         is set by the point-like boundary condition (a singularity), not by the design; quote
-        `max_excluding_bc` (with `location_excluding_bc`) against yield instead. With several load
-        cases, `case_compliance` and `case_stress_max` give the values per case, in the order of
-        `cases` (the project case numbers).
+        `max_excluding_bc` (with `location_excluding_bc`) against yield instead. `rho_at_max` is
+        the density at the max: when it is below 0.5 that cell is void in the exported part, so
+        quote `max_solid` / `location_solid` (solid cells only; `max_solid_excluding_bc` without
+        the boundary-condition cells). With several load cases, `case_compliance` and
+        `case_stress_max` give the values per case (boundary-condition peaks included), in the
+        order of `cases` (the project case numbers).
         The full field is in result.vti ("stress") and density.npz."""
         return session.stress_summary(run_id)
 
@@ -986,7 +1059,10 @@ def create_server(session: Session | None = None) -> MCPServer:
     @tool()
     def export_case(project_id: str, path: str, overwrite: bool = False) -> dict:
         """Save the project as a case file (JSON) that `topop run` and load_case read. Mesh files
-        are referenced by path relative to the case file when their source file is known.
+        are referenced by the path they were loaded from: relative to the case file when they lie
+        below its folder, absolute otherwise; meshes with no file of their own (bodies made by
+        add_zone or thicken_region) are copied into a topop_meshes/ folder next to the case file
+        (export_files does the same next to run.json), so the folder works on another machine.
         path: ABSOLUTE (this server's working directory is not yours), ending in .json; an
         existing file is only replaced with overwrite=true (and only a regular .json file)."""
         out = _output_path(path, ".json", overwrite)
@@ -994,8 +1070,8 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def load_case(path: str) -> dict:
-        """Load a case file (a ProjectIn JSON, or a run.json) as a new project. Mesh `path`s are
-        relative to the case file and are uploaded; selection shorthands are accepted. Returns the
+        """Load a case file (a ProjectIn JSON, or a run.json) as a new project. Mesh `path`s
+        (absolute, or relative to the case file) are uploaded; selection shorthands are accepted. Returns the
         project summary."""
         return _brief(session.load_case(path))
 
@@ -1076,11 +1152,16 @@ def create_server(session: Session | None = None) -> MCPServer:
         facet_id, kind plane|cylinder|sphere|other, area, centroid, bbox, normal (planes), axis +
         radius (cylinders: holes, bosses, fillets), n_triangles; all in WORLD coordinates. bodies:
         B1 design + reference bodies with role keep_in|keep_out and ref_id. loads: L#, id, force,
-        direction, magnitude, case, targets (S# it acts on), n_nodes and anchor (centroid of the
-        resolved grid nodes). supports: F#, id, fix, targets, normal, n_nodes, anchor. regions
-        (latest finished run, or run_id): R#, kind member|node|blob, length, thickness_mean,
-        thickness_min (world units), volume, centroid, neighbors (touching R#); polylines=true adds
-        each member's centre line."""
+        direction, magnitude, case, targets (S# it acts on), moment / point / distribution when
+        set, n_nodes, bbox, anchors (one grid node per connected patch of resolved nodes, nearest
+        its centroid, so always on the part) and anchor (the largest patch's). supports: F#, id,
+        fix, targets, normal, n_nodes, bbox, anchors, anchor. regions (latest finished run, or
+        run_id): R#, kind member|plate|node|blob, length, thickness_mean, thickness_p10 (10th
+        percentile: a robust minimum), thickness_min (world units), volume, centroid, n_voxels,
+        neighbors (touching R#); plates also width and normal (outward), their thickness is the
+        wall thickness and length x width their size. Keep-in cells are not in any region (they
+        are their B#); mirror twins of a symmetric run report the same numbers. polylines=true
+        adds each region's centre line (a plate's outline)."""
         regions = kind in (None, "regions")
         model = session.entities(project_id, run_id, regions=regions)
         return model.to_json(kind, polylines=polylines)
@@ -1090,7 +1171,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Details of one or more entities by label ("S3", "R2", "L1", "S3,S5-S7"): the
         list_entities row plus, for surfaces, the selection JSON a load/support on it stores and
         its triangle ids (first 500); for loads/supports, their stored selection; for regions, the
-        full centre line and the volume share of the result."""
+        full centre line (a plate's closed outline) and the volume share of the result."""
         model = session.entities(project_id, run_id)
         rows = model.lookup(label)
         project = session.get_project(project_id)

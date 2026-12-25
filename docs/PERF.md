@@ -471,8 +471,10 @@ with `slender` = longest side / sqrt(middle x shortest side) of the active bound
 (`extent`; None = the table's box): a beam-like measure, so a plate with two long sides is not
 charged like a beam (longest / shortest made a 100x100x4 plate 3.5x too slow), and the band
 term only below `BAND_MAX_DOFS` (solver.py's own cost model, so the estimate follows the
-solver's choice). `estimate_total_seconds` = per iteration x (max_iter + 2): runs almost
-always reach max_iter. `voxel_stats` (`build.project_voxel_stats`) and the run's stats fill
+solver's choice). `estimate_total_seconds` = per iteration x (max_iter + 2): an upper bound.
+The customers' runs almost always reached max_iter; with the objective-plateau stop (v0.4) many
+converge earlier (bike mount at its coarse grid: iteration 63 of 100), and Heaviside runs finish
+the projection by ~70 % of max_iter. `voxel_stats` (`build.project_voxel_stats`) and the run's stats fill
 `est_sec_per_iter` and `est_total_s` from the project's load cases and params. Both assume an
 otherwise idle machine; other jobs slow a run down about in proportion to the load average.
 

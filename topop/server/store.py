@@ -32,6 +32,7 @@ from topop.server.build import (
     BuiltProblem,
     build_domain_from_project,
     domain_key,
+    load_force_magnitudes,
     load_project_meshes,
 )
 from topop.server.schemas import MeshInfo, Project, ProjectIn, RunExport, RunInfo
@@ -113,6 +114,8 @@ class RunRecord:
     # (load nodes, support nodes) in project order, kept when `built` is released so exports
     # and stress summaries need not resolve the selections again
     bc_nodes: tuple[list[np.ndarray], list[np.ndarray]] | None = None
+    # |force| per node of each load (`build.load_force_magnitudes`), kept with bc_nodes
+    load_forces: list[np.ndarray | None] | None = None
 
     @property
     def finished(self) -> bool:
@@ -508,6 +511,7 @@ class Store:
                     [ld.nodes for ld in problem.loads],
                     [sp.nodes for sp in problem.supports],
                 )
+                rec.load_forces = [load_force_magnitudes(ld, problem.grid) for ld in problem.loads]
             rec.built = rec.rho = rec.stress = rec.latest_frame = None
         return None
 

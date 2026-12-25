@@ -88,6 +88,18 @@ def symmetrize_passive(
     return out, added
 
 
+def mirror_orbit(mask: np.ndarray, planes: Sequence[Plane]) -> np.ndarray:
+    """bool: `mask` plus its mirror images about every plane, repeated until nothing changes."""
+    out = np.array(mask, dtype=bool, copy=True)
+    for _ in range(4 * max(1, len(planes))):
+        before = int(out.sum())
+        for pl in planes:
+            out |= mirror_cells(out, pl)
+        if int(out.sum()) == before:
+            break
+    return out
+
+
 def domain_unmatched(active: np.ndarray, plane: Plane) -> float:
     """Fraction of active cells whose mirror is not active (or off the grid)."""
     active = np.asarray(active, dtype=bool)

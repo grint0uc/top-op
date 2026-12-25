@@ -43,6 +43,15 @@ export interface LoadRow {
   /** one point per connected patch of resolved nodes (anchor = the first, largest) */
   anchors?: Vec3[];
   bbox?: BBox | null;
+  /** total moment (absent: none); with `point`, force and moment act there (a remote load) */
+  moment?: Vec3;
+  point?: Vec3;
+  /** absent: uniform */
+  distribution?: 'area' | 'bearing';
+  /** nodes that carry force (fewer than n_nodes for a bearing load); weighted centroid; the moment the part gets there */
+  n_loaded?: number;
+  centroid?: Vec3;
+  moment_at_centroid?: Vec3;
 }
 
 export interface SupportRow {

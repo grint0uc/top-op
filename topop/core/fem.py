@@ -621,8 +621,9 @@ def _cg_ratio(aspect: float, volfrac: float, n: float = 30_000.0) -> float:
 
 
 def estimate_total_seconds(nel_active: int, n_iter: int, n_cases: int = 1, **kw) -> float:
-    """Expected wall time of a run of `n_iter` iterations (runs rarely stop before max_iter):
-    `estimate_seconds_per_iter` per iteration plus the first iteration's set-up."""
+    """Expected wall time of a run of `n_iter` iterations (an upper bound for a run that may
+    converge earlier): `estimate_seconds_per_iter` per iteration plus the first iteration's
+    set-up."""
     per = estimate_seconds_per_iter(nel_active, n_cases, **kw)
     return per * (max(0, int(n_iter)) + _SETUP_ITERS)
 

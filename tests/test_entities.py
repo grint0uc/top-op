@@ -353,6 +353,20 @@ def test_item_ids_and_remove_by_label(tmp_path, examples_dir):
     assert not out["project"].loads and not out["project"].supports
 
 
+def test_removed_load_ids_are_never_handed_out_again(tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")
+    _setup_cantilever(session, pid)  # load1
+    spec = session.get_project(pid).loads[0].model_copy(update={"id": ""})
+    assert session.add_load(pid, spec).id == "load2"
+    session.remove_labels(pid, "L1")  # load1
+    third = session.add_load(pid, spec)
+    assert third.id == "load3"  # not load1 again: L1 is load2 now, L2 load3
+    assert [ld.id for ld in session.get_project(pid).loads] == ["load2", "load3"]
+    session.remove_load(pid, "load3")
+    assert Session(tmp_path).add_load(pid, spec).id == "load4"  # kept across sessions
+
+
 # ---- selection ----------------------------------------------------------------------------------
 
 

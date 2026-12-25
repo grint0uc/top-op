@@ -142,6 +142,9 @@ def test_full_workflow(examples_dir, tmp_path):
         stats = await agent("voxel_stats", project_id=pid)
         assert (stats["nx"], stats["ny"], stats["nz"]) == (18, 8, 8) and stats["h"] == 3.75
         assert stats["n_active"] == 576 and stats["warnings"] == []
+        # max_iter 50 is the upper bound; a plateau stop comes at about 70 % of it
+        assert stats["est_typical_s"] == pytest.approx(stats["est_sec_per_iter"] * 37, rel=1e-4)
+        assert stats["est_typical_s"] < stats["est_total_s"]
         assert [b["n_nodes"] for b in stats["boundaries"]["loads"]] == [28]
         assert [b["n_nodes"] for b in stats["boundaries"]["supports"]] == [49]
 

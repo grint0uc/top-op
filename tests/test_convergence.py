@@ -35,6 +35,28 @@ def test_flat_objective_stops_as_converged_before_max_iter():
     assert res.history[-1].compliance == pytest.approx(full.history[-1].compliance, rel=1e-2)
 
 
+def _window(c) -> list:
+    return [opt.IterationInfo(i + 1, float(v), 0.3, 0.1, 0.0) for i, v in enumerate(c)]
+
+
+def test_plateau_needs_no_downward_trend():
+    # a steady 0.01 %/it decline spreads 0.09 % over the window, under PLATEAU_RTOL, yet 20 more
+    # iterations gain 0.2 %: not settled (bike-mount trial: "converged" at change 0.2)
+    falling = 1.0 - 1e-4 * np.arange(opt.PLATEAU_ITERS)
+    assert (falling.max() - falling.min()) / falling[-1] < opt.PLATEAU_RTOL
+    assert not opt._plateau(_window(falling))
+    noisy = 1.0 + 4e-4 * (-1.0) ** np.arange(opt.PLATEAU_ITERS)  # flip-flop, no trend
+    assert opt._plateau(_window(noisy))
+    assert opt._plateau(_window(1.0 - 2e-6 * np.arange(opt.PLATEAU_ITERS)))  # a creep
+
+
+def test_plateau_message_tells_flip_flop_from_drift():
+    p = cantilever(20, 8, 4)
+    res = optimize(p, dataclasses.replace(cantilever_params(), max_iter=200, tol=1e-6))
+    assert res.status == "converged" and "no downward trend" in res.message
+    assert "flip-flop between two values" in res.message and " drift)" in res.message
+
+
 def test_plateau_waits_for_the_final_penalization():
     p = cantilever(24, 8, 2)
     params = dataclasses.replace(cantilever_params(), max_iter=150, tol=1e-6, continuation=True)
@@ -44,12 +66,61 @@ def test_plateau_waits_for_the_final_penalization():
     assert len(res.history) >= opt.CONTINUATION_ITERS + opt.PLATEAU_ITERS
 
 
-def test_plateau_waits_for_the_final_projection():
-    # beta = 64 needs six doublings of >= 20 iterations: none of these 100 iterations is settled
-    p = cantilever(16, 6, 2)
+def test_beta_doublings_fit_into_max_iter():
+    doublings = int(np.log2(opt.BETA_MAX))
+    for max_iter in (100, 150, 250, 400):
+        early, late = opt.beta_intervals(max_iter)
+        assert early <= late and doublings * late + 1 <= opt.BETA_FINISH * max_iter + 1
+    assert opt.beta_intervals(1000) == opt.BETA_EVERY  # long runs keep the full schedule
+    assert opt.beta_intervals(20) == (opt.BETA_EVERY_MIN, opt.BETA_EVERY_MIN)
+
+
+def _betas(monkeypatch) -> list[float]:
+    betas: list[float] = []
+    orig = opt.SimpModel.evaluate
+
+    def spy(self, *a, **k):
+        betas.append(self.beta)
+        return orig(self, *a, **k)
+
+    monkeypatch.setattr(opt.SimpModel, "evaluate", spy)
+    return betas
+
+
+def test_plateau_waits_for_the_final_projection(monkeypatch):
+    # with heaviside on and the default max_iter=100 the projection finishes (beta = 64) by
+    # ~70 % of the run, so a stop rule can fire; the plateau window lies entirely at beta = 64
+    betas = _betas(monkeypatch)
+    p = cantilever(20, 8, 4)
     params = dataclasses.replace(cantilever_params(), max_iter=100, tol=1e-6, heaviside=True)
     res = optimize(p, params)
-    assert res.status == "max_iter"
+    assert res.status == "converged" and "objective plateau" in res.message, res.message
+    first = betas.index(opt.BETA_MAX) + 1  # first iteration at the final projection
+    assert first <= opt.BETA_FINISH * params.max_iter + 1
+    assert len(res.history) >= first + opt.PLATEAU_ITERS - 1
+
+
+def test_short_run_says_the_projection_is_unfinished(monkeypatch):
+    betas = _betas(monkeypatch)
+    p = cantilever(16, 6, 2)
+    params = dataclasses.replace(cantilever_params(), max_iter=30, heaviside=True)
+    res = optimize(p, params)
+    assert res.status == "max_iter" and betas[-1] < opt.BETA_MAX
+    assert f"projection unfinished (beta={betas[-1]:g} of 64)" in res.message
+    plain = optimize(p, dataclasses.replace(params, heaviside=False))
+    assert "projection" not in plain.message
+
+
+def test_mma_projection_run_survives_the_fitted_beta_doublings():
+    # MMA's move shrinks with beta like OC's: at the full move the doublings to beta 16-64 within
+    # 100 iterations threw the design around until the stiffness matrix was singular
+    p = cantilever(16, 6, 2)
+    params = dataclasses.replace(cantilever_params(), max_iter=100, optimizer="mma", heaviside=True)
+    res = optimize(p, params)
+    c = np.array([h.compliance for h in res.history])
+    assert len(c) == 100 and np.isfinite(c).all()
+    assert "projection unfinished" not in res.message
+    assert c[-1] < 0.15 * c[0] and abs(res.history[-1].volume - 0.3) < 5e-3
 
 
 # ---- OC move damping --------------------------------------------------------------------------

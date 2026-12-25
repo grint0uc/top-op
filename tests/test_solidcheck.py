@@ -23,6 +23,7 @@ from topop.core.solidcheck import (
     fill_cavities,
     node_elements,
     solid_report,
+    unsupported_cells,
 )
 from topop.mcp_server import create_server, summarize_run
 from topop.server.build import build_problem
@@ -93,6 +94,7 @@ def test_solid_report_bodies_cavities_and_bare_loads(bar):
     assert "L3: 25 of 50 nodes touch no solid element" in text
     assert "1 sealed cavity, volume 96" in text and "fill_cavities" in text
     assert "1 separate body besides the main one" in text
+    assert "add a load/support to floating keep-ins" in text
     json.dumps(r)  # stored in RunInfo.checks: plain JSON
 
 
@@ -114,6 +116,7 @@ def test_solid_report_main_body_is_the_supported_one_and_keep_in_is_lazy(bar):
     assert r["cavities"]["count"] == 0
     assert any("L2 acts on a separate body" in w for w in r["warnings"])
     assert any("1 of them touches no support" in w for w in r["warnings"])
+    assert not any("keep-in" in w for w in r["warnings"])  # no body holds passive solid
 
 
 def test_solid_report_flags_edge_only_joins():
@@ -215,12 +218,17 @@ def test_session_run_stores_checks_and_summary_warns(examples_dir: Path, tmp_pat
     assert checks["other_bodies"][0]["loads"] == ["L1"]
     text = "\n".join(checks["warnings"])
     assert "keep-in B2 is a separate body" in text and "L1 acts on a separate body" in text
+    assert "it carries L1: this load has no path to a support" in text
     assert "1 sealed cavity" in text
     # persisted with the run: a fresh session (restart) reads it back
     again = Session(tmp_path / "d").get_run(rid)
     assert again.checks == checks
     summary = summarize_run(s, again)
     assert summary["checks"]["n_bodies"] == 2 and summary["checks"]["cavities"] == 1
+    # another process (get_run after a reconnect) still learns how the run ended
+    other = summarize_run(Session(tmp_path / "d"), again)
+    assert other["outcome"] == "max_iter" and other["message"] == "crafted"
+    assert other["wall_s"] >= 0
     assert any("keep-in B2 is a separate body" in w for w in summary["warnings"])
 
 
@@ -252,7 +260,11 @@ def test_export_stl_fill_cavities_and_shell_report(examples_dir: Path, tmp_path:
     s.add_zone(pid, "box", [55, 10, 10], [6, 6, 6], mode="keep_in")
     rid, _ = _crafted_run(s, pid, _broken_rho)
     data, warnings, rep = s.export_stl_report(rid)
-    assert warnings == [] and rep["bodies"] == 2 and rep["cavity_shells"] == 1
+    # the voxel skin sticks out of the 60 x 20 x 20 beam (h = 3.75 does not divide 20)
+    (outside,) = warnings
+    assert "reaches 1.25 outside the design mesh" in outside and "trim=true" in outside
+    assert s.export_stl_report(rid, trim=True)[1] == []
+    assert rep["bodies"] == 2 and rep["cavity_shells"] == 1
     assert rep["checks"]["cavities"]["count"] == 1
     data2, _, rep2 = s.export_stl_report(rid, fill_cavities=True)
     assert rep2["filled_cavities"]["count"] == 1 and rep2["filled_cavities"]["volume"] > 0
@@ -262,7 +274,7 @@ def test_export_stl_fill_cavities_and_shell_report(examples_dir: Path, tmp_path:
     fresh = Session(tmp_path / "d")
     assert fresh.export_stl_report(rid)[2]["checks"]["boundaries"] == rep["checks"]["boundaries"]
     files = s.write_outputs(rid, tmp_path / "out")
-    assert any("sealed cavity" in w for w in files["checks"]) and files["warnings"] == []
+    assert any("sealed cavity" in w for w in files["checks"]) and files["warnings"] == [outside]
 
 
 def test_mcp_export_stl_reports_bodies_and_fills(examples_dir: Path, tmp_path: Path, monkeypatch):
@@ -283,9 +295,19 @@ def test_mcp_export_stl_reports_bodies_and_fills(examples_dir: Path, tmp_path: P
                 )
                 assert not res.is_error, res.content[0].text
                 out.append(json.loads(res.content[0].text))
+            res = await client.call_tool(
+                "export_files",
+                {"run_id": rid, "directory": str(tmp_path / "bundle"), "fill_cavities": True},
+            )
+            assert not res.is_error, res.content[0].text
+            out.append(json.loads(res.content[0].text))
             return out
 
-    plain, filled = anyio.run(main)
+    plain, filled, bundle = anyio.run(main)
+    assert bundle["filled_cavities"]["count"] == 1
+    assert not any("sealed" in w for w in bundle.get("checks", []))
+    shells = mesh_bodies(trimesh.load(tmp_path / "bundle" / "result.stl"), 1.0)[1]
+    assert shells["cavity_shells"] == 0
     assert plain["bodies"] == 2 and plain["cavity_shells"] == 1
     assert any("keep-in B2" in w for w in plain["warnings"])
     assert any("separate shells" in w for w in plain["warnings"])
@@ -318,6 +340,7 @@ def test_stress_summary_flags_bc_singularity_and_per_case(examples_dir: Path, tm
     where = np.asarray(built.grid.origin) + built.grid.h * (np.array([8, 3, 3]) + 0.5)
     assert np.allclose(out["location_excluding_bc"], where)
     assert out["case_compliance"] == [1.0, 2.0] and "case_stress_max" not in out
+    assert out["rho_at_max"] == 1.0 and out["max_solid"] == 50.0
     # after a restart the boundary conditions are resolved again
     again = Session(tmp_path / "d").stress_summary(rid)
     assert again["at_bc"] is True and again["max_excluding_bc"] == 7.0
@@ -482,3 +505,152 @@ def test_per_case_values_name_their_project_cases(examples_dir: Path, tmp_path: 
     )
     assert s.stress_summary(rid)["cases"] == [0, 3]
     assert summarize_run(s, s.get_run(rid))["cases"] == [0, 3]
+
+
+# ---- weighted loads (bearing): nodes that carry no force are not load nodes -------------------
+
+
+def test_solid_report_ignores_load_nodes_without_force(bar):
+    g, rho, active, passive, loads, supports = bar
+    l3 = loads["L3"]
+    on_part = np.unravel_index(l3, g.node_shape)[0] == 12
+    zero_off = {"L3": np.where(on_part, 1.0, 0.0)}  # the thin-air half carries nothing
+    r = solid_report(rho, active, passive, g, loads, supports, load_forces_by_label=zero_off)
+    b = r["boundaries"]["L3"]
+    assert b["n_nodes"] == 25 and b["n_selected"] == 50 and b["off_solid"] == 0
+    assert not any(w.startswith("L3:") for w in r["warnings"])
+    small = {"L3": np.where(on_part, 1.0, 0.01)}  # 25 x 0.01 of 25.25 on thin air
+    r = solid_report(rho, active, passive, g, loads, supports, load_forces_by_label=small)
+    assert r["boundaries"]["L3"]["off_solid_force"] == pytest.approx(0.25 / 25.25)
+    assert any(
+        "L3: 25 of 50 loaded nodes (0.99 % of the force) touch no" in w for w in r["warnings"]
+    )
+
+
+def test_bearing_run_checks_count_only_the_loaded_half(tmp_path: Path):
+    tube = trimesh.creation.annulus(r_min=5.0, r_max=10.0, height=10.0, sections=64)
+    path = tmp_path / "tube.stl"
+    tube.export(path)
+    s = Session(tmp_path / "d")
+    mesh = s.load_mesh(path)
+    body = {
+        "name": "t",
+        "design_mesh": {"mesh_id": mesh.id},
+        "grid": {"elements_along_longest": 20},
+    }
+    pid = s.create_project(ProjectIn.model_validate(body)).id
+    base = {"kind": "plane", "point": [0, 0, -5], "normal": [0, 0, 1]}
+    s.add_support(pid, SupportSpec(id="", selection=parse_selection(base)))
+    t = [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1]  # local Y -> world Z
+    bore = {"kind": "cylinder", "transform": t, "size": [6.5, 12.0, 1.0]}
+    spec = LoadSpec(id="", selection=parse_selection(bore), force=[100.0, 0, 0])
+    s.add_load(pid, spec.model_copy(update={"distribution": "bearing"}))
+
+    def stress_of(built):
+        st = np.where(built.active, 1.0, 0.0)
+        c = np.asarray(built.grid.origin) + built.grid.h * (np.indices(st.shape).T + 0.5)
+        far = (c.T[0] < -5) & (np.abs(c.T[2]) < 2)  # the unloaded bore wall, off the base
+        return np.where(far & built.active, 9.0, st)
+
+    # material only on the +x half: the half the pin pushes into
+    rid, _ = _crafted_run(s, pid, lambda c, b: np.where(c[..., 0] > -1.0, 1.0, 0.0), stress_of)
+    checks = s.get_run(rid).checks
+    row = checks["boundaries"]["L1"]
+    assert row["n_selected"] > row["n_nodes"] > 0 and row["off_solid"] == 0
+    assert not any(w.startswith("L1:") for w in checks["warnings"])
+    # the same after a restart (selections resolved again)
+    fresh = Session(tmp_path / "d")
+    assert fresh.export_stl_report(rid)[2]["checks"]["boundaries"]["L1"] == row
+    # the unloaded wall is not a boundary-condition singularity
+    out = fresh.stress_summary(rid)
+    assert out["max"] == 9.0 and out["at_bc"] is False
+
+
+def test_symmetric_run_names_the_mirrored_keep_in_by_its_body(examples_dir: Path, tmp_path: Path):
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir, symmetry=[{"axis": "y", "position": None}])
+    s.add_zone(pid, "box", [30, 4, 10], [4, 4, 4], mode="keep_in")  # one side of y = 10 only
+
+    def rho_of(centers, built):  # the beam stops at x = 20; the pad and its image float
+        return np.where((centers[..., 0] < 20) | (built.passive == 1), 1.0, 0.0)
+
+    rid, _ = _crafted_run(s, pid, rho_of)
+    checks = s.get_run(rid).checks
+    named = sorted(k for b in checks["other_bodies"] for k in b.get("keep_in", []))
+    assert named == ["B2", "B2 (mirror image)"]
+    text = "\n".join(checks["warnings"])
+    assert "keep-in B2 (mirror image) is a separate body" in text
+    assert "a keep-in (passive solid) body" not in text
+
+
+def test_stress_summary_names_a_max_in_grey_material(examples_dir: Path, tmp_path: Path):
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir)
+
+    def rho_of(centers, built):
+        rho = np.ones(built.grid.shape)
+        rho[10, 3, 3] = 0.2  # grey: void in the exported part
+        return rho
+
+    def stress_of(built):
+        st = np.where(built.active, 1.0, 0.0)
+        st[10, 3, 3], st[8, 3, 3] = 30.0, 7.0
+        return st
+
+    rid, _ = _crafted_run(s, pid, rho_of, stress_of)
+    out = s.stress_summary(rid)
+    assert out["max"] == 30.0 and out["rho_at_max"] == pytest.approx(0.2)
+    assert out["max_solid"] == 7.0 and out["cell_solid"] == [8, 3, 3]
+    assert out["max_solid_excluding_bc"] == 7.0
+
+
+def test_unsupported_cells_follow_the_45_degree_rule():
+    solid = np.zeros((5, 5, 4), bool)
+    solid[:, :, 0] = True  # base plate
+    solid[2, 2, 1] = True  # on the plate
+    solid[1:4, 2, 2] = True  # a shelf: only its middle has the cell below
+    act = np.ones_like(solid)
+    bad = unsupported_cells(solid, act, "+z")
+    assert np.argwhere(bad).tolist() == []  # the shelf ends have a face neighbour below
+    solid[0, 0, 3] = True  # nothing below it, nor beside that
+    assert np.argwhere(unsupported_cells(solid, act, "+z")).tolist() == [[0, 0, 3]]
+    # printed downward (-z): the top layer is the base plate; of the old plate only the cell
+    # under (2, 2, 1) and its 4 neighbours hang on something
+    assert unsupported_cells(solid, act, "-z")[:, :, 0].sum() == 25 - 5
+
+
+def test_overhanging_keep_in_is_named_before_and_after_the_run(examples_dir: Path, tmp_path: Path):
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir, overhang="+z")
+    s.add_zone(pid, "box", [30, 10, 18], [8, 8, 4], mode="keep_in")  # under the top face: B2
+    s.add_zone(pid, "box", [30, 26, 12], [8, 8, 4], mode="keep_in")  # off the side, over air: B3
+    stats = s.voxel_stats(pid)
+    pre = [w for w in stats.warnings if w.startswith("overhang +z: keep-in")]
+    assert len(pre) == 1 and "B3" in pre[0] and "B2" not in pre[0], stats.warnings
+
+    def rho_of(centers, built):  # a support column at the clamp; both keep-ins float in void
+        return np.where((centers[..., 0] < 10) | (built.passive == 1), 1.0, 0.0)
+
+    rid, _ = _crafted_run(s, pid, rho_of)
+    checks = s.get_run(rid).checks
+    assert set(checks["overhang"]["by_body"]) == {"B2", "B3"}
+    assert any(w.startswith("overhang +z: keep-in B2 (") for w in checks["warnings"])
+
+
+def test_export_drops_debris_that_carries_nothing(examples_dir: Path, tmp_path: Path):
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir)
+
+    def rho_of(centers, built):
+        rho = np.ones(built.grid.shape)
+        x, y, z = (centers[..., i] for i in range(3))
+        rho[(x > 20) & (x < 40) & (z > 12)] = 0.0  # a notch
+        rho[(abs(x - 30) < 2) & (abs(y - 10) < 2) & (abs(z - 18) < 2)] = 1.0  # a speck in it
+        return rho
+
+    rid, _ = _crafted_run(s, pid, rho_of)
+    _, _, plain = s.export_stl_report(rid)
+    assert plain["bodies"] == 2
+    _, _, clean = s.export_stl_report(rid, drop_debris=True)
+    assert clean["bodies"] == 1 and clean["debris_dropped"]["count"] == 1
+    assert clean["checks"]["n_bodies"] == 1

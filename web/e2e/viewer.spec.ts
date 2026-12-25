@@ -128,6 +128,22 @@ test('a selection made by the AI (show_model select=...) shows up', async ({ pag
   await expect(page.locator('#chips .chip')).toHaveText(['S3×', 'L1×'], { timeout: 10_000 });
 });
 
+test('an explicit ?run= stays on that run; only a run started later takes over', async ({ page, request }) => {
+  const p = await openExample(request, 'cantilever');
+  const older = await startSmallRun(request, p, 6);
+  await waitRunDone(request, older);
+  const newer = await startSmallRun(request, p, 2);
+  await waitRunDone(request, newer);
+  await page.goto(`/viewer?project=${p.id}&run=${older}`);
+  await waitReady(page);
+  await page.waitForTimeout(6000); // two watch ticks (2.5 s each)
+  expect(await page.evaluate(() => window.__topopViewer!.state?.run_id)).toBe(older);
+  expect(page.url()).toContain(`run=${older}`);
+  const next = await startSmallRun(request, p, 2);
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.state?.run_id), { timeout: 60_000 }).toBe(next);
+  await expect.poll(() => page.url()).toContain(`run=${next}`);
+});
+
 test('live run: density preview while it runs, then the result with R# regions and a density slider', async ({ page, request }) => {
   const p = await openExample(request, 'cantilever');
   const run = await startSmallRun(request, p, 40);

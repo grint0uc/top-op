@@ -429,6 +429,17 @@ def test_mcp_add_load_takes_moment_point_and_distribution(
             assert out["load"]["moment"] == [0, 0, 2]
             assert out["load"]["distribution"] == "area"
             assert "error" not in out
+            # the moment the part gets at the centroid, the lever of `point` included
+            app = out["applied"]
+            c = np.asarray(app["centroid"])
+            want = np.array([0, 0, 2.0]) + np.cross(np.array([100, 10, 10.0]) - c, [0, 0, -1.0])
+            assert np.allclose(app["moment_at_centroid"], want, rtol=1e-5)
+            assert app["n_loaded"] == out["resolved"]["count"]
+            stats = await agent("voxel_stats", project_id=pid)
+            (bl,) = stats["boundaries"]["loads"]
+            assert bl["point"] == [100, 10, 10] and bl["moment"] == [0, 0, 2]
+            assert bl["distribution"] == "area"
+            assert np.allclose(bl["moment_at_centroid"], want, rtol=1e-5)
             ents = await agent("list_entities", project_id=pid)
             bad = await agent(
                 "add_load",
@@ -448,5 +459,80 @@ def test_mcp_add_load_takes_moment_point_and_distribution(
     (row,) = ents["loads"]
     assert row["moment"] == [0, 0, 2] and row["point"] == [100, 10, 10]
     line = entity_line(row)
-    assert line.startswith("L1 force (0, 0, -1) moment (0, 0, 2) acting at (100, 10, 10) on ")
+    assert line.startswith("L1 force (0, 0, -1) moment (0, 0, 2) acting at (100, 10, 10) = ")
+    assert "moment_at_centroid" in row and " + moment (" in line
     assert ", area distribution (case 0" in line
+
+
+def test_bearing_load_rows_show_the_loaded_half(tube_path: str, tmp_path: Path):
+    from topop.agent import Session
+    from topop.entities import build_entities, entity_line
+
+    s = Session(tmp_path / "d")
+    bore = FacetSelection(mesh_id=tube_path, facet_ids=[_bore_facet(tube_path)])
+    spec = LoadSpec(id="a", selection=bore, force=[100.0, 0, 0], distribution="bearing")
+    project = _tube_project(tube_path, spec)
+    project.loads.append(spec.model_copy(update={"id": "b", "force": [-100.0, 0, 0]}))
+    pid = s.create_project(project).id
+    model = build_entities(s.store, pid)
+    plus, minus = model.loads
+    for row, sign in ((plus, 1), (minus, -1)):
+        assert 0 < row["n_loaded"] < row["n_nodes"]
+        # drawn on the wall the pin pushes into, not on the far side of the bore
+        assert all(sign * a[0] > 2.0 for a in row["anchors"]), row["anchors"]
+        assert sign * row["loaded_bbox"][0 if sign > 0 else 1][0] > -1.0
+        assert f"{row['n_loaded']} of {row['n_nodes']} nodes loaded" in entity_line(row)
+    rows = s.boundaries(pid)["loads"]
+    assert rows[0]["distribution"] == "bearing" and rows[0]["n_loaded"] == plus["n_loaded"]
+
+
+def test_bearing_force_along_the_axis_is_flagged(tube_path: str, tmp_path: Path):
+    from topop.agent import Session
+
+    s = Session(tmp_path / "d")
+    bore = FacetSelection(mesh_id=tube_path, facet_ids=[_bore_facet(tube_path)])
+    spec = LoadSpec(id="pin", selection=bore, force=[1.5, 0, -5.0], distribution="bearing")
+    pid = s.create_project(_tube_project(tube_path, spec)).id
+    ld = s.get_project(pid).loads[0]
+    applied = s.load_applied(pid, ld.id)
+    assert applied["axial_share"] == pytest.approx(5.0 / np.hypot(1.5, 5.0), rel=1e-3)
+    (w,) = applied["warnings"]
+    assert w.startswith("L1: 96 % of the force is along the hole axis") and "split it" in w
+    assert any("along the hole axis" in x for x in s.voxel_stats(pid).warnings)
+    radial = spec.model_copy(update={"force": [5.0, 0, -1.0]})
+    pid2 = s.create_project(_tube_project(tube_path, radial)).id
+    assert "warnings" not in s.load_applied(pid2, "pin")
+
+
+def test_a_moment_on_a_bore_reports_the_share_carried_by_axial_shear(tube_path: str, tmp_path):
+    from topop.agent import Session
+
+    s = Session(tmp_path / "d")
+    bore = FacetSelection(mesh_id=tube_path, facet_ids=[_bore_facet(tube_path)])
+    tilt = LoadSpec(id="m", selection=bore, force=[0, 0, 0], moment=[1000.0, 0, 0])
+    pid = s.create_project(_tube_project(tube_path, tilt)).id
+    applied = s.load_applied(pid, "m")
+    assert 0.3 < applied["moment_axial_share"] < 0.9
+    assert any("of the moment is carried by shear along the bore" in w for w in applied["warnings"])
+    assert any("carried by shear along the bore" in w for w in s.voxel_stats(pid).warnings)
+    twist = tilt.model_copy(update={"moment": [0, 0, 1000.0]})  # about the axis: no axial shear
+    pid2 = s.create_project(_tube_project(tube_path, twist)).id
+    assert s.load_applied(pid2, "m")["moment_axial_share"] == pytest.approx(0.0, abs=1e-9)
+    assert "warnings" not in s.load_applied(pid2, "m")
+
+
+def test_bearing_without_a_point_acts_on_the_hole_axis(tube_path: str):
+    # the loaded half-bore's voxel asymmetry moved the resultant off the pin: a spurious moment
+    bore = FacetSelection(mesh_id=tube_path, facet_ids=[_bore_facet(tube_path)])
+    F = [70.0, 40.0, 0.0]  # not along a grid axis
+    spec = LoadSpec(id="pin", selection=bore, force=F, distribution="bearing")
+    built = _built(_tube_project(tube_path, spec))
+    ld = built.problem.loads[0]
+    assert ld.point is not None and np.allclose(ld.point[:2], [0.0, 0.0], atol=1e-6)
+    xyz = loads.node_xyz(built.grid, ld.nodes)
+    f = loads.load_nodal_forces(ld, xyz)
+    assert np.allclose(f.sum(0), F)
+    m = _moment_about(xyz, f, np.asarray(ld.point))
+    assert np.allclose(m, 0.0, atol=1e-9 * 80 * 10)
+    explicit = _built(_tube_project(tube_path, spec.model_copy(update={"point": list(ld.point)})))
+    assert np.allclose(loads.load_nodal_forces(explicit.problem.loads[0], xyz), f)

@@ -517,8 +517,10 @@ export class Scene3D {
     const coneR = r * 3.2;
     const group = new THREE.Group();
     const mat = new THREE.MeshBasicMaterial({ color: this.pal.load }); // flat, unlit: reads as a CAD glyph
-    // one arrow per patch of the load's nodes (a load on two bolt holes gets two); the tag on the first
-    points.forEach((anchor, i) => {
+    const moment = l.moment && Math.hypot(...l.moment) > 0 ? new THREE.Vector3(...l.moment) : null;
+    const remote = l.point ? new THREE.Vector3(...l.point) : null;
+    // a pure torque has no force arrow, only the moment glyph
+    if (l.magnitude > 0 || !moment) points.forEach((anchor, i) => {
       // the arrow always stands outside its face: a push ends on the face, a pull starts on it, an in-plane load
       // lies just above it (without a face: ends on the anchor)
       const face = loadFace(l, anchor, surfaces, this.diag * 0.02);
@@ -555,9 +557,46 @@ export class Scene3D {
         this.anchors.set(l.label, { label: l.label, pos: free, normal: null });
       }
     });
+    // a remote load: a dashed lever from the part to the point where force and moment act
+    if (remote) {
+      const geo = new THREE.BufferGeometry().setFromPoints([points[0]!, remote]);
+      const lever = new THREE.Line(geo, new THREE.LineDashedMaterial({ color: this.pal.load, dashSize: this.diag * 0.02, gapSize: this.diag * 0.012 }));
+      lever.computeLineDistances();
+      lever.userData.label = l.label;
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(this.diag * 0.008, 12, 8), mat);
+      dot.position.copy(remote);
+      dot.userData.label = l.label;
+      group.add(lever, dot);
+    }
+    if (moment) {
+      const glyph = this.momentGlyph(moment, mat);
+      glyph.position.copy(remote ?? points[0]!);
+      glyph.traverse((o) => (o.userData.label = l.label));
+      addXray(glyph);
+      group.add(glyph);
+      if (!this.anchors.has(l.label) || !(l.magnitude > 0)) {
+        this.anchors.set(l.label, { label: l.label, pos: glyph.position.clone(), normal: null });
+      }
+    }
     group.userData.label = l.label;
     this.markerGroup.add(group);
     this.markers.set(l.label, { group, kind: 'L' });
+  }
+
+  /** A curved arrow (3/4 turn, right-hand rule) about the moment's axis, centred on the origin. */
+  private momentGlyph(moment: THREE.Vector3, mat: THREE.Material): THREE.Group {
+    const R = this.diag * 0.05;
+    const r = this.diag * 0.005;
+    const arc = new THREE.Mesh(new THREE.TorusGeometry(R, r, 8, 40, 1.5 * Math.PI), mat);
+    const head = new THREE.Mesh(new THREE.ConeGeometry(r * 3.2, this.diag * 0.03, 16), mat);
+    head.position.set(0, -R, 0); // the arc's end (angle 3/2 pi), pointing on along +x (counter-clockwise)
+    head.rotation.z = -Math.PI / 2;
+    const axis = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.6, r * 0.6, R * 1.4, 8), mat);
+    axis.rotation.x = Math.PI / 2; // along local z, the moment vector
+    const g = new THREE.Group();
+    g.add(arc, head, axis);
+    g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), moment.clone().normalize());
+    return g;
   }
 
   private addSupport(f: SupportRow): void {

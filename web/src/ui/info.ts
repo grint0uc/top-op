@@ -56,7 +56,9 @@ export function cols(row: Row): { name: string; value: string } {
     }
     case 'L': {
       const l = row as LoadRow;
-      return { name: 'Force', value: `${num(l.magnitude)} ${axisDir(l.direction)}` };
+      const m = l.moment ? Math.hypot(...l.moment) : 0;
+      if (l.magnitude > 0 || !m) return { name: m ? 'Force + moment' : 'Force', value: `${num(l.magnitude)} ${axisDir(l.direction)}` };
+      return { name: 'Moment', value: `${num(m)} ${axisDir(l.moment!)}` };
     }
     case 'F':
       return { name: fixText(row as SupportRow), value: '' };
@@ -114,7 +116,15 @@ export function describe(row: Row): string {
     }
     case 'L': {
       const l = row as LoadRow;
-      return [`Force ${num(l.magnitude)}`, vec(l.direction), ...on(l.targets), ...(l.name ? [l.name] : [])].join(' · ');
+      const parts: string[] = [];
+      if (l.magnitude > 0 || !l.moment) parts.push(`Force ${num(l.magnitude)}`, vec(l.direction));
+      if (l.moment) parts.push(`Moment ${num(Math.hypot(...l.moment))} ${vec(l.moment)}`);
+      if (l.point) parts.push(`at ${vec(l.point)}`);
+      if (l.distribution) parts.push(l.distribution === 'bearing' ? 'pin bearing' : 'area (pressure)');
+      if (l.n_loaded !== undefined && l.n_nodes !== undefined && l.n_loaded < l.n_nodes) parts.push(`${l.n_loaded} of ${l.n_nodes} nodes loaded`);
+      const mc = l.moment_at_centroid;
+      if (mc && l.point && Math.hypot(...mc) > 0) parts.push(`moment on the part ${vec(mc)}`);
+      return [...parts, ...on(l.targets), ...(l.name ? [l.name] : [])].join(' · ');
     }
     case 'F': {
       const f = row as SupportRow;
