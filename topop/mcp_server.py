@@ -457,8 +457,12 @@ def create_server(session: Session | None = None) -> MCPServer:
         symmetry: mirror planes, e.g. [{"axis":"y","position":null}]; position is a world coordinate
         (null = centre of the design's bbox, snapped to the nearest voxel boundary or centre). The
         design variables are tied across each plane, so the result is exactly mirror-symmetric. Use it
-        only when loads, supports and domain are symmetric too (otherwise the design is a compromise
-        and run warns); pass [] to remove all planes.
+        only when loads, supports and domain are symmetric too, or when the part must take each
+        load case and its mirror image (the design is then a compromise): voxel_stats and run warn
+        per plane about a load case whose mirror image is neither +F nor -F of a case, supports
+        (node sets or fix flags) without a mirror image, an asymmetric domain and keep_in/keep_out
+        bodies (B#) that are not mirror-symmetric. Keep-in cells are mirrored (made solid on both
+        sides) for the run. Pass [] to remove all planes.
         stress_limit: von Mises limit in the units of E (pass 0 to remove it). Sets a p-norm
         aggregated stress constraint on the design and forces optimizer mma; the design gets heavier
         and stiffer where stress concentrates. Check it afterwards: run reports `stress_max` and
@@ -709,7 +713,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         cylinder: size = [radius, height], centred on center, along axis (default [0,1,0]). Use
         keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material that
         must exist (a boss, a pad). keep_in also extends the design domain. Zones are voxelized
-        like the design, so make them at least two elements thick. Remove with
+        like the design (an element is in when its centre is), so make them at least two elements
+        thick; a face exactly on element centres counts on one side only (with a symmetry plane
+        the run mirrors keep_in cells, and voxel_stats names the B#). Remove with
         remove_entities("B#"). Then show_model so the user sees the new B#."""
         out = session.add_zone(project_id, kind, center, size, mode, axis, name)
         return {**out, "ref_model": _dump(out["ref_model"])}
@@ -749,11 +755,18 @@ def create_server(session: Session | None = None) -> MCPServer:
     @tool()
     def voxel_stats(project_id: str) -> dict:
         """Voxelize the project (cached) and report: grid shape nx,ny,nz and voxel size h, n_active
-        elements (free / passive solid / passive void), nodes, dofs, estimated memory (bytes) and
-        seconds per iteration, plus warnings (non-watertight mesh, disconnected parts, too many
-        elements, loads/supports that resolve to nothing, and notes on parameters such as the
-        mma optimizer being forced by a stress_limit or where the overhang base plate is). `boundaries` lists, per load and support,
-        the number of grid nodes it resolved to and their bbox: check these before running."""
+        elements (free / passive solid / passive void), nodes, dofs, estimated memory (bytes),
+        est_sec_per_iter and est_total_s (a run of max_iter iterations plus set-up; runs usually
+        reach max_iter), plus warnings (non-watertight mesh, disconnected parts, keep_in/keep_out
+        bodies B# that cover nothing, too many elements, loads/supports that resolve to nothing,
+        symmetry planes the loads/supports/keep-ins do not respect, and notes on parameters such
+        as the mma optimizer being forced by a stress_limit or where the overhang base plate is).
+        The time estimate counts the load cases, stress_limit (about x2), mma, overhang,
+        heaviside, slender domains and low volfrac, for an otherwise idle 4-core machine: other
+        jobs on the machine slow it down proportionally. Halving elements_along_longest cuts the
+        time about 6x (more on slender parts); call voxel_stats again after set_grid to read the
+        new est_total_s. `boundaries` lists, per load and support, the number of grid nodes it
+        resolved to and their bbox: check these before running."""
         stats = session.voxel_stats(project_id)
         return _round({**_dump(stats), "boundaries": session.boundaries(project_id)})
 

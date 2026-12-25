@@ -42,7 +42,7 @@ from topop.server.build import (
     ProblemInvalid,
     build_problem,
     load_project_meshes,
-    params_warnings,
+    project_voxel_stats,
     resolve_project_selections,
     resolve_sel,
 )
@@ -490,11 +490,7 @@ class Session:
     def voxel_stats(self, project_id: str) -> VoxelStats:
         """Grid statistics; warnings include loads/supports that resolve to nothing."""
         project, domain = self._domain(project_id)
-        _, _, warnings, errors = resolve_project_selections(project, domain)
-        notes = params_warnings(project.params)
-        return VoxelStats(
-            **{**domain.stats, "warnings": [*domain.warnings, *warnings, *errors, *notes]}
-        )
+        return VoxelStats(**project_voxel_stats(project, domain))
 
     def boundaries(self, project_id: str) -> dict:
         """Per load/support: resolved node count and bbox (what the optimizer will actually use)."""
