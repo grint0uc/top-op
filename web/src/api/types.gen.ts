@@ -761,6 +761,16 @@ export interface components {
              * @default null
              */
             constraint: number | null;
+            /**
+             * Case Compliance
+             * @default null
+             */
+            case_compliance: number[] | null;
+            /**
+             * Case Stress Max
+             * @default null
+             */
+            case_stress_max: number[] | null;
         };
         /** LicenseIn */
         LicenseIn: {
@@ -813,6 +823,16 @@ export interface components {
              * @default 0
              */
             case: number;
+            /** Moment */
+            moment?: number[];
+            /** Point */
+            point?: number[] | null;
+            /**
+             * Distribution
+             * @default uniform
+             * @enum {string}
+             */
+            distribution: "uniform" | "area" | "bearing";
         };
         /** MaterialSpec */
         MaterialSpec: {
@@ -1142,6 +1162,13 @@ export interface components {
              * @default null
              */
             message: string | null;
+            /**
+             * Checks
+             * @default null
+             */
+            checks: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * SelectionIn
@@ -1341,6 +1368,11 @@ export interface components {
             est_bytes: number;
             /** Est Sec Per Iter */
             est_sec_per_iter: number;
+            /**
+             * Est Total S
+             * @default null
+             */
+            est_total_s: number | null;
             /** Warnings */
             warnings?: string[];
         };
@@ -1366,6 +1398,16 @@ export interface components {
              * @default null
              */
             constraint: number | null;
+            /**
+             * Case Compliance
+             * @default null
+             */
+            case_compliance: number[] | null;
+            /**
+             * Case Stress Max
+             * @default null
+             */
+            case_stress_max: number[] | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}

@@ -106,8 +106,13 @@ class Material:
 @dataclass
 class Load:
     nodes: np.ndarray  # int64 full-grid node ids
-    force: tuple[float, float, float]  # TOTAL force, split equally over nodes
+    force: tuple[float, float, float]  # TOTAL force, split over nodes by `weights`
     case: int = 0
+    # TOTAL moment. With `point` = None it acts about the (weighted) node centroid; otherwise both
+    # force and moment act at `point` (a remote load: adds (point - centroid) x force).
+    moment: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    point: tuple[float, float, float] | None = None
+    weights: np.ndarray | None = None  # float64 >= 0, one per node; None -> equal split
 
 
 @dataclass
@@ -306,6 +311,8 @@ class IterationInfo:
     t_iter: float
     stress_max: float | None = None  # max element von Mises (when computed)
     constraint: float | None = None  # stress constraint value g <= 0 (when active)
+    case_compliance: tuple[float, ...] | None = None  # per load case (compliance is their sum)
+    case_stress_max: tuple[float, ...] | None = None  # per load case max von Mises (when computed)
 
 
 RunStatus = Literal["converged", "max_iter", "cancelled", "error"]

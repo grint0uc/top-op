@@ -438,5 +438,6 @@ def domain_stats(
         "n_dof": 3 * n_nodes,
         "est_bytes": est_bytes,
         "est_sec_per_iter": 8e-5 * n_active,
+        "est_total_s": None,
         "warnings": list(warnings),
     }
