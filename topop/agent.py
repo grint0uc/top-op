@@ -22,7 +22,15 @@ from pydantic import TypeAdapter, ValidationError
 
 from topop import entities as ent
 from topop import licensing
-from topop.core.export import density_to_mesh, render_png, to_npz_bytes, to_stl_bytes, to_vti_bytes
+from topop.core import solidcheck
+from topop.core.export import (
+    density_to_mesh,
+    mesh_bodies,
+    render_png,
+    to_npz_bytes,
+    to_stl_bytes,
+    to_vti_bytes,
+)
 from topop.core.optimize import optimize
 from topop.core.problem import IterationInfo
 from topop.core.selection import compute_facets, node_xyz, resolved_preview
@@ -38,7 +46,7 @@ from topop.server.build import (
     resolve_project_selections,
     resolve_sel,
 )
-from topop.server.jobs import density_frame, iteration_record
+from topop.server.jobs import density_frame, iteration_record, run_checks, solid_checks
 from topop.server.routes_runs import DESIGN_RGB, PREVIEW_SMOOTH, RESULT_RGB
 from topop.server.routes_struts import (
     StrutRequest,
@@ -218,9 +226,15 @@ class Session:
         p = Path(path).expanduser()
         if not p.is_file():
             raise FileNotFoundError(f"mesh file not found: {p}")
-        info = self.store.add_mesh(p.read_bytes(), p.name)
+        info = self.store.add_mesh(p.read_bytes(), p.name, source=str(p.resolve()))
         self._paths[info.id] = str(p.resolve())
         return info
+
+    def _mesh_source(self, mesh_id: str | None) -> str | None:
+        """The file a mesh was loaded from: this session's, else the one in the mesh meta."""
+        if not mesh_id:
+            return None
+        return self._paths.get(mesh_id) or self.store.mesh_source(mesh_id)
 
     def mesh_info(self, mesh_id: str) -> MeshInfo:
         return self.store.mesh_info(mesh_id)  # NotFoundError
@@ -320,6 +334,8 @@ class Session:
                 )
         if ref.mesh_id:
             self.store.get_mesh(ref.mesh_id)  # NotFoundError if it was never uploaded
+            if not ref.path:  # keep where it came from: case files and run.json name it by path
+                ref.path = self._mesh_source(ref.mesh_id)
 
     def _materialize(self, body: ProjectIn, base: Path | None = None) -> ProjectIn:
         """Upload every mesh given by `path` and rewrite selections that named a mesh by path."""
@@ -606,6 +622,7 @@ class Session:
         outcome: str = "cancelled",
         stress: np.ndarray | None = None,
     ) -> None:
+        checks = run_checks(rec, rho)
         with rec.lock:
             final = rec.final = rec.info.model_copy(deep=True)
             final.status = status
@@ -613,6 +630,7 @@ class Session:
             rec.message = message
             final.message = message
             final.outcome = outcome
+            final.checks = checks
             if status == "error":
                 final.error = message or "run failed"
             if rho is not None:
@@ -637,6 +655,11 @@ class Session:
 
     def list_runs(self) -> list[RunInfo]:
         return [r.snapshot() for r in self.store.list_runs()]
+
+    def run_cases(self, run_id: str) -> list[int]:
+        """Project load-case numbers of a run, in the order of its per-case lists
+        (`case_compliance`, `case_stress_max`): the optimizer numbers the cases in use 0..k-1."""
+        return sorted({ld.case for ld in self.store.get_run(run_id).project.loads})
 
     def run_outcome(self, run_id: str) -> dict:
         """How a run of this session ended: converged | max_iter | cancelled | error, message, wall s."""
@@ -673,15 +696,98 @@ class Session:
         return mesh
 
     def export_stl(
-        self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
+        self,
+        run_id: str,
+        threshold: float = 0.5,
+        smooth: int = 0,
+        trim: bool = False,
+        fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
         """(binary STL, warnings). `trim` intersects the surface with the design mesh; if that is
         impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning.
         The 80-byte header carries the licence notice (`licensing.stl_header`)."""
-        rec, (rho, grid, _, _) = self._result(run_id)
+        data, warnings, _ = self.export_stl_report(run_id, threshold, smooth, trim, fill_cavities)
+        return data, warnings
+
+    def export_stl_report(
+        self,
+        run_id: str,
+        threshold: float = 0.5,
+        smooth: int = 0,
+        trim: bool = False,
+        fill_cavities: bool = False,
+    ) -> tuple[bytes, list[str], dict]:
+        """`export_stl` plus a report of what was written: `bodies`, `cavity_shells` and
+        `slivers_removed` (degenerate shells dropped) of the mesh, `filled_cavities` (sealed voids
+        set solid first when `fill_cavities`), and `checks` (`core.solidcheck.solid_report` of the
+        exported density at `threshold`; None if the run's meshes are gone)."""
+        rec, (rho, grid, active, passive) = self._result(run_id)
+        report: dict[str, Any] = {}
+        if fill_cavities:
+            solid = np.asarray(active, dtype=bool) & (np.nan_to_num(rho) >= threshold)
+            labels, _ = solidcheck.enclosed_voids(solid)
+            filled = (labels > 0) & np.asarray(active, dtype=bool)  # keep-out cells stay empty
+            n = int(np.unique(labels[filled]).size)  # cavities wholly in keep-out are not filled
+            report["filled_cavities"] = {"count": n, "volume": float(filled.sum() * grid.h**3)}
+            rho = np.where(filled, 1.0, rho)
+        checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
         mesh = self._isosurface(rho, grid, threshold, smooth)
         mesh, warnings = self.store.trim_result(rec, mesh) if trim else (mesh, [])
-        return to_stl_bytes(mesh, licensing.stl_header()), warnings
+        mesh, shells = mesh_bodies(mesh, grid.h)
+        report.update(shells)
+        report["checks"] = checks
+        return to_stl_bytes(mesh, licensing.stl_header()), warnings, report
+
+    def _run_boundaries(
+        self, rec: RunRecord, shape: tuple[int, ...]
+    ) -> tuple[list[np.ndarray], list[np.ndarray], Callable[[], dict | None]] | None:
+        """(load nodes, support nodes, world meshes on demand) of a run, in project order: from
+        the live problem, else the nodes kept when it finished, else resolved once on the run's
+        project and kept (None if its meshes are gone)."""
+        with rec.lock:
+            built, kept = rec.built, rec.bc_nodes
+        if built is not None:
+            return (
+                [ld.nodes for ld in built.problem.loads],
+                [sp.nodes for sp in built.problem.supports],
+                lambda: built.meshes_world,
+            )
+
+        def meshes() -> dict | None:
+            try:
+                return self.store.get_domain(rec.project).meshes_world
+            except (NotFoundError, ValueError, MemoryError):
+                return None
+
+        if kept is None:
+            try:
+                domain = self.store.get_domain(rec.project)
+                loads, supports, _, _ = resolve_project_selections(rec.project, domain)
+            except (NotFoundError, ValueError, MemoryError):
+                return None
+            if tuple(domain.grid.shape) != tuple(shape):
+                return None
+            kept = (loads, supports)
+            with rec.lock:
+                rec.bc_nodes = kept
+        return kept[0], kept[1], meshes
+
+    def _solid_checks(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Any,
+        active: np.ndarray,
+        passive: np.ndarray,
+        threshold: float,
+    ) -> dict | None:
+        bcs = self._run_boundaries(rec, rho.shape)
+        if bcs is None:
+            return None
+        loads, supports, meshes = bcs
+        return solid_checks(
+            rec.project, grid, active, passive, rho, loads, supports, meshes, threshold
+        )
 
     def result_stl(
         self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
@@ -717,6 +823,11 @@ class Session:
         """Von Mises of the final design: max, mean over solid cells (rho >= 0.5) and where the max is.
 
         `location` is the center of the element holding the maximum, in world coordinates.
+        `at_bc`: that element touches a load or support node (a boundary-condition singularity);
+        `max_excluding_bc` / `location_excluding_bc` / `cell_excluding_bc` are the same without
+        those elements. Per load case: `case_compliance` / `case_stress_max` of the last
+        iteration (when the optimizer reported them) and `cases`, the project case number of each
+        entry.
         """
         rec, (rho, grid, active, _) = self._result(run_id)
         stress = self.store.run_stress(rec)
@@ -725,18 +836,41 @@ class Session:
         stress = np.where(active, np.nan_to_num(stress), 0.0)
         cell = np.unravel_index(int(np.argmax(stress)), stress.shape)
         solid = active & (rho >= 0.5)
+
+        def where(c: tuple) -> list[float]:
+            return (np.asarray(grid.origin) + grid.h * (np.asarray(c) + 0.5)).tolist()
+
         out: dict[str, Any] = {
             "run_id": run_id,
             "max": float(stress[cell]),
             "mean_solid": float(stress[solid].mean()) if solid.any() else 0.0,
             "n_solid": int(solid.sum()),
-            "location": (np.asarray(grid.origin) + grid.h * (np.asarray(cell) + 0.5)).tolist(),
+            "location": where(cell),
             "cell": [int(c) for c in cell],
         }
+        bcs = self._run_boundaries(rec, stress.shape)
+        if bcs is not None:
+            at_bc = solidcheck.bc_element_mask([*bcs[0], *bcs[1]], stress.shape)
+            out["at_bc"] = bool(at_bc[cell])
+            rest = np.where(at_bc, 0.0, stress)
+            c2 = np.unravel_index(int(np.argmax(rest)), rest.shape)
+            out["max_excluding_bc"] = float(rest[c2])
+            out["location_excluding_bc"] = where(c2)
+            out["cell_excluding_bc"] = [int(c) for c in c2]
+        hist = rec.snapshot().history
+        last = hist[-1] if hist else None
+        if last is not None and last.case_compliance is not None:
+            out["case_compliance"] = list(last.case_compliance)
+        if last is not None and last.case_stress_max is not None:
+            out["case_stress_max"] = list(last.case_stress_max)
+        if "case_compliance" in out or "case_stress_max" in out:
+            out["cases"] = self.run_cases(run_id)
         limit = rec.project.params.stress_limit
         if limit is not None:
             out["stress_limit"] = float(limit)
             out["max_over_limit"] = out["max"] / limit
+            if "max_excluding_bc" in out:
+                out["max_excluding_bc_over_limit"] = out["max_excluding_bc"] / limit
         return out
 
     # ---- struts -------------------------------------------------------------------------------
@@ -785,27 +919,36 @@ class Session:
         out = Path(out_dir).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         warnings: list[str] = []
+        checks: list[str] = []
 
         def with_warnings(make: Callable[[], tuple[bytes, list[str]]]) -> bytes:
             data, ws = make()
             warnings.extend(w for w in ws if w not in warnings)
             return data
 
+        def stl() -> tuple[bytes, list[str]]:
+            data, ws, report = self.export_stl_report(run_id, threshold, smooth, trim)
+            checks.extend((report.get("checks") or {}).get("warnings", []))
+            return data, ws
+
+        def run_json() -> bytes:
+            exp = self.export(run_id)
+            project = exp.project.model_copy(deep=True)
+            self._portable_paths(project, out.resolve())
+            data = {
+                **exp.model_copy(update={"project": project}).model_dump(mode="json"),
+                "license": licensing.license_field(),
+            }
+            return pretty_json(data).encode()
+
         makers = {  # keys: OUTPUT_FILES
-            "result.stl": lambda: with_warnings(
-                lambda: self.export_stl(run_id, threshold, smooth, trim)
-            ),
+            "result.stl": lambda: with_warnings(stl),
             "result.png": lambda: with_warnings(
                 lambda: self.render_result(run_id, threshold, "iso", trim)
             ),
             "result.vti": lambda: self.result_vti(run_id),
             "density.npz": lambda: self.result_npz(run_id),
-            "run.json": lambda: pretty_json(
-                {
-                    **self.export(run_id).model_dump(mode="json"),
-                    "license": licensing.license_field(),
-                }
-            ).encode(),
+            "run.json": run_json,
         }
         files: dict[str, str] = {}
         errors: dict[str, str] = {}
@@ -815,7 +958,10 @@ class Session:
                 files[name] = str(out / name)
             except ValueError as exc:
                 errors[name] = str(exc)
-        return {"files": files, "errors": errors, "warnings": warnings}
+        result: dict[str, Any] = {"files": files, "errors": errors, "warnings": warnings}
+        if checks:  # solid checks of result.stl (separate bodies, cavities, unloaded loads)
+            result["checks"] = checks
+        return result
 
     # ---- numbered entities (S#, B#, L#, F#, R#; see topop.entities) ---------------------------
 
@@ -1021,20 +1167,25 @@ class Session:
         body = ProjectIn.model_validate(raw)
         return self.store.create_project(self._materialize(body, p.resolve().parent))
 
+    def _portable_paths(self, body: Any, base: Path) -> None:
+        """Set every mesh `path` of a project (in place) to its source file, relative to `base`
+        when it lies below it (absolute otherwise)."""
+        for ref in [r for r in (body.design_mesh, *body.ref_models) if r is not None]:
+            src = ref.path or self._mesh_source(ref.mesh_id)
+            if src:
+                try:
+                    rel = os.path.relpath(src, base)
+                except ValueError:  # different drive
+                    rel = str(src)
+                ref.path = str(src) if rel.startswith("..") else rel
+
     def save_case(self, project_id: str, path: str | os.PathLike) -> str:
         """Write the project as a case file; mesh `path`s are relative to the case file."""
         project = self.store.get_project(project_id)
         body = ProjectIn.model_validate(project.model_dump(exclude=_ENVELOPE))
         out = Path(path).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        for ref in [r for r in (body.design_mesh, *body.ref_models) if r is not None]:
-            src = ref.path or (self._paths.get(ref.mesh_id) if ref.mesh_id else None)
-            if src:
-                try:
-                    rel = os.path.relpath(src, out.parent)
-                except ValueError:  # different drive
-                    rel = str(src)
-                ref.path = str(src) if rel.startswith("..") else rel
+        self._portable_paths(body, out.parent)
         body_json = body.model_dump(mode="json", exclude_none=True)
         out.write_text(pretty_json(body_json) + "\n")
         return str(out)

@@ -110,6 +110,9 @@ class RunRecord:
     # the terminal RunInfo while it is being written to disk; it replaces `info` only once
     # runs/{id}.json exists, so nobody sees `done` for a run other processes cannot read yet
     final: RunInfo | None = None
+    # (load nodes, support nodes) in project order, kept when `built` is released so exports
+    # and stress summaries need not resolve the selections again
+    bc_nodes: tuple[list[np.ndarray], list[np.ndarray]] | None = None
 
     @property
     def finished(self) -> bool:
@@ -145,8 +148,11 @@ class Store:
 
     # ---- meshes ---------------------------------------------------------------------------------
 
-    def add_mesh(self, data: bytes, filename: str) -> MeshInfo:
+    def add_mesh(self, data: bytes, filename: str, source: str | None = None) -> MeshInfo:
         """Store an upload; id = sha256 prefix of the bytes, so re-uploads get the same id.
+
+        `source`: the absolute file the bytes were read from, kept in the mesh meta (an earlier
+        one is kept when None) so case files and run.json can name the mesh by path.
 
         STEP files (by extension or header) are tessellated once; the original bytes, an STL and
         `{id}.brep.npz` (exact tessellation + B-rep face table) are kept so `get_mesh` never
@@ -173,6 +179,9 @@ class Store:
             if stored is None:
                 _write_atomic(self.mesh_dir / f"{mesh_id}.{file_type}", data)
         meta = {"name": filename, "file_type": file_type}
+        source = source or self.mesh_source(mesh_id)
+        if source:
+            meta["source"] = str(source)
         _write_atomic(self.mesh_dir / f"{mesh_id}.json", json.dumps(meta).encode())
         with self._lock:
             mesh = self._meshes.setdefault(mesh_id, mesh)
@@ -180,6 +189,14 @@ class Store:
             while len(self._meshes) > MESH_CACHE:
                 self._meshes.popitem(last=False)
         return self._info(mesh_id, filename, mesh)
+
+    def mesh_source(self, mesh_id: str) -> str | None:
+        """The file a mesh was loaded from (`add_mesh(source=...)`), if known."""
+        try:
+            source = self._mesh_meta(mesh_id).get("source")
+        except (NotFoundError, AttributeError):
+            return None
+        return source if isinstance(source, str) and source else None
 
     def _stored_type(self, mesh_id: str) -> str | None:
         """File type of an earlier upload of these bytes whose source file is still on disk."""
@@ -485,6 +502,12 @@ class Store:
                 target.message = rec.message = f"{msg}; {note}" if msg else note
             return note
         with rec.lock:
+            problem = getattr(rec.built, "problem", None)
+            if problem is not None:
+                rec.bc_nodes = (
+                    [ld.nodes for ld in problem.loads],
+                    [sp.nodes for sp in problem.supports],
+                )
             rec.built = rec.rho = rec.stress = rec.latest_frame = None
         return None
 

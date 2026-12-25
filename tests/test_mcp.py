@@ -346,7 +346,10 @@ def test_run_summary_stress_trim_and_stress_summary(examples_dir, tmp_path):
 
         out = tmp_path / "trimmed.stl"
         saved = await agent("export_stl", run_id=plain["run_id"], path=str(out), trim=True)
-        assert "warnings" not in saved and saved["triangles"] > 0
+        # trimmed (no "not trimmed" note); a 6-iteration result is still in pieces, which the
+        # solid checks now report under "warnings" too
+        trim_notes = [w for w in saved.get("warnings", []) if "not trimmed" in w]
+        assert trim_notes == [] and saved["triangles"] > 0
         mesh = trimesh.load(out, force="mesh")
         assert (mesh.bounds[0] >= -1e-6).all() and (
             mesh.bounds[1] <= [60.000001, 20.000001, 20.000001]
