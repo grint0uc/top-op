@@ -676,7 +676,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         The time estimate counts the load cases, stress_limit (about x2), mma, overhang,
         heaviside, slender domains and low volfrac, for an otherwise idle 4-core machine: other
         jobs on the machine slow it down proportionally. Halving elements_along_longest cuts the
-        time about 8x. `boundaries` lists, per load and support, the number of grid nodes it
+        time about 6x (more on slender parts); call voxel_stats again after set_grid to read the
+        new est_total_s. `boundaries` lists, per load and support, the number of grid nodes it
         resolved to and their bbox: check these before running."""
         stats = session.voxel_stats(project_id)
         return _round({**_dump(stats), "boundaries": session.boundaries(project_id)})

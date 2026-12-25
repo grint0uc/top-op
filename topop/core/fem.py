@@ -552,7 +552,7 @@ _STRESS = 2.2  # adjoint solve + stress evaluation + p-norm bookkeeping
 _MMA = 1.1
 _OVERHANG = 1.3  # AM filter forward + adjoint sweeps, plus more CG iterations (sharper field)
 _PROJECTION = 1.1
-_SLENDER = 0.17  # CG count + this per unit of aspect ratio above 2
+_SLENDER = 0.3  # CG count + this per unit of slenderness above 2 (longest / sqrt(others))
 _SPARSE = 0.8  # CG count x (1 + this x (0.3 - vf) / 0.3), vf clipped to [0.05, 0.3]
 _CG_MAX = 6.0
 _CG_TABLE = 14.0  # CG iterations per solve behind the table (40x30x25 at vf 0.3)
@@ -576,8 +576,9 @@ def estimate_seconds_per_iter(
     Base: piecewise-linear fit of box-like one-case runs on the 4-core CI VM (proxy for an M1,
     see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (the
     solve repeats per case), the CG growth of slender and low-volfrac domains (`extent`: the
-    active bounding box in cells; None = a cube), the stress constraint (adjoint solve), mma,
-    the overhang filter and Heaviside projection.
+    active bounding box in cells, None = a cube; slenderness = longest side over the geometric
+    mean of the other two, so a plate is not charged like a beam), the stress constraint
+    (adjoint solve), mma, the overhang filter and Heaviside projection.
     """
     from topop.core.solver import BAND_MAX_DOFS, BAND_US_OFFSET, BAND_US_PER_BW, GMG_US_PER_IT
 
@@ -588,7 +589,9 @@ def estimate_seconds_per_iter(
     else:
         base = float(np.interp(n, x, y))
     ext = sorted(max(1, int(e)) for e in extent) if extent is not None else None
-    solve = max(1, int(n_cases)) * _cg_ratio(ext[2] / ext[0] if ext else 1.0, volfrac, n)
+    # beam-like slenderness: a plate (two long sides) converges far better than a beam
+    aspect = ext[2] / (ext[0] * ext[1]) ** 0.5 if ext else 1.0
+    solve = max(1, int(n_cases)) * _cg_ratio(aspect, volfrac, n)
     if ext and 3.6 * n < BAND_MAX_DOFS:  # auto may factor thin parts (one band for all cases)
         bw = _BW_PER_CROSS * (ext[0] + 1) * (ext[1] + 1)
         band = (BAND_US_PER_BW * bw - BAND_US_OFFSET) / (GMG_US_PER_IT * _CG_TABLE)

@@ -48,6 +48,44 @@ def test_estimate_counts_cases_stress_overhang_and_shape():
     assert total < 110 * estimate_seconds_per_iter(n, 4, stress=True)
 
 
+def test_plates_are_not_charged_like_beams():
+    # quiet box, cantilever_params, 25 iterations: 100x100x4 1.19 s/it (in-plane load), 100x4x100
+    # 2.46 (out-of-plane bending), 160x80x4 2.08; beams 120x16x24 1.91, 120x30x12 2.44
+    for n, ext, measured in [
+        (40_000, (100, 100, 4), 1.19),
+        (40_000, (100, 4, 100), 2.46),
+        (51_200, (160, 80, 4), 2.08),
+        (46_080, (120, 16, 24), 1.91),
+        (43_200, (120, 30, 12), 2.44),
+    ]:
+        est = estimate_seconds_per_iter(n, extent=ext)
+        assert measured / 2 <= est <= 2 * measured, (ext, est, measured)
+    plate = estimate_seconds_per_iter(160_000, extent=(200, 200, 4))
+    cube = estimate_seconds_per_iter(240_000)
+    assert plate < 3 * cube
+
+
+def test_voxel_stats_description_states_the_estimators_halving_factor():
+    import re
+
+    import anyio
+    from mcp import Client
+
+    from topop.mcp_server import create_server
+
+    async def main():
+        async with Client(create_server()) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            return tools["voxel_stats"].description
+
+    doc = " ".join(anyio.run(main).split())
+    claimed = float(re.search(r"Halving elements_along_longest cuts the time about (\d+)x", doc)[1])
+    for n in (30_000, 240_000):  # a cube at the default and at a fine resolution
+        factor = estimate_seconds_per_iter(n) / estimate_seconds_per_iter(n // 8)
+        assert abs(claimed - factor) < 1.0, (claimed, factor)
+    assert "est_total_s" in doc and "set_grid" in doc
+
+
 def _project(tmp_path: Path, s: Session, cases: int, **params) -> str:
     box = trimesh.creation.box(extents=(40.0, 20.0, 20.0))  # too thick for the banded solver
     box.apply_translation([20.0, 0.0, 10.0])

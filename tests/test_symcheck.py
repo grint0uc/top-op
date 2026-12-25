@@ -66,6 +66,7 @@ def test_keep_in_on_voxel_centres_is_symmetrized_and_named(tmp_path):
     stats = s.voxel_stats(pid)
     (w,) = sym_warnings(stats)
     assert "keep_in B2 (clamp pad)" in w and "makes the mirror image" in w
+    assert "voxel centres" in w and "one voxel layer" in w
     assert stats.n_passive_solid > int(solid.sum())
 
     info = s.run(pid, max_iter=2)
@@ -73,6 +74,29 @@ def test_keep_in_on_voxel_centres_is_symmetrized_and_named(tmp_path):
     rho, _, _, passive = s.store.run_result(s.store.get_run(info.id))
     assert np.array_equal(passive, passive[:, ::-1, :])  # grid is symmetric about y = 0
     assert np.allclose(rho, rho[:, ::-1, :])
+
+
+def test_one_sided_keep_in_is_not_blamed_on_voxel_centres(tmp_path):
+    s = Session()
+    pid = arm(tmp_path, s)
+    boundaries(s, pid, [{"selection": top(), "force": [0, 0, -1]}])
+    # a boss on the +y side only (y 2..6): its mirror is a new zone, not a voxel layer
+    s.add_zone(pid, "box", [10.0, 4.0, 3.0], [4.0, 4.0, 2.0], "keep_in", name="boss")
+    s.set_params(pid, symmetry=[{"axis": "y", "position": 0.0}])
+    stats = s.voxel_stats(pid)
+    (w,) = sym_warnings(stats)
+    assert "keep_in B2 (boss)" in w and "not symmetric about the plane" in w
+    assert "voxel centres" not in w
+    k = int(w.split("adds its mirror image (")[1].split(" cells")[0])
+    assert k == int(w.split("[")[1].split(" cells")[0]) > 0  # its whole mirror image is added
+
+    # two planes: the boss is copied about each plane and the copies again (4 images)
+    s.set_params(pid, symmetry=[{"axis": "y", "position": 0.0}, {"axis": "x", "position": 7.0}])
+    stats = s.voxel_stats(pid)
+    (total,) = [w for w in sym_warnings(stats) if w.startswith("symmetry:")]
+    before, after = (int(x) for x in total.split(", ")[-1].split(" passive")[0].split(" -> "))
+    assert after == 4 * before == stats.n_passive_solid
+    assert all("voxel centres" not in w for w in sym_warnings(stats))
 
 
 def test_symmetric_keep_in_gives_no_warning(tmp_path):
@@ -109,6 +133,29 @@ def test_half_span_load_warns_and_full_span_does_not(tmp_path):
     assert len(ws) == 1 and "load case 1 (L2)" in ws[0], ws
     info = s.run(pid, max_iter=1)
     assert any("load case 1 (L2)" in w for w in info.stats.warnings)
+
+
+def test_voxel_stats_checks_the_loads_as_the_run_builds_them(tmp_path, monkeypatch):
+    """voxel_stats must judge the run's nodal forces (build.core_load: bearing/area weights,
+    remote point), not an equal split: a +y "bearing" load on a symmetric surface puts its
+    weight on the +y side, whose mirror is neither +F nor -F."""
+    from topop.server import build
+
+    def core_load(ld, nodes, domain, case):
+        y = (
+            domain.grid.origin[1]
+            + domain.grid.h * np.unravel_index(nodes, domain.grid.node_shape)[1]
+        )
+        return Load(nodes=nodes, force=tuple(ld.force), case=case, weights=(y > 0) + 0.01)
+
+    s = Session()
+    pid = arm(tmp_path, s)
+    boundaries(s, pid, [{"selection": top(), "force": [0, 1, 0]}])
+    s.set_params(pid, symmetry=[{"axis": "y", "position": 0.0}])
+    assert sym_warnings(s.voxel_stats(pid)) == []  # equal split: mirrors to -F
+    monkeypatch.setattr(build, "core_load", core_load, raising=False)
+    (w,) = sym_warnings(s.voxel_stats(pid))
+    assert "load case 0 (L1)" in w
 
 
 def test_antisymmetric_and_mirror_pair_cases_are_fine(tmp_path):

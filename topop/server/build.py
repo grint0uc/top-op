@@ -360,21 +360,31 @@ def _passive_counts(active: np.ndarray, passive: np.ndarray) -> dict:
     }
 
 
+def _checked_load(ld, nodes: np.ndarray, domain: BuiltDomain):
+    """The load as the run builds it, for the symmetry check: through `core_load` (the run's
+    load construction: distribution weights, moment, remote point) where this module has it, so
+    voxel_stats and the run judge the same nodal forces; an equal split otherwise."""
+    make = globals().get("core_load")
+    if make is not None and np.asarray(nodes).size:
+        try:
+            return make(ld, nodes, domain, ld.case)
+        except ValueError:  # reported by resolve_project_selections
+            pass
+    return SimpleNamespace(
+        nodes=nodes,
+        force=tuple(ld.force),
+        moment=tuple(getattr(ld, "moment", None) or (0.0, 0.0, 0.0)),
+        point=getattr(ld, "point", None),
+        weights=None,
+        case=ld.case,
+    )
+
+
 def project_voxel_stats(project: ProjectIn, domain: BuiltDomain) -> dict:
     """`VoxelStats` fields of the project: the domain's stats, the time estimate for its load
     cases and params, and every warning (domain, empty selections, params, symmetry)."""
     load_nodes, support_nodes, warnings, errors = resolve_project_selections(project, domain)
-    loads = [
-        SimpleNamespace(
-            nodes=n,
-            force=tuple(ld.force),
-            moment=tuple(getattr(ld, "moment", None) or (0.0, 0.0, 0.0)),
-            point=getattr(ld, "point", None),
-            weights=None,
-            case=ld.case,
-        )
-        for ld, n in zip(project.loads, load_nodes, strict=True)
-    ]
+    loads = [_checked_load(ld, n, domain) for ld, n in zip(project.loads, load_nodes, strict=True)]
     supports = [
         SimpleNamespace(nodes=n, fix=tuple(sp.fix))
         for sp, n in zip(project.supports, support_nodes, strict=True)

@@ -268,20 +268,58 @@ def zone_warnings(
     out = []
     lone = solid & ~mirror_cells(solid, plane)
     if lone.any():
+        # half-open voxelization of a symmetric zone: the lone cells are one layer whose mirror
+        # lies right next to the zone's mirror side; anything else is a one-sided zone
+        adj = np.zeros_like(solid)
+        lo, hi = [slice(None)] * 3, [slice(None)] * 3
+        lo[plane.axis], hi[plane.axis] = slice(None, -1), slice(1, None)
+        adj[tuple(hi)] |= solid[tuple(lo)]
+        adj[tuple(lo)] |= solid[tuple(hi)]
+        layer = lone & mirror_cells(adj, plane)
         fixable = lone & mirror_cells(active, plane)
-        counts = _by_zone(zone, lone, len(zone_labels))
-        names = [f"{zone_labels[i]} [{k} cells]" for i, k in counts] or ["keep-in cells"]
-        verb = "is" if len(names) == 1 else "are"
-        msg = (
-            f"symmetry {plane.name}: keep_in {_label_list(names)} {verb} not mirror-symmetric "
-            "(a face on voxel centres voxelizes on one side only)"
-        )
-        n_fix, n_lone = int(fixable.sum()), int(lone.sum())
-        if n_fix:
-            msg += f"; the run makes the mirror image of {n_fix} cells solid too"
-        if n_fix < n_lone:
-            msg += f"; {n_lone - n_fix} cells have no active mirror (asymmetric domain)"
-        out.append(msg)
+        groups: dict[bool, list[int]] = {True: [], False: []}  # one layer? -> zone indices
+        n_zones = len(zone_labels) if zone is not None else 0
+        own = [zone == i for i in range(n_zones)] if n_zones else [np.ones_like(solid)]
+        for i, m in enumerate(own):
+            k = int((lone & m).sum())
+            if k:
+                groups[int((layer & m).sum()) >= 0.9 * k].append(i)
+        if zone is not None and n_zones:
+            rest = lone & (zone < 0)
+            if rest.any():  # solid cells set by no zone (e.g. passive design mesh cells)
+                groups[int((layer & rest).sum()) >= 0.9 * int(rest.sum())].append(-1)
+        for one_layer in (True, False):
+            idx = groups[one_layer]
+            if not idx:
+                continue
+            mask = np.zeros_like(solid)
+            names = []
+            for i in idx:
+                m = (zone < 0) if i < 0 else own[i]
+                mask |= m
+                k = int((lone & m).sum())
+                lab = zone_labels[i] if n_zones and i >= 0 else "keep-in cells"
+                names.append(f"{lab} [{k} cells]")
+            verb = "is" if len(names) == 1 else "are"
+            n_fix, n_lone = int((fixable & mask).sum()), int((lone & mask).sum())
+            if one_layer:
+                msg = (
+                    f"symmetry {plane.name}: keep_in {_label_list(names)} {verb} not "
+                    "mirror-symmetric by one voxel layer (a face on voxel centres voxelizes on "
+                    "one side only)"
+                )
+                if n_fix:
+                    msg += f"; the run makes the mirror image of {n_fix} cells solid too"
+            else:
+                msg = (
+                    f"symmetry {plane.name}: keep_in {_label_list(names)} {verb} not symmetric "
+                    "about the plane"
+                )
+                if n_fix:
+                    msg += f"; the run adds its mirror image ({n_fix} cells)"
+            if n_fix < n_lone:
+                msg += f"; {n_lone - n_fix} cells have no active mirror (asymmetric domain)"
+            out.append(msg)
     if zone is not None:
         removed = ~active & (zone >= 0) & mirror_cells(active, plane)
         keep_out = np.array([m == "keep_out" for m in zone_modes] + [False], dtype=bool)
@@ -340,4 +378,13 @@ def check(
             out += load_warnings(grid, pl, loads, load_labels)
         if supports:
             out += support_warnings(grid, pl, supports, support_labels)
+    snapped = snap_planes(grid, active, planes)
+    if len(snapped) > 1:
+        before = int((np.asarray(active, dtype=bool) & (np.asarray(passive) == 1)).sum())
+        added = symmetrize_passive(active, passive, snapped)[1]
+        if added:
+            out.append(
+                f"symmetry: the keep-in cells are mirrored about every plane and their images "
+                f"again, {before} -> {before + added} passive solid cells"
+            )
     return out
