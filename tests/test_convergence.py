@@ -136,6 +136,33 @@ def test_dropped_rows_skip_the_adjoint_and_keep_the_design_feasible(monkeypatch)
     assert "constraint inactive" not in tight.message
 
 
+def test_dropped_row_resumes_when_stress_rises_and_never_ends_the_run_unchecked(monkeypatch):
+    # heaviside: each beta doubling sharpens the design and raises the stress, so a row dropped
+    # in a quiet stretch has to come back and pull the design under the limit again
+    p = cantilever(24, 8, 2)
+    base = RunParams(volfrac=0.4, rmin=1.5, max_iter=60, optimizer="mma")
+    limit = 1.3 * float(optimize(p, base).stress.max())
+    calls = []
+    orig = opt.SimpModel.stress_gradient
+
+    def counted(self, r):
+        calls.append(r)
+        return orig(self, r)
+
+    monkeypatch.setattr(opt.SimpModel, "stress_gradient", counted)
+    seen = []  # adjoint calls so far, after each iteration
+    params = dataclasses.replace(base, stress_limit=limit, max_iter=250, heaviside=True)
+    res = optimize(p, params, callback=lambda info, xp: seen.append(len(calls)))
+    grad = np.diff([0, *seen]) > 0  # iteration's step used the stress gradient
+    g = np.array([h.constraint for h in res.history])
+    assert not grad.all() and "constraint inactive" in res.message
+    resumed = [i for i in range(1, len(grad)) if grad[i] and not grad[i - 1]]
+    assert any(g[i] > 0 for i in resumed)  # the stress rose past the limit while dropped
+    assert res.status == "converged" and len(res.history) < params.max_iter
+    assert grad[-1]  # the run never stops on a step that ignored the stress row
+    assert float(res.stress.max()) <= limit * (1 + opt.STRESS_FEAS_TOL)
+
+
 # ---- per load case ----------------------------------------------------------------------------
 
 

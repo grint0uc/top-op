@@ -434,6 +434,7 @@ class StressControl:
         self.far = 0  # consecutive post-warm-up iterations with g < STRESS_DROP_G
         self.dropped = False
         self.n_dropped = 0  # iterations without the stress gradient
+        self.final = False  # a stop rule fired on a dropped row: the row stays on from then
         self._observed = 0  # iteration `observe` last ran for
         mma = self.mma = MMA(n_free, 2, 0.0, 1.0, params.move, c=np.array(STRESS_MMA_C))
         mma.asyinit, mma.asyincr, mma.asydecr = STRESS_MMA_ASY
@@ -485,7 +486,9 @@ class StressControl:
         self.ck = ratio if self.ck is None else a * ratio + (1 - a) * self.ck
         self.g = g = r.stress_pnorm * self.ck / self.params.stress_limit - 1.0
         self.far = self.far + 1 if self.it > STRESS_WARMUP and g < STRESS_DROP_G else 0
-        ending = self.max_iter is not None and self.it > self.max_iter - STRESS_DROP_ITERS
+        ending = self.final or (
+            self.max_iter is not None and self.it > self.max_iter - STRESS_DROP_ITERS
+        )
         if self.dropped and (g > STRESS_RESUME_G or ending):
             self.dropped = False
         elif not self.dropped and self.far >= STRESS_DROP_ITERS and not ending:
@@ -497,6 +500,14 @@ class StressControl:
                 )
         self.n_dropped += self.dropped
         return not self.dropped
+
+    def defer_stop(self) -> bool:
+        """A stop rule holds. True if the run must go on: the last step ignored the stress row,
+        so the row comes back (to the end) and the next iteration checks that step's design."""
+        if not self.dropped:
+            return False
+        self.dropped, self.final = False, True
+        return True
 
     def track(self, dx: np.ndarray) -> None:
         """Halve the move for OSC_DAMP_ITERS iterations when most moving variables reverse.
@@ -705,18 +716,23 @@ def optimize(
             and (not params.heaviside or model.beta >= BETA_MAX)
             and (ctl is None or ctl.settled)
         )
-        if change < params.tol and settled and feasible:
-            status, message = "converged", f"converged after {it} iterations"
-            break
         if settled and settled_since is None:
             settled_since = it
-        if (
-            settled
+        converged = change < params.tol and settled and feasible
+        plateau = (
+            not converged
+            and settled
             and feasible
             and it - settled_since + 1 >= PLATEAU_ITERS
             and info.volume / params.volfrac - 1.0 <= MMA_FEAS_TOL
             and _plateau(history[-PLATEAU_ITERS:])
-        ):
+        )
+        if (converged or plateau) and ctl is not None and ctl.defer_stop():
+            continue
+        if converged:
+            status, message = "converged", f"converged after {it} iterations"
+            break
+        if plateau:
             n_moving = int(np.count_nonzero(np.abs(dx) > params.tol))
             status = "converged"
             message = (
