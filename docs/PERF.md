@@ -431,3 +431,106 @@ stronger preconditioner.
 250k: 4.4 s. These are run averages of the measurements above, rounded up for longer runs. They
 assume no foreign load; under load, compact parts above 10k free elements pay the OpenBLAS stalls
 until `optimize.py` pins BLAS.
+
+## v0.4: time estimate per set-up
+
+Customer runs (six engineering problems, 39 runs) measured 3-6x the old `est_sec_per_iter`,
+which only knew the element count. Part of that was foreign load (load average 14-20 on the
+4-core box, so each run had about one core), but most of it was structural: the estimate
+ignored the load cases, the stress adjoint, the overhang filter and how many CG iterations a
+domain needs. Re-running those set-ups while counting CG iterations (a count that does not
+depend on machine load), and timing some of them on a quiet box (load average 3-5 including
+the run itself), showed where the time goes:
+
+- The solve is nearly the whole iteration, and its wall time is proportional to the CG
+  iterations: 0.41-0.70 us per DOF and CG iteration (summed over the load cases) on every
+  set-up, the table's box included (0.48). So the cost of a set-up is its CG count.
+- CG iterations per solve and load case (mean over the first 20-40 SIMP iterations): the
+  40x30x25 box at vf 0.3 14 (the table's reference); compact parts with large supports 7-14
+  (bike mount, FSAE upright, robot link, GE bracket at vf 0.15); GE bracket at vf 0.07 22;
+  slender domains 26-43 (cantilevers 120x16x24 / 120x24x16 / 120x30x12, footbridge
+  122x17x26 at vf 0.12 and 0.03, drone arm 122x32x14), 62 for the 102k footbridge, and still
+  rising at the end of the window (footbridge 43k: 19 -> 46 within 20 iterations).
+- Thin parts below ~50k elements end up on the banded Cholesky (auto switches when CG gets
+  more expensive than one factorization): extra load cases are then nearly free.
+- stress_limit costs x2.2 (FSAE upright, 4 cases: 1.82 -> 3.70 s/it, the verifier measured
+  1.69 -> 3.76), mma alone ~x1.05, the overhang filter x1.3 (bike mount: CG 7 -> 9 per case,
+  1.94 -> 2.52 CPU-s/it). Heaviside and continuation did not change the cost measurably
+  (x1.1 is kept for heaviside).
+- The first iteration costs 1-5 normal iterations (pattern, multigrid set-up, cold CG start;
+  the GE bracket's 4-case first iteration took 30 s).
+
+`fem.estimate_seconds_per_iter(n, n_cases, stress=, overhang=, projection=, mma=, extent=,
+volfrac=)` keeps the box table as the one-case base and multiplies it by
+
+    0.1 + 0.9 * min(n_cases * cg, band)    (x2.2 stress, else x1.1 mma; x1.3 overhang; x1.1 heaviside)
+    cg   = min(6, (1 + 0.17 * (n / 30k)^0.3 * max(0, aspect - 2)) * (1 + 0.8 * (0.3 - clip(vf, 0.05, 0.3)) / 0.3))
+    band = (BAND_US_PER_BW * bw - BAND_US_OFFSET) / (GMG_US_PER_IT * 14),  bw = 6 x cross-section nodes
+
+with `aspect` = longest / shortest side of the active bounding box (`extent`; None = the
+table's box) and the band term only below `BAND_MAX_DOFS` (solver.py's own cost model, so the
+estimate follows the solver's choice). `estimate_total_seconds` = per iteration x
+(max_iter + 2): runs almost always reach max_iter. `voxel_stats` (`build.project_voxel_stats`)
+and the run's stats fill `est_sec_per_iter` and `est_total_s` from the project's load cases
+and params. Both assume an otherwise idle machine; other jobs slow a run down about in
+proportion to the load average.
+
+Estimate vs measured, s/iteration. "customer": the customers' mean `t_iter` over the run;
+"/2": halved for the foreign load as a rough idle equivalent (they ran 2 optimizations at a
+time on 4 cores plus other jobs; runs made at load 2-5, the footbridge probes and B-series,
+need no halving, so the estimate looks high there); "measured": this re-measurement, either
+wall on the quiet box or CPU-s per iteration / 2.5 (the multithreaded speed-up; / 1 on the
+single-threaded band) under load, over 15-40 iterations. Flags: O overhang, H heaviside,
+S stress_limit (mma), C continuation.
+
+New estimate within 2x of every quiet/CPU re-measurement (14 of 14, median ratio 1.31, the
+drone arm lowest at 0.62) and of 29 of 38 halved customer means (median 1.36; the old estimate:
+13 of 38, median 0.32). The 200k footbridge probes (12 and 5 iterations) read 3.3-3.6x of the
+halved mean, but t_iter was still climbing (5.4 -> 10.7 s by iteration 12, the verifier's
+steady state ~10.7 s) against 13.7 estimated.
+
+| customer | run | elements | cases | vf | flags | customer | /2 | old est | new est | measured | est total s |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|---:|
+| bike-mount | 4052d40d36a4 | 28,010 | 2 | 0.25 | O | 2.86 | 1.43 | 0.66 | **1.84** | 1.01 (CPU) | 187 |
+| bike-mount | 4fb6bf8f6958 | 28,010 | 2 | 0.25 | OH | 3.08 | 1.54 | 0.66 | **2.02** |  | 206 |
+| bike-mount | 526c189312a8 | 28,010 | 2 | 0.25 | - | 2.15 | 1.07 | 0.66 | **1.41** | 0.79 (wall) | 144 |
+| bike-mount | 888a3ef61a07 | 62,272 | 2 | 0.25 | O | 4.47 | 2.23 | 1.25 | **3.49** |  | 286 |
+| drone-arm | 1330ca30b68c | 26,264 | 2 | 0.18 | - | 7.70 | 3.85 | 0.63 | **3.49** | 5.62 (wall) | 356 |
+| drone-arm | 3d597136b822 | 3,310 | 2 | 0.18 | - | 0.24 | 0.12 | 0.10 | **0.16** |  | 16 |
+| drone-arm | 411913b081b8 | 26,264 | 2 | 0.18 | O | 6.42 | 3.21 | 0.63 | **4.54** |  | 463 |
+| drone-arm | 8b75d3b8eb6b | 26,264 | 2 | 0.18 | O | 4.25 | 2.12 | 0.63 | **4.54** |  | 463 |
+| drone-arm | c76faaecc8bd | 3,286 | 2 | 0.18 | - | 0.19 | 0.10 | 0.10 | **0.15** |  | 16 |
+| drone-arm | d0d8d750fe6e | 26,264 | 2 | 0.18 | - | 8.31 | 4.16 | 0.63 | **3.49** |  | 356 |
+| footbridge | 11a27fb2d826 | 12,800 | 2 | 0.12 | - | 1.02 | 0.51 | 0.36 | **0.98** |  | 100 |
+| footbridge | 687c08dd56bb | 43,200 | 1 | 0.03 | C | 2.72 | 1.36 | 0.93 | **3.06** |  | 312 |
+| footbridge | 76bdb2656f55 | 102,400 | 2 | 0.12 | - | 20.06 | 10.03 | 1.94 | **12.98** |  | 286 |
+| footbridge | 7b6557b608c1 | 200,000 | 1 | 0.12 | - | 7.65 | 3.82 | 3.57 | **13.67** |  | 191 |
+| footbridge | 9f9c87e834b9 | 102,400 | 1 | 0.12 | - | 6.89 | 3.44 | 1.94 | **6.59** | 9.16 (CPU) | 145 |
+| footbridge | a3c8e8ee37f8 | 200,000 | 2 | 0.12 | - | 16.53 | 8.26 | 3.57 | **26.98** |  | 189 |
+| footbridge | ba1439011bed | 43,200 | 1 | 0.12 | - | 3.25 | 1.63 | 0.93 | **2.73** | 2.28 (wall) | 279 |
+| footbridge | ba43c19028a2 | 43,200 | 1 | 0.03 | - | 2.83 | 1.42 | 0.93 | **3.06** | 2.09 (CPU) | 312 |
+| footbridge | c9a0ffbb2f72 | 43,200 | 1 | 0.12 | H | 2.52 | 1.26 | 0.93 | **3.00** |  | 306 |
+| footbridge | cc6919d1bd03 | 43,200 | 2 | 0.12 | - | 11.79 | 5.90 | 0.93 | **5.37** |  | 548 |
+| footbridge | edb67528b8f2 | 12,800 | 1 | 0.12 | - | 1.26 | 0.63 | 0.36 | **0.88** | 0.89 (CPU) | 90 |
+| fsae-upright | 5067264ddaa6 | 41,062 | 4 | 0.25 | - | 6.61 | 3.31 | 0.89 | **4.30** |  | 267 |
+| fsae-upright | 84d2af500ceb | 24,460 | 4 | 0.25 | S | 9.84 | 4.92 | 0.59 | **6.08** | 3.70 (wall) | 498 |
+| fsae-upright | 9156ff47f4b0 | 24,460 | 4 | 0.25 | S | 11.88 | 5.94 | 0.59 | **6.08** |  | 620 |
+| fsae-upright | b215d8d80e05 | 24,460 | 4 | 0.12 | - | 5.66 | 2.83 | 0.59 | **3.59** |  | 187 |
+| fsae-upright | c8830b0dbbe3 | 24,460 | 4 | 0.25 | - | 3.90 | 1.95 | 0.59 | **2.76** | 1.82 (wall) | 226 |
+| fsae-upright | da4d453380cc | 24,460 | 3 | 0.25 | - | 2.73 | 1.37 | 0.59 | **2.09** |  | 213 |
+| ge-bracket | 04df4bc86f1b | 23,682 | 4 | 0.15 | - | 5.29 | 2.65 | 0.57 | **3.30** | 2.17 (CPU) | 337 |
+| ge-bracket | 2d4bf06268c4 | 51,134 | 4 | 0.15 | - | 9.77 | 4.89 | 1.06 | **6.34** |  | 393 |
+| ge-bracket | 6e2970fdd6cf | 23,682 | 4 | 0.07 | - | 10.18 | 5.09 | 0.57 | **3.80** | 3.31 (CPU) | 236 |
+| robot-link | 2817e31a5f07 | 11,376 | 3 | 0.30 | H | 2.07 | 1.04 | 0.32 | **1.27** |  | 130 |
+| robot-link | 35e0d89ada43 | 11,376 | 3 | 0.30 | OH | 1.61 | 0.81 | 0.32 | **1.65** |  | 169 |
+| robot-link | 36245713888d | 11,376 | 3 | 0.30 | SH | 3.62 | 1.81 | 0.32 | **2.80** | 3.20 (CPU) | 285 |
+| robot-link | 6e55a42ae9e7 | 11,376 | 3 | 0.30 | H | 2.47 | 1.24 | 0.32 | **1.27** | 1.67 (CPU) | 130 |
+| robot-link | 8a833a218786 | 27,085 | 3 | 0.30 | H | 2.25 | 1.12 | 0.64 | **2.67** | 1.89 (wall) | 272 |
+| robot-link | ceb56fbdad73 | 11,376 | 3 | 0.30 | - | 1.96 | 0.98 | 0.32 | **1.16** |  | 118 |
+| robot-link | ee98a8ff7ed7 | 27,085 | 3 | 0.30 | H | 5.38 | 2.69 | 0.64 | **2.67** |  | 272 |
+| robot-link | f656d51f2865 | 11,376 | 3 | 0.30 | SH | 2.71 | 1.35 | 0.32 | **2.80** |  | 285 |
+
+Cantilevers (quiet box, 20 iterations, measured / estimate): 120x16x24 1.87 / 1.91, 120x24x16
+1.94 / 1.91, 120x30x12 2.37 / 2.19 s/it. `tests/test_estimate.py` checks the factors and that
+`voxel_stats` and the run report the same estimate; its slow test times a 4-case 40x30x25
+box against the estimate (within 2x).

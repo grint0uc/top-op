@@ -19,10 +19,12 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import trimesh
 
+from topop.core import symcheck
 from topop.core.problem import (
     Grid,
     Load,
@@ -36,10 +38,10 @@ from topop.core.selection import facet_faces, resolve_selection
 from topop.core.step import facet_triangles
 from topop.core.voxelize import (
     apply_transform,
-    build_domain,
     domain_grid,
     domain_stats,
     transform_matrix,
+    voxelize_domain,
 )
 from topop.server.schemas import MaterialSpec, ParamsSpec, ProjectIn
 
@@ -72,6 +74,10 @@ class BuiltDomain:
     meshes_world: dict[str, trimesh.Trimesh]
     # untransformed meshes under the keys of `meshes_world` (empty: facets resolve on the world mesh)
     meshes_raw: dict[str, trimesh.Trimesh] = field(default_factory=dict, kw_only=True)
+    # int16 per cell: index into zone_labels/zone_modes of the zone that set it, -1 none
+    zone: np.ndarray | None = field(default=None, kw_only=True)
+    zone_labels: list[str] = field(default_factory=list, kw_only=True)  # "B3 (bolt heads)"
+    zone_modes: list[str] = field(default_factory=list, kw_only=True)
 
 
 @dataclass
@@ -139,23 +145,70 @@ def domain_key(project: ProjectIn) -> str:
     d = project.design_mesh
     payload = {
         "design": None if d is None else [d.mesh_id, d.path, list(d.transform)],
-        "refs": [[r.id, r.mesh_id, r.path, list(r.transform), r.mode] for r in project.ref_models],
+        # name: the zone warnings (cached with the domain) name each body "B3 (name)"
+        "refs": [
+            [r.id, r.mesh_id, r.path, list(r.transform), r.mode, r.name] for r in project.ref_models
+        ],
         "grid": project.grid.model_dump(),
         "dtype": project.params.dtype,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def estimate_sec_per_iter(n_active: int) -> float:
+def estimate_sec_per_iter(n_active: int, n_cases: int = 1, **kw) -> float:
+    """`fem.estimate_seconds_per_iter` (keywords: stress, overhang, projection, mma, extent,
+    volfrac)."""
     try:
         from topop.core import fem
 
         fn = getattr(fem, "estimate_seconds_per_iter", None)
         if fn is not None:
-            return float(fn(n_active))
+            return float(fn(n_active, n_cases, **kw))
     except ImportError:
         pass
-    return max(0.05, 2e-4 * n_active)
+    return max(0.05, 2e-4 * n_active * n_cases)
+
+
+def active_extent(active: np.ndarray) -> tuple[int, int, int]:
+    """Sides (in cells) of the active region's bounding box."""
+    ext = []
+    for a in range(3):
+        idx = np.flatnonzero(np.asarray(active).any(axis=tuple(k for k in range(3) if k != a)))
+        ext.append(int(idx[-1] - idx[0] + 1) if idx.size else 1)
+    return ext[0], ext[1], ext[2]
+
+
+def run_estimates(project: ProjectIn, active: np.ndarray, n_active: int) -> dict:
+    """`est_sec_per_iter` and `est_total_s` (max_iter iterations plus set-up) for the project's
+    load cases and params, on an otherwise idle machine."""
+    from topop.core import fem
+
+    p = project.params
+    n_cases = max(1, len({ld.case for ld in project.loads}))
+    kw = {
+        "stress": p.stress_limit is not None,
+        "overhang": p.overhang is not None,
+        "projection": bool(p.heaviside),
+        "mma": p.optimizer == "mma" or p.stress_limit is not None,
+        "extent": active_extent(active),
+        "volfrac": float(p.volfrac),
+    }
+    out = {"est_sec_per_iter": estimate_sec_per_iter(n_active, n_cases, **kw)}
+    total = getattr(fem, "estimate_total_seconds", None)
+    out["est_total_s"] = (
+        float(total(n_active, int(p.max_iter), n_cases, **kw)) if total is not None else None
+    )
+    return out
+
+
+def zone_labels(project: ProjectIn) -> list[str]:
+    """Body label per reference model, as list_entities numbers them: "B3 (bolt heads)"."""
+    d = project.design_mesh
+    first = 2 if d is not None and d.mesh_id else 1
+    out = []
+    for i, ref in enumerate(project.ref_models):
+        out.append(f"B{first + i} ({ref.name})" if ref.name else f"B{first + i}")
+    return out
 
 
 def estimate_bytes(n_active: int, dtype: str = "float64", n_cases: int = 1) -> int:
@@ -224,16 +277,19 @@ def build_domain_from_project(
     design = meshes_world[DESIGN]
     warnings: list[str] = []
     refs: list[tuple[trimesh.Trimesh, str]] = []
-    for ref in project.ref_models:
+    labels: list[str] = []
+    for ref, label in zip(project.ref_models, zone_labels(project), strict=True):
         mesh = meshes_world.get(f"ref:{ref.id}")
         if mesh is None:
-            warnings.append(f"reference model {ref.name or ref.id!r} has no mesh; ignored")
+            warnings.append(f"reference model {label} has no mesh; ignored")
         else:
             refs.append((mesh, ref.mode))
+            labels.append(label)
     eal, padding = project.grid.elements_along_longest, project.grid.padding
     _check_voxel_memory(project, domain_grid(design, refs, eal, padding))
-    grid, active, passive, w = build_domain(design, refs, eal, padding)
-    warnings += w
+    vox = voxelize_domain(design, refs, eal, padding, labels)
+    grid, active, passive = vox.grid, vox.active, vox.passive
+    warnings += vox.warnings
     if not design.is_watertight and not any("watertight" in s for s in warnings):
         warnings.append("design mesh is not watertight; the voxelization may be approximate")
     stats = domain_stats(grid, active, passive)
@@ -241,9 +297,95 @@ def build_domain_from_project(
     warnings += size_warnings(n_active)
     stats["est_bytes"] = estimate_bytes(n_active, project.params.dtype)
     stats["est_sec_per_iter"] = estimate_sec_per_iter(n_active)
+    stats["est_total_s"] = None  # needs the loads and params: `project_voxel_stats`
     stats["warnings"] = list(warnings)
     raw = getattr(meshes_world, "raw", {})
-    return BuiltDomain(grid, active, passive, stats, warnings, meshes_world, meshes_raw=raw)
+    return BuiltDomain(
+        grid,
+        active,
+        passive,
+        stats,
+        warnings,
+        meshes_world,
+        meshes_raw=raw,
+        zone=vox.zone,
+        zone_labels=labels,
+        zone_modes=[mode for _, mode in refs],
+    )
+
+
+def symmetric_passive(project: ProjectIn, domain: BuiltDomain) -> np.ndarray:
+    """The domain's passive mask, made mirror-symmetric (within the active domain) for the
+    project's symmetry planes; unchanged without planes."""
+    planes = run_params(project.params).symmetry
+    if not planes:
+        return domain.passive
+    snapped = symcheck.snap_planes(domain.grid, domain.active, planes)
+    return symcheck.symmetrize_passive(domain.active, domain.passive, snapped)[0]
+
+
+def symmetry_warnings(
+    project: ProjectIn,
+    domain: BuiltDomain,
+    loads: Sequence,
+    supports: Sequence,
+    check_domain: bool = True,
+) -> list[str]:
+    """symcheck warnings for the project's planes; `loads` / `supports` are core Load / Support
+    (or the same attributes), one per project load / support."""
+    planes = run_params(project.params).symmetry
+    if not planes:
+        return []
+    return symcheck.check(
+        domain.grid,
+        domain.active,
+        domain.passive,
+        planes,
+        loads=loads,
+        load_labels=[f"L{i + 1}" for i in range(len(loads))],
+        supports=supports,
+        support_labels=[f"F{i + 1}" for i in range(len(supports))],
+        zone=domain.zone,
+        zone_labels=domain.zone_labels,
+        zone_modes=domain.zone_modes,
+        domain=check_domain,
+    )
+
+
+def _passive_counts(active: np.ndarray, passive: np.ndarray) -> dict:
+    return {
+        "n_free": int((active & (passive == 0)).sum()),
+        "n_passive_solid": int((active & (passive == 1)).sum()),
+        "n_passive_void": int((active & (passive == -1)).sum()),
+    }
+
+
+def project_voxel_stats(project: ProjectIn, domain: BuiltDomain) -> dict:
+    """`VoxelStats` fields of the project: the domain's stats, the time estimate for its load
+    cases and params, and every warning (domain, empty selections, params, symmetry)."""
+    load_nodes, support_nodes, warnings, errors = resolve_project_selections(project, domain)
+    loads = [
+        SimpleNamespace(
+            nodes=n,
+            force=tuple(ld.force),
+            moment=tuple(getattr(ld, "moment", None) or (0.0, 0.0, 0.0)),
+            point=getattr(ld, "point", None),
+            weights=None,
+            case=ld.case,
+        )
+        for ld, n in zip(project.loads, load_nodes, strict=True)
+    ]
+    supports = [
+        SimpleNamespace(nodes=n, fix=tuple(sp.fix))
+        for sp, n in zip(project.supports, support_nodes, strict=True)
+    ]
+    sym = symmetry_warnings(project, domain, loads, supports)
+    passive = symmetric_passive(project, domain)
+    stats = {**domain.stats, **_passive_counts(domain.active, passive)}
+    stats.update(run_estimates(project, domain.active, int(stats["n_active"])))
+    notes = params_warnings(project.params)
+    stats["warnings"] = [*domain.warnings, *warnings, *errors, *notes, *sym]
+    return stats
 
 
 def step_facets_to_faces(sel: Mapping, meshes: Mapping[str, trimesh.Trimesh]) -> Mapping:
@@ -345,6 +487,27 @@ def material(spec: MaterialSpec) -> Material:
     return Material(E=spec.E, nu=spec.nu)
 
 
+def _apply_symmetry(project: ProjectIn, domain: BuiltDomain, problem: Problem) -> list[str]:
+    """Symmetry warnings for the built loads/supports (the domain asymmetry is reported by the
+    optimizer itself); makes `problem.passive` mirror-symmetric."""
+    if not project.params.symmetry:
+        return []
+    loads = [
+        SimpleNamespace(
+            nodes=pl.nodes,
+            force=pl.force,
+            moment=getattr(pl, "moment", (0.0, 0.0, 0.0)),
+            point=getattr(pl, "point", None),
+            weights=getattr(pl, "weights", None),
+            case=ld.case,
+        )
+        for ld, pl in zip(project.loads, problem.loads, strict=True)
+    ]
+    out = symmetry_warnings(project, domain, loads, problem.supports, check_domain=False)
+    problem.passive = symmetric_passive(project, domain)
+    return out
+
+
 def build_problem(
     project: ProjectIn,
     meshes_world: dict[str, trimesh.Trimesh],
@@ -377,15 +540,21 @@ def build_problem(
             for sp, n in zip(project.supports, support_nodes, strict=True)
         ],
     )
+    sym_warnings = _apply_symmetry(project, domain, problem)
     issues = sel_errors + problem.validate()
     if issues:
         raise ProblemInvalid(issues)
-    warnings = [*domain.warnings, *sel_warnings, *params_warnings(project.params)]
+    warnings = [*domain.warnings, *sel_warnings, *params_warnings(project.params), *sym_warnings]
+    stats = {
+        **domain.stats,
+        **_passive_counts(problem.active, problem.passive),
+        **run_estimates(project, domain.active, int(domain.stats["n_active"])),
+    }
     return BuiltProblem(
         grid=domain.grid,
         active=domain.active,
-        passive=domain.passive,
-        stats={**domain.stats, "est_bytes": est, "warnings": list(warnings)},
+        passive=problem.passive,
+        stats={**stats, "est_bytes": est, "warnings": list(warnings)},
         warnings=warnings,
         meshes_world=domain.meshes_world,
         meshes_raw=domain.meshes_raw,

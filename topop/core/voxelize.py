@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import os
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -363,39 +364,76 @@ def build_domain(
     ref_models: Sequence[tuple[trimesh.Trimesh, str]],
     elements_along_longest: int,
     padding: int = 1,
+    labels: Sequence[str] | None = None,
 ) -> tuple[Grid, np.ndarray, np.ndarray, list[str]]:
     """World-space meshes -> (grid, active, passive, warnings).
 
     Grid = `domain_grid`. active = design ∪ keep_in, minus keep_out; passive = 1 on keep_in,
-    0 elsewhere.
+    0 elsewhere. `labels` (one per reference model, e.g. "B3 'bolt heads'") name the zones in
+    the warnings ("keep_out B3 'bolt heads' removes no elements"); default: the index within each
+    mode ("keep_out 0 ...").
     """
+    d = voxelize_domain(design_mesh, ref_models, elements_along_longest, padding, labels)
+    return d.grid, d.active, d.passive, d.warnings
+
+
+@dataclass
+class DomainVoxels:
+    grid: Grid
+    active: np.ndarray  # bool (nx,ny,nz)
+    passive: np.ndarray  # int8 (nx,ny,nz)
+    warnings: list[str]
+    # int16 (nx,ny,nz): index into ref_models of the zone that last set the cell (keep_in: made
+    # it passive solid; keep_out: removed it from the domain), -1 none. None without zones.
+    zone: np.ndarray | None = None
+
+
+def voxelize_domain(
+    design_mesh: trimesh.Trimesh,
+    ref_models: Sequence[tuple[trimesh.Trimesh, str]],
+    elements_along_longest: int,
+    padding: int = 1,
+    labels: Sequence[str] | None = None,
+) -> DomainVoxels:
+    """`build_domain` plus the per-cell zone owner (for warnings that name a zone)."""
     grid = domain_grid(design_mesh, ref_models, elements_along_longest, padding)
-    keep_in = [m for m, mode in ref_models if mode == "keep_in" and len(m.faces)]
-    keep_out = [m for m, mode in ref_models if mode == "keep_out" and len(m.faces)]
+    if labels is not None and len(labels) != len(ref_models):
+        raise ValueError("one label per reference model")
+    names: list[str] = []
+    seen = {"keep_in": 0, "keep_out": 0}
+    for i, (_, mode) in enumerate(ref_models):
+        names.append(f"{mode} {labels[i] if labels is not None else seen[mode]}")
+        seen[mode] += 1
+    order = [i for i, (m, mode) in enumerate(ref_models) if mode == "keep_in" and len(m.faces)]
+    order += [i for i, (m, mode) in enumerate(ref_models) if mode == "keep_out" and len(m.faces)]
     warnings: list[str] = []
     active, w = voxelize_mesh(design_mesh, grid)
     warnings += [f"design: {s}" for s in w]
     if not active.any():
         warnings.append("design mesh produced no elements; increase the resolution")
     passive = np.zeros(grid.shape, dtype=np.int8)
-    for i, m in enumerate(keep_in):
+    zone = np.full(grid.shape, -1, dtype=np.int16) if order else None
+    for i in order:
+        m, mode = ref_models[i]
         mask, w = voxelize_mesh(m, grid)
-        warnings += [f"keep_in {i}: {s}" for s in w]
-        if not mask.any():
-            warnings.append(f"keep_in {i} covers no element centers")
-        active |= mask
-        passive[mask] = 1
-    for i, m in enumerate(keep_out):
-        mask, w = voxelize_mesh(m, grid)
-        warnings += [f"keep_out {i}: {s}" for s in w]
-        if not (mask & active).any():
-            warnings.append(f"keep_out {i} removes no elements")
-        active &= ~mask
-        passive[mask] = 0
+        warnings += [f"{names[i]}: {s}" for s in w]
+        if mode == "keep_in":
+            if not mask.any():
+                warnings.append(f"{names[i]} covers no element centers")
+            active |= mask
+            passive[mask] = 1
+            zone[mask] = i
+        else:
+            hit = mask & active
+            if not hit.any():
+                warnings.append(f"{names[i]} removes no elements")
+            active &= ~mask
+            passive[mask] = 0
+            zone[hit] = i
     n_comp = ndimage.label(active, structure=np.ones((3, 3, 3), dtype=bool))[1]
     if n_comp > 1:
         warnings.append(f"active region has {n_comp} disconnected parts")
-    return grid, active, passive, warnings
+    return DomainVoxels(grid, active, passive, warnings, zone)
 
 
 def node_element_count(active: np.ndarray) -> np.ndarray:

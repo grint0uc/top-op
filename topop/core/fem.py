@@ -542,19 +542,84 @@ class Assembler:
 _SEC_PER_ITER = np.array(
     [[0, 0.01], [4_800, 0.14], [12_000, 0.34], [30_000, 0.7], [100_000, 1.9], [250_000, 4.4]]
 )
+# Factors on top of the table (one load case, OC, vf 0.3, box-like), fitted to the runs in
+# docs/PERF.md "v0.4: time estimate per set-up". An iteration costs a fixed part (assembly,
+# filter, update: _FIXED_SHARE of the table) plus, per load case, the multigrid CG solve, whose
+# iteration count relative to the table's boxes (~14 per solve) grows with slenderness and low
+# volfrac; or one banded factorization for all cases when that is cheaper (solver "auto").
+_FIXED_SHARE = 0.1
+_STRESS = 2.2  # adjoint solve + stress evaluation + p-norm bookkeeping
+_MMA = 1.1
+_OVERHANG = 1.3  # AM filter forward + adjoint sweeps, plus more CG iterations (sharper field)
+_PROJECTION = 1.1
+_SLENDER = 0.17  # CG count + this per unit of aspect ratio above 2
+_SPARSE = 0.8  # CG count x (1 + this x (0.3 - vf) / 0.3), vf clipped to [0.05, 0.3]
+_CG_MAX = 6.0
+_CG_TABLE = 14.0  # CG iterations per solve behind the table (40x30x25 at vf 0.3)
+_BW_PER_CROSS = 6.0  # band bandwidth / nodes in the cross-section (3 DOFs, ordering slack)
+_SETUP_ITERS = 2.0  # first iteration: pattern, multigrid set-up, cold CG start
 
 
-def estimate_seconds_per_iter(nel_active: int) -> float:
-    """Seconds per SIMP iteration (whole iteration, average over a run) for a box-like domain.
+def estimate_seconds_per_iter(
+    nel_active: int,
+    n_cases: int = 1,
+    *,
+    stress: bool = False,
+    overhang: bool = False,
+    projection: bool = False,
+    mma: bool = False,
+    extent: tuple[int, int, int] | None = None,
+    volfrac: float = 0.3,
+) -> float:
+    """Seconds per SIMP iteration (whole iteration, average over a run) on an idle machine.
 
-    Piecewise-linear fit of measurements on the 4-core CI VM (proxy for an M1, see PERF.md);
-    extrapolated linearly above the last point.
+    Base: piecewise-linear fit of box-like one-case runs on the 4-core CI VM (proxy for an M1,
+    see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (the
+    solve repeats per case), the CG growth of slender and low-volfrac domains (`extent`: the
+    active bounding box in cells; None = a cube), the stress constraint (adjoint solve), mma,
+    the overhang filter and Heaviside projection.
     """
+    from topop.core.solver import BAND_MAX_DOFS, BAND_US_OFFSET, BAND_US_PER_BW, GMG_US_PER_IT
+
     n = float(max(0, nel_active))
     x, y = _SEC_PER_ITER[:, 0], _SEC_PER_ITER[:, 1]
     if n > x[-1]:
-        return float(y[-1] + (n - x[-1]) * (y[-1] - y[-2]) / (x[-1] - x[-2]))
-    return float(np.interp(n, x, y))
+        base = float(y[-1] + (n - x[-1]) * (y[-1] - y[-2]) / (x[-1] - x[-2]))
+    else:
+        base = float(np.interp(n, x, y))
+    ext = sorted(max(1, int(e)) for e in extent) if extent is not None else None
+    solve = max(1, int(n_cases)) * _cg_ratio(ext[2] / ext[0] if ext else 1.0, volfrac, n)
+    if ext and 3.6 * n < BAND_MAX_DOFS:  # auto may factor thin parts (one band for all cases)
+        bw = _BW_PER_CROSS * (ext[0] + 1) * (ext[1] + 1)
+        band = (BAND_US_PER_BW * bw - BAND_US_OFFSET) / (GMG_US_PER_IT * _CG_TABLE)
+        solve = min(solve, max(band, 0.1))
+    f = _FIXED_SHARE + (1.0 - _FIXED_SHARE) * solve
+    if stress:
+        f *= _STRESS
+    elif mma:
+        f *= _MMA
+    if overhang:
+        f *= _OVERHANG
+    if projection:
+        f *= _PROJECTION
+    return base * f
+
+
+def _cg_ratio(aspect: float, volfrac: float, n: float = 30_000.0) -> float:
+    """CG iterations per solve relative to the table's boxes: multigrid fits slender domains
+    badly (worse on bigger grids), and thin members (low volfrac) raise the contrast. 1 for
+    boxes at vf 0.3."""
+    grow = (max(n, 1.0) / 30_000.0) ** 0.3
+    slender = 1.0 + _SLENDER * grow * max(0.0, float(aspect) - 2.0)
+    vf = min(max(float(volfrac), 0.05), 0.3)
+    return min(slender * (1.0 + _SPARSE * (0.3 - vf) / 0.3), _CG_MAX)
+
+
+def estimate_total_seconds(nel_active: int, n_iter: int, n_cases: int = 1, **kw) -> float:
+    """Expected wall time of a run of `n_iter` iterations (runs rarely stop before max_iter):
+    `estimate_seconds_per_iter` per iteration plus the first iteration's set-up."""
+    per = estimate_seconds_per_iter(nel_active, n_cases, **kw)
+    return per * (max(0, int(n_iter)) + _SETUP_ITERS)
 
 
 _ELEM_CHUNK = 4096  # elements per pattern-building chunk (~20 MB of temporaries)
