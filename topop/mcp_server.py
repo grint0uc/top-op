@@ -248,6 +248,8 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
             out["case_compliance"] = hist[-1].case_compliance
         if hist[-1].case_stress_max is not None:
             out["case_stress_max"] = hist[-1].case_stress_max
+        if "case_compliance" in out or "case_stress_max" in out:
+            out["cases"] = session.run_cases(info.id)  # project case number of each entry
     if info.stats:
         s = info.stats
         out["grid"] = {"shape": [s.nx, s.ny, s.nz], "h": s.h, "n_active": s.n_active}
@@ -704,13 +706,15 @@ def create_server(session: Session | None = None) -> MCPServer:
         needs more iterations or a higher limit), wall seconds, and the history every 10th iteration
         plus the last (with stress_max and constraint per iteration). With symmetry/overhang/
         stress_limit set the run is slower and may need 100+ iterations to settle. With several
-        load cases, case_compliance / case_stress_max give the last iteration per case
-        (compliance is their sum). `checks` describes the part thresholded at density 0.5
-        (n_bodies, face_pieces, sealed cavities) and `warnings` then also says when the result
-        falls apart: a keep-in body or a piece not connected to the part, a load/support whose
-        nodes touch no solid element, sealed cavities (resin/powder traps). Act on those before
-        exporting. Raises with the issue list if the project is not runnable (no loads/supports,
-        a selection that resolves to 0 nodes, ...)."""
+        load cases, case_compliance / case_stress_max give the last iteration per case, in the
+        order of `cases` (the project case numbers; compliance is their sum). `checks`
+        describes the part thresholded at density 0.5 (n_bodies, face_pieces, sealed cavities)
+        and `warnings` then also says when the result falls apart: a keep-in body or a piece not
+        connected to the part, a load with nodes that touch no solid element, a support that no
+        solid touches at all, sealed cavities (resin/powder traps). Act on those before
+        exporting. A support face the part uses only in part is normal and not a warning.
+        Raises with the issue list if the project is not runnable (no loads/supports, a
+        selection that resolves to 0 nodes, ...)."""
         cancel = threading.Event()
         total = max_iter or session.get_project(project_id).params.max_iter
 
@@ -846,7 +850,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         `at_bc` = true when the max sits on an element touching a load or support node: that peak
         is set by the point-like boundary condition (a singularity), not by the design; quote
         `max_excluding_bc` (with `location_excluding_bc`) against yield instead. With several load
-        cases, `case_compliance` and `case_stress_max` give the values per case.
+        cases, `case_compliance` and `case_stress_max` give the values per case, in the order of
+        `cases` (the project case numbers).
         The full field is in result.vti ("stress") and density.npz."""
         return session.stress_summary(run_id)
 

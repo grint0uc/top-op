@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 
 import numpy as np
 from fastapi import Request
@@ -79,17 +80,19 @@ def solid_checks(
     rho: np.ndarray,
     load_nodes: list[np.ndarray],
     support_nodes: list[np.ndarray],
-    meshes_world: dict | None = None,
+    meshes_world: dict | Callable[[], dict | None] | None = None,
     threshold: float = 0.5,
 ) -> dict:
     """`core.solidcheck.solid_report` with the project's labels: L#/F# in project order, keep-in
-    reference models as B# (voxelized only when a separate body holds passive solid)."""
+    reference models as B# (voxelized only when a separate body holds passive solid; a callable
+    `meshes_world` is only called then too)."""
     n = 2 if project.design_mesh is not None and project.design_mesh.mesh_id else 1
 
     def keep_in() -> dict[str, np.ndarray]:
         masks = {}
+        world = meshes_world() if callable(meshes_world) else meshes_world
         for i, ref in enumerate(project.ref_models):
-            mesh = (meshes_world or {}).get(f"ref:{ref.id}")
+            mesh = (world or {}).get(f"ref:{ref.id}")
             if ref.mode == "keep_in" and mesh is not None:
                 masks[f"B{n + i}"] = voxelize_mesh(mesh, grid)[0] & active
         return masks

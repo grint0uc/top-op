@@ -329,7 +329,9 @@ def test_iteration_record_and_summary_carry_per_case_values():
     assert rec.case_compliance == [2.0, 3.0] and rec.case_stress_max == [1.5, 2.0]
     assert iteration_record(IterationInfo(1, 1.0, 0.3, 0.1, 0.0)).case_compliance is None
     run = RunInfo(id="x", project_id="p", status="done", created_at="t", history=[rec])
-    stub = type("S", (), {"run_outcome": staticmethod(lambda rid: {})})()  # needs run_outcome only
+    stub = type(
+        "S", (), {"run_outcome": staticmethod(lambda rid: {}), "run_cases": lambda self, r: [0, 1]}
+    )()  # needs run_outcome and run_cases only
     out = summarize_run(stub, run)
     assert out["case_compliance"] == [2.0, 3.0] and out["case_stress_max"] == [1.5, 2.0]
 
@@ -376,3 +378,107 @@ def test_mesh_source_survives_reupload_without_source(tmp_path: Path, examples_d
     assert store.mesh_source(info.id) == "/abs/a.stl"
     assert Store(tmp_path / "d").mesh_source(info.id) == "/abs/a.stl"
     assert store.mesh_source("0123456789abcdef") is None
+
+
+# ---- review follow-ups --------------------------------------------------------------------------
+
+
+def test_partly_used_support_is_data_not_a_warning(bar):
+    g, rho, active, passive, loads, _ = bar
+    wide = {"F1": nodes_of(g, [0], range(11), range(11))}  # clamp face wider than the bar
+    r = solid_report(rho, active, passive, g, {"L1": loads["L1"]}, wide)
+    assert r["boundaries"]["F1"]["off_solid"] == 121 - 25
+    assert not any(w.startswith("F1") for w in r["warnings"]), r["warnings"]
+    # a load half on void still warns; a support on no solid at all still warns
+    r = solid_report(rho, active, passive, g, {"L3": loads["L3"]}, {"F2": loads["L2"]})
+    assert any(w.startswith("L3: 25 of 50 nodes") for w in r["warnings"])
+    assert any(w.startswith("F2: no solid element") for w in r["warnings"])
+
+
+def test_max_rho_off_never_prints_as_the_threshold(bar):
+    g, rho, active, passive, loads, supports = bar
+    rho = rho.copy()
+    rho[12:20] = 0.4996  # just below 0.5 around the far half of L3
+    r = solid_report(rho, active, passive, g, {"L3": loads["L3"]}, supports)
+    assert r["boundaries"]["L3"]["max_rho_off"] == 0.499
+    assert any("max nearby 0.499)" in w for w in r["warnings"])
+
+
+def test_face_pieces_warning_ignores_a_few_corner_voxels():
+    g = Grid((0.0, 0.0, 0.0), 1.0, (30, 12, 12))
+    rho = np.zeros(g.shape)
+    rho[0:30, 2:10, 2:10] = 1.0  # 1920 voxels
+    rho[10, 10, 10] = rho[20, 1, 1] = 1.0  # two voxels hanging on by an edge
+    act, pas = np.ones(g.shape, bool), np.zeros(g.shape, np.int8)
+    r = solid_report(rho, act, pas, g, {}, {"F1": nodes_of(g, [0], range(13), range(13))})
+    assert r["face_pieces"] == 3 and r["face_weak_voxels"] == 2
+    assert not any("face-connected" in w for w in r["warnings"])
+
+
+def test_sealed_keep_out_cavity_is_not_offered_to_fill_cavities():
+    g = Grid((0.0, 0.0, 0.0), 1.0, (10, 10, 10))
+    rho = np.ones(g.shape)
+    act, pas = np.ones(g.shape, bool), np.zeros(g.shape, np.int8)
+    act[4:6, 4:6, 4:6] = False  # keep-out sealed inside the part
+    rho[1:3, 1:3, 1:3] = 0.0  # a fillable cavity
+    r = solid_report(rho, act, pas, g, {}, {"F1": nodes_of(g, [0], range(11), range(11))})
+    cav = r["cavities"]
+    assert cav["count"] == 2 and cav["fillable"] == 1 and cav["in_keep_out"] == 1
+    text = "\n".join(r["warnings"])
+    assert "1 sealed cavity, volume 8 " in text and "fill_cavities=true) fills it" in text
+    assert "keep-out or non-design space" in text and "cannot fill" in text
+    filled = fill_cavities(rho, 0.5, act)
+    assert filled[1, 1, 1] == 1.0 and filled[4, 4, 4] == 1.0  # inactive cells untouched (rho=1)
+    rho2 = rho.copy()
+    rho2[~act] = 0.0
+    assert fill_cavities(rho2, 0.5, act)[4, 4, 4] == 0.0
+
+
+def test_export_fill_counts_only_cavities_it_filled(examples_dir: Path, tmp_path: Path):
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir)
+    s.add_zone(pid, "box", [20, 10, 10], [6, 6, 6], mode="keep_out")  # sealed in a full beam
+    rid, _ = _crafted_run(s, pid, lambda c, b: np.ones(b.grid.shape))
+    before = s.get_run(rid).checks
+    assert before["cavities"]["count"] == 1 and before["cavities"]["in_keep_out"] == 1
+    _, _, rep = s.export_stl_report(rid, fill_cavities=True)
+    assert rep["filled_cavities"] == {"count": 0, "volume": 0.0}
+    assert not any("fill_cavities=true) fills" in w for w in rep["checks"]["warnings"])
+    assert any("cannot fill" in w for w in rep["checks"]["warnings"])
+
+
+def test_exports_reuse_the_run_boundaries(examples_dir: Path, tmp_path: Path, monkeypatch):
+    import topop.agent as agent_mod
+
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir)
+    rid, _ = _crafted_run(s, pid, _broken_rho, stress_of=lambda b: np.ones(b.grid.shape))
+    calls = []
+    real = agent_mod.resolve_project_selections
+    monkeypatch.setattr(
+        agent_mod, "resolve_project_selections", lambda *a: calls.append(1) or real(*a)
+    )
+    first = s.export_stl_report(rid)[2]["checks"]
+    s.export_stl_report(rid)
+    s.stress_summary(rid)
+    assert calls == []  # the finished run kept its load/support nodes
+    fresh = Session(tmp_path / "d")
+    assert fresh.export_stl_report(rid)[2]["checks"]["boundaries"] == first["boundaries"]
+    fresh.export_stl_report(rid)
+    fresh.stress_summary(rid)
+    assert calls == [1]  # after a restart: resolved once, then reused
+
+
+def test_per_case_values_name_their_project_cases(examples_dir: Path, tmp_path: Path):
+    s = Session(tmp_path / "d")
+    pid = _cantilever(s, examples_dir)
+    s.add_load(pid, LoadSpec(id="", selection=parse_selection(TIP), force=[0, 1, 0], case=3))
+    rid, _ = _crafted_run(
+        s, pid, lambda c, b: np.ones(b.grid.shape), lambda b: np.ones(b.grid.shape)
+    )
+    rec = s.store.get_run(rid)
+    rec.info.history.append(
+        iteration_record(IterationInfo(1, 3.0, 0.4, 0.1, 0.0, case_compliance=(1.0, 2.0)))
+    )
+    assert s.stress_summary(rid)["cases"] == [0, 3]
+    assert summarize_run(s, s.get_run(rid))["cases"] == [0, 3]

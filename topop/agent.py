@@ -656,6 +656,11 @@ class Session:
     def list_runs(self) -> list[RunInfo]:
         return [r.snapshot() for r in self.store.list_runs()]
 
+    def run_cases(self, run_id: str) -> list[int]:
+        """Project load-case numbers of a run, in the order of its per-case lists
+        (`case_compliance`, `case_stress_max`): the optimizer numbers the cases in use 0..k-1."""
+        return sorted({ld.case for ld in self.store.get_run(run_id).project.loads})
+
     def run_outcome(self, run_id: str) -> dict:
         """How a run of this session ended: converged | max_iter | cancelled | error, message, wall s."""
         o = self._outcomes.get(run_id)
@@ -720,8 +725,9 @@ class Session:
         report: dict[str, Any] = {}
         if fill_cavities:
             solid = np.asarray(active, dtype=bool) & (np.nan_to_num(rho) >= threshold)
-            labels, n = solidcheck.enclosed_voids(solid)
+            labels, _ = solidcheck.enclosed_voids(solid)
             filled = (labels > 0) & np.asarray(active, dtype=bool)  # keep-out cells stay empty
+            n = int(np.unique(labels[filled]).size)  # cavities wholly in keep-out are not filled
             report["filled_cavities"] = {"count": n, "volume": float(filled.sum() * grid.h**3)}
             rho = np.where(filled, 1.0, rho)
         checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
@@ -734,25 +740,37 @@ class Session:
 
     def _run_boundaries(
         self, rec: RunRecord, shape: tuple[int, ...]
-    ) -> tuple[list[np.ndarray], list[np.ndarray], dict] | None:
-        """(load nodes, support nodes, world meshes) of a run, in project order: from the live
-        problem, else resolved again on the run's project (None if its meshes are gone)."""
+    ) -> tuple[list[np.ndarray], list[np.ndarray], Callable[[], dict | None]] | None:
+        """(load nodes, support nodes, world meshes on demand) of a run, in project order: from
+        the live problem, else the nodes kept when it finished, else resolved once on the run's
+        project and kept (None if its meshes are gone)."""
         with rec.lock:
-            built = rec.built
+            built, kept = rec.built, rec.bc_nodes
         if built is not None:
             return (
                 [ld.nodes for ld in built.problem.loads],
                 [sp.nodes for sp in built.problem.supports],
-                built.meshes_world,
+                lambda: built.meshes_world,
             )
-        try:
-            domain = self.store.get_domain(rec.project)
-            loads, supports, _, _ = resolve_project_selections(rec.project, domain)
-        except (NotFoundError, ValueError, MemoryError):
-            return None
-        if tuple(domain.grid.shape) != tuple(shape):
-            return None
-        return loads, supports, domain.meshes_world
+
+        def meshes() -> dict | None:
+            try:
+                return self.store.get_domain(rec.project).meshes_world
+            except (NotFoundError, ValueError, MemoryError):
+                return None
+
+        if kept is None:
+            try:
+                domain = self.store.get_domain(rec.project)
+                loads, supports, _, _ = resolve_project_selections(rec.project, domain)
+            except (NotFoundError, ValueError, MemoryError):
+                return None
+            if tuple(domain.grid.shape) != tuple(shape):
+                return None
+            kept = (loads, supports)
+            with rec.lock:
+                rec.bc_nodes = kept
+        return kept[0], kept[1], meshes
 
     def _solid_checks(
         self,
@@ -808,7 +826,8 @@ class Session:
         `at_bc`: that element touches a load or support node (a boundary-condition singularity);
         `max_excluding_bc` / `location_excluding_bc` / `cell_excluding_bc` are the same without
         those elements. Per load case: `case_compliance` / `case_stress_max` of the last
-        iteration (when the optimizer reported them).
+        iteration (when the optimizer reported them) and `cases`, the project case number of each
+        entry.
         """
         rec, (rho, grid, active, _) = self._result(run_id)
         stress = self.store.run_stress(rec)
@@ -844,6 +863,8 @@ class Session:
             out["case_compliance"] = list(last.case_compliance)
         if last is not None and last.case_stress_max is not None:
             out["case_stress_max"] = list(last.case_stress_max)
+        if "case_compliance" in out or "case_stress_max" in out:
+            out["cases"] = self.run_cases(run_id)
         limit = rec.project.params.stress_limit
         if limit is not None:
             out["stress_limit"] = float(limit)

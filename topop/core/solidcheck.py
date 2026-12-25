@@ -3,6 +3,7 @@ no solid element carries. Pure numpy/scipy; fast (a few labelling passes)."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from itertools import product
 
@@ -12,6 +13,7 @@ from scipy import ndimage
 from topop.core.problem import Grid
 
 MAX_LISTED = 10  # bodies / cavities listed individually (the rest are only counted)
+WEAK_FRACTION = 0.01  # edge/corner-joined voxels of the main body below this share go unmentioned
 _FULL = np.ones((3, 3, 3), dtype=bool)  # 26-connectivity (material)
 _FACE = ndimage.generate_binary_structure(3, 1)  # 6-connectivity (void, face joins)
 
@@ -58,16 +60,18 @@ def enclosed_voids(solid: np.ndarray) -> tuple[np.ndarray, int]:
 
 
 def fill_cavities(rho: np.ndarray, threshold: float = 0.5, active: np.ndarray | None = None):
-    """`rho` with every sealed void (see `enclosed_voids`) at the threshold set to 1."""
+    """`rho` with every sealed void (see `enclosed_voids`) at the threshold set to 1; with
+    `active`, inactive (keep-out / non-design) cells stay as they are."""
     rho = np.asarray(rho)
     solid = rho >= threshold
+    fill = np.ones(rho.shape, dtype=bool)
     if active is not None:
-        solid &= np.asarray(active, dtype=bool)
+        fill = np.asarray(active, dtype=bool)
+        solid &= fill
     labels, n = enclosed_voids(solid)
-    if n == 0:
-        return rho.copy()
     out = rho.copy()
-    out[labels > 0] = 1.0
+    if n:
+        out[(labels > 0) & fill] = 1.0
     return out
 
 
@@ -153,7 +157,9 @@ def solid_report(
                 near = a[~on_any]
                 near = near[near >= 0]
                 vals = rho.ravel()[near[active.ravel()[near]]]
-                row["max_rho_off"] = round(float(vals.max()), 3) if vals.size else 0.0
+                # rounded down: a density just under the threshold must not print as it
+                top = float(vals.max()) if vals.size else 0.0
+                row["max_rho_off"] = math.floor(top * 1000) / 1000
             boundaries[lab] = row
             if not len(a):
                 continue
@@ -163,7 +169,8 @@ def solid_report(
                     f"{lab}: no solid element (density >= {_fmt(threshold)}) touches {what}; "
                     f"the thresholded part does not carry this {kind}"
                 )
-            elif row["off_solid"]:
+            elif row["off_solid"] and kind == "load":
+                # a support face the part only partly uses is normal (fixed void nodes do nothing)
                 warnings.append(
                     f"{lab}: {row['off_solid']} of {len(a)} nodes touch no solid element "
                     f"(density >= {_fmt(threshold)}; max nearby {row['max_rho_off']}); cover the "
@@ -172,7 +179,7 @@ def solid_report(
             elif main and row["off_main"] == len(a):
                 verb = "acts on" if kind == "load" else "holds only"
                 warnings.append(f"{lab} {verb} a separate body that is not connected to the part")
-            elif main and row["off_main"]:
+            elif main and row["off_main"] and kind == "load":
                 warnings.append(
                     f"{lab}: {row['off_main']} of {len(a)} nodes are on a separate body, not on "
                     "the main part"
@@ -240,15 +247,16 @@ def solid_report(
         )
 
     # face connectivity of the main body (edge/corner-only joins are hinges in the FE model)
-    face_pieces = 0
+    face_pieces = weak = 0
     if main:
         sub = labels == main
         lab6, face_pieces = ndimage.label(sub, structure=_FACE)
         if face_pieces > 1:
-            big = int(np.bincount(lab6.ravel())[1:].max())
+            weak = int(sizes[main]) - int(np.bincount(lab6.ravel())[1:].max())
+        if weak and weak >= WEAK_FRACTION * sizes[main]:
             warnings.append(
                 f"the main body falls into {face_pieces} face-connected pieces "
-                f"({int(sizes[main]) - big} of {int(sizes[main])} voxels join only by edges or "
+                f"({weak} of {int(sizes[main])} voxels join only by edges or "
                 "corners, which carry load poorly); a finer grid or larger volfrac helps"
             )
     elif n == 0:
@@ -257,18 +265,36 @@ def solid_report(
     # sealed cavities
     vlab, nv = enclosed_voids(solid)
     vsizes = np.bincount(vlab.ravel(), minlength=nv + 1)[1:] if nv else np.zeros(0, dtype=int)
+    # cavities holding inactive cells (a keep-out or a hollow design mesh): fill_cavities only
+    # fills active cells, so those stay
+    closed = np.bincount(vlab[~active], minlength=nv + 1)[1:] > 0 if nv else np.zeros(0, bool)
     vsorted = np.sort(vsizes)[::-1]
     cavities = {
         "count": int(nv),
         "voxels": int(vsizes.sum()),
         "volume": float(vsizes.sum() * h3),
         "volumes": [float(v * h3) for v in vsorted[:MAX_LISTED]],
+        "fillable": int((~closed).sum()),
+        "in_keep_out": int(closed.sum()),
     }
-    if nv:
+
+    def cavs(k: int) -> str:
+        return f"{k} sealed cavit{'y' if k == 1 else 'ies'}"
+
+    if cavities["fillable"]:
+        k = cavities["fillable"]
         warnings.append(
-            f"{nv} sealed cavit{'y' if nv == 1 else 'ies'}, volume {_fmt(vsizes.sum() * h3)} "
-            "(mesh units^3; resin/powder traps in additive manufacturing); "
-            "export_stl(fill_cavities=true) fills them"
+            f"{cavs(k)}, volume {_fmt(vsizes[~closed].sum() * h3)} (mesh units^3; resin/powder "
+            "traps in additive manufacturing); "
+            f"export_stl(fill_cavities=true) fills {'it' if k == 1 else 'them'}"
+        )
+    if cavities["in_keep_out"]:
+        k = cavities["in_keep_out"]
+        warnings.append(
+            f"{cavs(k)}, volume {_fmt(vsizes[closed].sum() * h3)}, lie{'s' if k == 1 else ''} in "
+            "keep-out or non-design space enclosed by the part; fill_cavities cannot fill "
+            f"{'it' if k == 1 else 'them'} (open the keep-out to the outside if powder or resin "
+            "must drain)"
         )
 
     out: dict = {
@@ -278,6 +304,7 @@ def solid_report(
         "main_body": body(main) if main else None,
         "other_bodies": others,
         "face_pieces": int(face_pieces),
+        "face_weak_voxels": int(weak),
         "cavities": cavities,
         "boundaries": boundaries,
         "warnings": warnings,

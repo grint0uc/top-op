@@ -110,6 +110,9 @@ class RunRecord:
     # the terminal RunInfo while it is being written to disk; it replaces `info` only once
     # runs/{id}.json exists, so nobody sees `done` for a run other processes cannot read yet
     final: RunInfo | None = None
+    # (load nodes, support nodes) in project order, kept when `built` is released so exports
+    # and stress summaries need not resolve the selections again
+    bc_nodes: tuple[list[np.ndarray], list[np.ndarray]] | None = None
 
     @property
     def finished(self) -> bool:
@@ -499,6 +502,12 @@ class Store:
                 target.message = rec.message = f"{msg}; {note}" if msg else note
             return note
         with rec.lock:
+            problem = getattr(rec.built, "problem", None)
+            if problem is not None:
+                rec.bc_nodes = (
+                    [ld.nodes for ld in problem.loads],
+                    [sp.nodes for sp in problem.supports],
+                )
             rec.built = rec.rho = rec.stress = rec.latest_frame = None
         return None
 
