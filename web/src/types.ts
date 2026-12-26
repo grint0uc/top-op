@@ -40,7 +40,18 @@ export interface LoadRow {
   targets: string[];
   n_nodes?: number;
   anchor?: Vec3 | null;
+  /** one point per connected patch of resolved nodes (anchor = the first, largest) */
+  anchors?: Vec3[];
   bbox?: BBox | null;
+  /** total moment (absent: none); with `point`, force and moment act there (a remote load) */
+  moment?: Vec3;
+  point?: Vec3;
+  /** absent: uniform */
+  distribution?: 'area' | 'bearing';
+  /** nodes that carry force (fewer than n_nodes for a bearing load); weighted centroid; the moment the part gets there */
+  n_loaded?: number;
+  centroid?: Vec3;
+  moment_at_centroid?: Vec3;
 }
 
 export interface SupportRow {
@@ -53,16 +64,22 @@ export interface SupportRow {
   normal: Vec3 | null;
   n_nodes?: number;
   anchor?: Vec3 | null;
+  /** one point per connected patch of resolved nodes (anchor = the first, largest) */
+  anchors?: Vec3[];
   bbox?: BBox | null;
 }
 
 export interface RegionRow {
   label: string;
   region_id: number;
-  kind: 'member' | 'node' | 'blob' | string;
+  kind: 'member' | 'node' | 'plate' | 'blob' | string;
   length: number;
   thickness_mean: number;
   thickness_min: number;
+  thickness_p10?: number;
+  /** plates: extent across `length`, and the unit normal */
+  width?: number;
+  normal?: Vec3;
   volume: number;
   centroid: Vec3;
   n_voxels: number;

@@ -289,6 +289,14 @@ def test_load_cases_are_renumbered_to_the_ones_in_use(bracket: str):
     one.loads[0].case = one.loads[1].case = 7
     assert build_problem(one, load_project_meshes(one, resolver)).problem.n_cases == 1
 
+    # issues name the project's case numbers and labels, not the renumbered core indices
+    fixed = bracket_project(bracket)
+    fixed.loads[0].case, fixed.loads[1].case = 3, 7
+    fixed.loads[1].selection = PlaneSelection(point=[0, 0, 0], normal=[0, 0, 1])  # on the support
+    with pytest.raises(ProblemInvalid) as err:
+        build_problem(fixed, load_project_meshes(fixed, resolver))
+    assert err.value.issues == ["load case 7 (L2) acts only on fixed DOFs (nothing loads the part)"]
+
 
 _MEMORY_SCRIPT = """
 import json, sys, time
@@ -345,3 +353,31 @@ def test_run_over_the_memory_cap_is_refused_before_resolving(bracket: str, monke
     monkeypatch.setattr(build, "resolve_project_selections", boom)
     with pytest.raises(ProblemInvalid, match="memory cap"):
         build_problem(project, meshes, domain)
+
+
+def test_a_load_on_a_keep_in_face_stays_on_the_keep_in(examples_dir: Path, tmp_path: Path):
+    # the face tolerance (~1.3 h) used to spill a selection on a keep-in body sideways onto free
+    # design cells around it, so part of the load sat on material the optimizer may remove
+    from topop.agent import Session
+    from topop.server.build import resolve_sel
+
+    s = Session(tmp_path / "d")
+    mesh = s.load_mesh(examples_dir / "cantilever.stl")
+    body = {
+        "name": "c",
+        "design_mesh": {"mesh_id": mesh.id},
+        "grid": {"elements_along_longest": 32},
+    }
+    pid = s.create_project(ProjectIn.model_validate(body)).id
+    s.add_zone(pid, "cylinder", [30, 10, 19], [4.0, 2.0], mode="keep_in", axis=[0, 0, 1])
+    ref = s.get_project(pid).ref_models[0]
+    _, domain = s._domain(pid)
+    sel = {"kind": "normal", "mesh_id": f"ref:{ref.id}", "direction": [0, 0, 1], "angle_deg": 10}
+    nodes = resolve_sel(sel, domain)
+    g = domain.grid
+    cells = np.argwhere(domain.passive == 1)
+    corners = cells[:, None, :] + np.array(list(np.ndindex(2, 2, 2)))[None]
+    body_nodes = np.ravel_multi_index(tuple(corners.reshape(-1, 3).T), g.node_shape)
+    assert nodes.size > 0 and np.isin(nodes, body_nodes).all()
+    xyz = node_xyz(g, nodes)
+    assert (np.hypot(xyz[:, 0] - 30, xyz[:, 1] - 10) <= 4.0 + 0.75 * g.h).all()

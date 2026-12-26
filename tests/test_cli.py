@@ -155,7 +155,7 @@ def test_run_selection_that_misses_exits_2(examples_dir, capsys, tmp_path):
     assert cli("run", path, "--out", tmp_path / "out", "--resolution", 12) == 2
     captured = capsys.readouterr()
     assert "resolves to 0 nodes" in captured.out  # the warning while setting up
-    assert "load 0 resolves to zero nodes" in captured.err
+    assert "L1 resolves to zero nodes" in captured.err  # project labels, not core indices
 
 
 @pytest.mark.parametrize(
@@ -228,6 +228,27 @@ def test_saved_case_next_to_its_mesh_uses_a_relative_path(examples_dir, tmp_path
     )
     other = Session(tmp_path / "other-store")  # a fresh store: the case alone rebuilds everything
     assert other.voxel_stats(other.load_case(tmp_path / "saved.json").id).n_active == 3000
+
+
+def test_zones_travel_with_the_case_file_and_run_json(examples_dir, tmp_path):
+    # add_zone / thicken_region bodies have no source file: they are copied next to the case
+    s = Session(tmp_path / "store")
+    project = s.load_case(examples_dir / "cantilever.json")
+    s.add_zone(project.id, "box", [30, 10, 10], [6, 6, 6], "keep_in", None, "pad")
+    zone_id = s.get_project(project.id).ref_models[-1].mesh_id
+    case = tmp_path / "out" / "case.json"
+    s.save_case(project.id, case)
+    ref = json.loads(case.read_text())["ref_models"][-1]
+    assert ref["path"] == f"topop_meshes/{zone_id}.stl" and (case.parent / ref["path"]).is_file()
+    other = Session(tmp_path / "other-store")  # another machine: only the case folder
+    again = other.load_case(case)
+    assert again.ref_models[-1].mesh_id == zone_id  # the same bytes, the same mesh
+    assert other.voxel_stats(again.id).n_passive_solid > 0
+    info = s.run(project.id, max_iter=1)
+    files = s.write_outputs(info.id, tmp_path / "bundle")
+    run_ref = json.loads(Path(files["files"]["run.json"]).read_text())["project"]["ref_models"][-1]
+    assert run_ref["path"] == f"topop_meshes/{zone_id}.stl"
+    assert Session(tmp_path / "third").load_case(files["files"]["run.json"]).ref_models
 
 
 def test_session_edit_api_validates(examples_dir):

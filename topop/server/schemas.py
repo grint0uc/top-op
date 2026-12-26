@@ -166,6 +166,12 @@ class LoadSpec(StrictModel):
     selection: Selection
     force: Vec3  # total force
     case: int = Field(default=0, ge=0, le=15)  # load cases are renumbered to the ones in use
+    moment: Vec3 = Field(default_factory=lambda: [0.0, 0.0, 0.0])  # total moment
+    # remote load: force and moment act at this world point (None -> centroid of the selection)
+    point: Vec3 | None = None
+    # uniform: equal per node; area: per node tributary surface area (pressure/traction);
+    # bearing: pin/bolt contact on a hole, cosine-weighted on the side the force pushes into
+    distribution: Literal["uniform", "area", "bearing"] = "uniform"
 
 
 class SupportSpec(StrictModel):
@@ -206,6 +212,7 @@ class VoxelStats(BaseModel):
     n_dof: int
     est_bytes: int
     est_sec_per_iter: float
+    est_total_s: float | None = None  # est_sec_per_iter x expected iterations, loads/params known
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -230,6 +237,8 @@ class IterationRecord(BaseModel):
     t_iter: float
     stress_max: float | None = None
     constraint: float | None = None
+    case_compliance: list[float] | None = None
+    case_stress_max: list[float] | None = None
 
 
 class RunInfo(BaseModel):
@@ -243,6 +252,9 @@ class RunInfo(BaseModel):
     error: str | None = None
     outcome: Literal["converged", "max_iter", "cancelled", "error"] | None = None
     message: str | None = None  # e.g. "converged after 37 iterations"
+    # post-run checks of the thresholded part (core/solidcheck.py): extra bodies, cavities,
+    # loads/supports not on solid material, warnings
+    checks: dict | None = None
 
 
 # ---- WebSocket messages (JSON text frames). Density frames are BINARY frames, see CLAUDE.md. ----

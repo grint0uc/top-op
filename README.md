@@ -9,7 +9,7 @@ where the part is held, where it is pushed and how much material to keep. The as
 lighter shape that carries the same loads, as an STL you can print or bring back into CAD.
 
 The AI does the work through top-op's MCP tools. You don't fill in forms. What you see is a small
-**viewer inside the chat** that shows your part with numbered entities, so you and the AI can point
+**viewer in your browser** that shows your part with numbered entities, so you and the AI can point
 at the same thing:
 
 | label | what | example |
@@ -17,7 +17,7 @@ at the same thing:
 | **S1, S2, ...** | surfaces of your part: flat faces, cylinders (holes, bosses), other patches. Same numbers every time for the same file | "S1 is bolted to the floor" |
 | **B1, B2, ...** | bodies: B1 is your part, B2 and up are keep-in (always solid) and keep-out (always empty) zones | "remove B2" |
 | **L1, ...** / **F1, ...** | the loads and supports (fixtures) the AI created, drawn as arrows and pins | "make L1 200 N" |
-| **R1, R2, ...** | regions of the optimized result: members (with length and thickness) and the nodes where they meet | "R3 looks too thin, keep it and thicken it" |
+| **R1, R2, ...** | regions of the optimized result: members (with length and thickness), plates (size and wall thickness) and the nodes where they meet | "R3 looks too thin, keep it and thicken it" |
 
 Click an entity (or its number) to select it. The AI reads what you selected, so "this face" means
 the one you clicked. The optimizer is voxel SIMP (the textbook density method) on the CPU. Everything
@@ -244,11 +244,24 @@ and the [user guide](docs/USER_GUIDE.md#licence-key) for details.
   and result regions R# (members with length and thickness, found by skeletonizing the result).
 - **Browser viewer** with click-to-select, a live density preview while a run goes, and the
   result coloured by region; opened by `show_model`, also served by `topop serve` at `/viewer`.
-- **Multiple load cases**, each with its own forces; supports shared.
+- **Loads as you would describe them**: a force (and moment) acting at a point off the part (a
+  lever, pole, tyre patch or pin centre) is one load, carried exactly by the selected surface; a
+  pure torque; `area` distribution for pressures, `bearing` for a pin in a hole.
+- **Multiple load cases**, each with its own forces; supports shared. Compliance and peak stress are
+  reported per case.
+- **Checks after every run**: separate bodies, floating keep-ins, loads on empty space and sealed
+  cavities are reported (`export_stl(fill_cavities=true)` fills the cavities); the stress summary
+  also gives the peak away from load and support singularities.
+- **Stop rules that end runs**: converged when the density stops changing or when compliance has
+  levelled off (objective plateau); OC damps cells that flip-flop.
 - **Keep-in / keep-out** reference bodies from any mesh, box / sphere / cylinder zones (`add_zone`),
   and `thicken_region` to lock a result member as solid (optionally grown) or forbid material there
   for the next run.
-- **Symmetry planes**: densities mirrored every iteration, so the result is exactly symmetric.
+- **Symmetry planes**: densities mirrored every iteration, so the result is exactly symmetric;
+  `voxel_stats` warns when loads, supports or zones (by B#) are not symmetric, and keep-in cells are
+  mirrored for the run.
+- **Time estimate per set-up** (`voxel_stats` `est_sec_per_iter`, `est_total_s`): counts load cases,
+  stress limit, overhang, projection, slender domains and low volume fractions.
 - **Stress constraint**: p-norm aggregated von Mises limit with automatic p-continuation
   ([docs/STRESS.md](docs/STRESS.md)); the von Mises field is in every result.
 - **Overhang filter** for 3D printing (Langelaar's 45 degree AM filter, any of six build directions).
@@ -274,10 +287,10 @@ and the [user guide](docs/USER_GUIDE.md#licence-key) for details.
   estimated above 6 GB (about 500k active elements); keep to about 150k on a 16 GB machine.
 - Surfaces of a mesh (as opposed to STEP) are recovered from the tessellation; freeform surfaces can
   come out as one large `other` surface. The AI can fall back on a normal, plane or region selection.
-- Result regions come from a curve skeleton: they suit beam-like results. Plate-like or spongy
-  results split into one long member or many short pieces.
-- Keep-in and keep-out zones need a mesh file (or a result region). There is no tool yet that makes
-  a box, sphere or cylinder zone from numbers.
+- Result regions come from a curve skeleton: they suit beam-like results. Flat walls come out as
+  plates; spongy or lattice-like results still split into many short pieces.
+- No pin support (radial fixed, tangential free) and no contact: a `bearing` load pushes on half the
+  bore wall, and a remote load spreads its moment as if the part were bonded to what loads it.
 - L# and F# renumber when one is removed; R# numbers belong to one run.
 - No units are enforced or converted: lengths, forces and E just have to be consistent.
 
@@ -293,7 +306,8 @@ to 2x with load; see [docs/PERF.md](docs/PERF.md) for the method and the full ta
 | 100 000 | 50x50x40 | 1.5 | 5-6 s | 1.3 GB / 1.1 GB |
 | 250 880 | 80x56x56 | 3.5-3.8 | 9-15 s | 3.0 GB / 2.5 GB |
 
-A typical study is 40-100 iterations. `uv run pytest tests/test_perf.py` re-measures on your machine
+A typical study is 40-100 iterations; `voxel_stats` estimates the time of a set-up before it runs
+(`est_total_s`). `uv run pytest tests/test_perf.py` re-measures on your machine
 and checks the time and memory estimates that `voxel_stats` reports against what it measures.
 
 ## Project layout

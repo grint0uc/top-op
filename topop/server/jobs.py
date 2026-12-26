@@ -10,14 +10,25 @@ import struct
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Sequence
 
 import numpy as np
 from fastapi import Request
 
+from topop.core import symcheck
 from topop.core.optimize import optimize
-from topop.core.problem import IterationInfo
-from topop.server.build import BuiltProblem, run_params
-from topop.server.schemas import IterationRecord, ParamsSpec, ProgressMsg, RunInfo, StatusMsg
+from topop.core.problem import Grid, IterationInfo
+from topop.core.solidcheck import keep_in_overhang, solid_report
+from topop.core.voxelize import voxelize_mesh
+from topop.server.build import BuiltProblem, load_force_magnitudes, run_params
+from topop.server.schemas import (
+    IterationRecord,
+    ParamsSpec,
+    ProgressMsg,
+    Project,
+    RunInfo,
+    StatusMsg,
+)
 from topop.server.store import TERMINAL, RunRecord, Store, now_iso, store_of
 
 log = logging.getLogger(__name__)
@@ -53,7 +64,92 @@ def iteration_record(info: IterationInfo) -> IterationRecord:
         t_iter=float(info.t_iter),
         stress_max=None if info.stress_max is None else float(info.stress_max),
         constraint=None if info.constraint is None else float(info.constraint),
+        case_compliance=_floats(info.case_compliance),
+        case_stress_max=_floats(info.case_stress_max),
     )
+
+
+def _floats(values) -> list[float] | None:
+    return None if values is None else [float(v) for v in values]
+
+
+def solid_checks(
+    project: Project,
+    grid: Grid,
+    active: np.ndarray,
+    passive: np.ndarray,
+    rho: np.ndarray,
+    load_nodes: list[np.ndarray],
+    support_nodes: list[np.ndarray],
+    meshes_world: dict | Callable[[], dict | None] | None = None,
+    threshold: float = 0.5,
+    load_forces: Sequence[np.ndarray | None] | None = None,
+) -> dict:
+    """`core.solidcheck.solid_report` with the project's labels: L#/F# in project order, keep-in
+    reference models as B# (voxelized only when a separate body holds passive solid; a callable
+    `meshes_world` is only called then too). `load_forces`: per load, the |force| on each node
+    (`build.load_force_magnitudes`), so nodes that carry nothing are not counted."""
+    n = 2 if project.design_mesh is not None and project.design_mesh.mesh_id else 1
+
+    def keep_in() -> dict[str, np.ndarray]:
+        masks = {}
+        world = meshes_world() if callable(meshes_world) else meshes_world
+        planes = symcheck.snap_planes(grid, active, run_params(project.params).symmetry)
+        mirrored = {}
+        for i, ref in enumerate(project.ref_models):
+            mesh = (world or {}).get(f"ref:{ref.id}")
+            if ref.mode == "keep_in" and mesh is not None:
+                mask = voxelize_mesh(mesh, grid)[0] & active
+                masks[f"B{n + i}"] = mask
+                # the run made the mirror images of a keep-in solid too (`symmetrize_passive`)
+                image = symcheck.mirror_orbit(mask, planes) & active & ~mask if planes else None
+                if image is not None and image.any():
+                    mirrored[f"B{n + i} (mirror image)"] = image
+        return {**masks, **mirrored}
+
+    out = solid_report(
+        rho,
+        active,
+        passive,
+        grid,
+        {f"L{i + 1}": np.asarray(x) for i, x in enumerate(load_nodes)},
+        {f"F{i + 1}": np.asarray(x) for i, x in enumerate(support_nodes)},
+        threshold,
+        keep_in=keep_in,
+        load_forces_by_label=None
+        if load_forces is None
+        else {f"L{i + 1}": f for i, f in enumerate(load_forces)},
+    )
+    if project.params.overhang is not None:
+        solid = np.asarray(active, dtype=bool) & (np.nan_to_num(rho) >= threshold)
+        info, warnings = keep_in_overhang(
+            solid, active, passive, grid, project.params.overhang, keep_in
+        )
+        out["overhang"] = info
+        out["warnings"] += warnings
+    return out
+
+
+def run_checks(rec: RunRecord, rho: np.ndarray | None) -> dict | None:
+    """RunInfo.checks of a finished run (None without a result); never raises."""
+    built = rec.built
+    if rho is None or built is None:
+        return None
+    try:
+        return solid_checks(
+            rec.project,
+            built.grid,
+            built.active,
+            built.passive,
+            rho,
+            [ld.nodes for ld in built.problem.loads],
+            [sp.nodes for sp in built.problem.supports],
+            built.meshes_world,
+            load_forces=[load_force_magnitudes(ld, built.grid) for ld in built.problem.loads],
+        )
+    except Exception:  # a failed check must never fail the run
+        log.exception("run %s: solid checks failed", rec.info.id)
+        return None
 
 
 def _status_msg(kind: str, info: RunInfo, message: str | None = None) -> dict:
@@ -249,6 +345,7 @@ class RunManager:
         stress: np.ndarray | None = None,
     ) -> None:
         final_frame = None
+        checks = run_checks(rec, rho)
         with rec.lock:
             if rec.info.status in TERMINAL or rec.final is not None:
                 return
@@ -260,6 +357,7 @@ class RunManager:
             final.outcome = outcome or ("cancelled" if status == "cancelled" else "error")
             if status == "error":
                 final.error = message or "run failed"
+            final.checks = checks
             if rho is not None:
                 rec.rho, rec.stress = rho, stress
                 last_it = rec.info.history[-1].it if rec.info.history else 0

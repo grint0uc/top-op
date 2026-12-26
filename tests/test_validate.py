@@ -89,3 +89,14 @@ def test_validate_is_cheap_on_a_big_grid():
         tracemalloc.stop()
     assert dt < 2.0
     assert peak < 16 * g.nel, peak / g.nel  # was > 200 bytes per cell
+
+
+def test_pure_moment_load_case_is_valid_and_loads_the_part():
+    from topop.core.fem import Assembler
+
+    p, g, ii, jj, kk = _box()
+    tip = g.node_ids(ii[-1], jj[-1], kk[-1]).ravel()  # free end face, x = nelx
+    p.loads = [Load(nodes=tip, force=(0.0, 0.0, 0.0), moment=(0.0, 0.0, 2.0))]
+    assert p.validate() == []
+    F = Assembler(p).F[:, 0].reshape(-1, 3)
+    assert np.abs(F).sum() > 0 and np.allclose(F.sum(0), 0.0, atol=1e-12)

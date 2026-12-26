@@ -106,8 +106,13 @@ class Material:
 @dataclass
 class Load:
     nodes: np.ndarray  # int64 full-grid node ids
-    force: tuple[float, float, float]  # TOTAL force, split equally over nodes
+    force: tuple[float, float, float]  # TOTAL force, split over nodes by `weights`
     case: int = 0
+    # TOTAL moment. With `point` = None it acts about the (weighted) node centroid; otherwise both
+    # force and moment act at `point` (a remote load: adds (point - centroid) x force).
+    moment: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    point: tuple[float, float, float] | None = None
+    weights: np.ndarray | None = None  # float64 >= 0, one per node; None -> equal split
 
 
 @dataclass
@@ -236,11 +241,9 @@ class Problem:
             for ld in self.loads:
                 if ld.case != case or ld.nodes.size == 0:
                     continue
-                f = np.asarray(ld.force, dtype=np.float64)
-                total += float(np.abs(f).sum())
-                per_node = f / ld.nodes.size
-                free_frac = (~fixed[ld.nodes]).astype(np.float64)  # (n, 3)
-                applied += float((np.abs(per_node)[None, :] * free_frac).sum())
+                fn = np.abs(_nodal(self.grid, ld))  # (n, 3): moments count too
+                total += float(fn.sum())
+                applied += float((fn * ~fixed[ld.nodes]).sum())
             if total == 0.0:
                 if blocking:
                     issues.append(f"load case {case} has zero total force")
@@ -255,6 +258,16 @@ class Problem:
                     "fixed DOFs and is lost to the supports"
                 )
         return issues
+
+
+def _nodal(grid: Grid, ld: Load) -> np.ndarray:
+    from topop.core.loads import load_nodal_forces, node_xyz  # loads imports this module
+
+    try:
+        return load_nodal_forces(ld, node_xyz(grid, np.asarray(ld.nodes, dtype=np.int64)))
+    except ValueError:  # a moment the nodes cannot carry is reported by the load validation
+        f = np.asarray(ld.force, dtype=np.float64)
+        return np.broadcast_to(f / ld.nodes.size, (ld.nodes.size, 3))
 
 
 SolverKind = Literal["auto", "amg", "direct"]
@@ -306,6 +319,8 @@ class IterationInfo:
     t_iter: float
     stress_max: float | None = None  # max element von Mises (when computed)
     constraint: float | None = None  # stress constraint value g <= 0 (when active)
+    case_compliance: tuple[float, ...] | None = None  # per load case (compliance is their sum)
+    case_stress_max: tuple[float, ...] | None = None  # per load case max von Mises (when computed)
 
 
 RunStatus = Literal["converged", "max_iter", "cancelled", "error"]

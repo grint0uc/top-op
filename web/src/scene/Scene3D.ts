@@ -251,10 +251,14 @@ function boundaryEdges(labelOf: Uint32Array, corner: Uint32Array, nv: number): M
   return out;
 }
 
-/** The face a load sits on: its target surfaces, else the plane surface through its anchor. */
-function loadFace(l: LoadRow, surfaces: SurfaceRow[], tol: number): { n: THREE.Vector3; p: THREE.Vector3 } | null {
-  if (!l.anchor) return null;
-  const a = new THREE.Vector3(...l.anchor);
+/** Where to draw a load / support: one point per connected patch of its nodes (older servers: the one anchor). */
+function anchorPoints(row: LoadRow | SupportRow): THREE.Vector3[] {
+  const pts = row.anchors?.length ? row.anchors : row.anchor ? [row.anchor] : [];
+  return pts.map((p) => new THREE.Vector3(...p));
+}
+
+/** The face a load sits on near `a`: its target surfaces, else the plane surface through the point. */
+function loadFace(l: LoadRow, a: THREE.Vector3, surfaces: SurfaceRow[], tol: number): { n: THREE.Vector3; p: THREE.Vector3 } | null {
   const targets = new Set(l.targets);
   const pool = surfaces.filter((s) => s.normal && (targets.size ? targets.has(s.label) : s.kind === 'plane'));
   let best: { n: THREE.Vector3; p: THREE.Vector3; d: number } | null = null;
@@ -266,7 +270,11 @@ function loadFace(l: LoadRow, surfaces: SurfaceRow[], tol: number): { n: THREE.V
       const inside = [0, 1, 2].every((k) => a.getComponent(k) >= lo[k]! - tol && a.getComponent(k) <= hi[k]! + tol);
       if (Math.abs(d) > tol || !inside) continue;
     }
-    if (!best || Math.abs(d) < Math.abs(best.d)) best = { n, p: a.clone().addScaledVector(n, -d), d };
+    // several target faces (e.g. one per bolt hole): the one nearest the point
+    const [lo, hi] = s.bbox;
+    const gap = Math.hypot(...[0, 1, 2].map((k) => Math.max(lo[k]! - a.getComponent(k), 0, a.getComponent(k) - hi[k]!)));
+    const score = Math.abs(d) + gap;
+    if (!best || score < best.d) best = { n, p: a.clone().addScaledVector(n, -d), d: score };
   }
   return best && { n: best.n, p: best.p };
 }
@@ -343,6 +351,8 @@ export class Scene3D {
   private result: { mesh: THREE.Mesh; region: Uint32Array } | null = null;
   private bodies = new Map<string, { mesh: THREE.Mesh; edges: THREE.LineSegments; role: string }>();
   private markers = new Map<string, { group: THREE.Group; kind: 'L' | 'F' }>();
+  /** where load arrows were put this build (co-located ones step aside) */
+  private loadSpots: THREE.Vector3[] = [];
   private density: { inst: THREE.InstancedMesh; preview: DensityPreview; q: Uint8Array } | null = null;
   private threshold = 0.5;
   private designMode: DesignMode = 'solid';
@@ -402,6 +412,7 @@ export class Scene3D {
     this.overlayKey = '';
     this.bodies.clear();
     this.markers.clear();
+    this.loadSpots = [];
     this.anchors.clear();
 
     const bb = state.bbox;
@@ -466,7 +477,8 @@ export class Scene3D {
         const r = rows.get(n);
         if (!r) return null;
         const pl = r.polyline;
-        return pl && pl.length ? pl[Math.floor(pl.length / 2)]! : r.centroid;
+        // a member's tag near the middle of its centre line (a plate's polyline is its outline)
+        return r.kind !== 'plate' && pl && pl.length ? pl[Math.floor(pl.length / 2)]! : r.centroid;
       };
       const anchors = anchorsFromTriangles(g, region, target, off);
       for (const r of ents.regions) {
@@ -494,7 +506,8 @@ export class Scene3D {
   }
 
   private addLoad(l: LoadRow, surfaces: SurfaceRow[]): void {
-    if (!l.anchor) return;
+    const points = anchorPoints(l);
+    if (!points.length) return;
     const dir = new THREE.Vector3(...l.direction);
     if (dir.lengthSq() < 1e-12) dir.set(0, 0, -1);
     dir.normalize();
@@ -502,40 +515,93 @@ export class Scene3D {
     const head = this.diag * 0.035;
     const r = this.diag * 0.005;
     const coneR = r * 3.2;
-    // the arrow always stands outside its face: a push ends on the face, a pull starts on it, an in-plane load lies
-    // just above it (without a face: ends on the anchor)
-    const face = loadFace(l, surfaces, this.diag * 0.02);
-    const on = face ? face.p : new THREE.Vector3(...l.anchor);
-    const dn = face ? dir.dot(face.n) : -1;
-    let tip: THREE.Vector3;
-    if (face && dn > 0.3) tip = on.clone().addScaledVector(face.n, this.diag * 0.004).addScaledVector(dir, len);
-    else if (face && dn > -0.3) tip = on.clone().addScaledVector(face.n, coneR * 1.3);
-    else tip = on.clone().addScaledVector(face ? face.n : dir, (face ? 1 : -1) * this.diag * 0.004);
     const group = new THREE.Group();
     const mat = new THREE.MeshBasicMaterial({ color: this.pal.load }); // flat, unlit: reads as a CAD glyph
-    // local frame: the tip at the origin, the arrow extending along +Y (mapped to -dir below)
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len - head, 12), mat);
-    shaft.position.y = head + (len - head) / 2;
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(coneR, head, 16), mat);
-    cone.rotation.x = Math.PI; // apex towards -Y, i.e. along the force
-    cone.position.y = head / 2;
-    const arrow = new THREE.Group();
-    arrow.add(shaft, cone);
-    arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().negate());
-    arrow.position.copy(tip);
-    arrow.traverse((o) => (o.userData.label = l.label));
-    addXray(arrow);
-    group.add(arrow);
+    const moment = l.moment && Math.hypot(...l.moment) > 0 ? new THREE.Vector3(...l.moment) : null;
+    const remote = l.point ? new THREE.Vector3(...l.point) : null;
+    // a pure torque has no force arrow, only the moment glyph
+    if (l.magnitude > 0 || !moment) points.forEach((anchor, i) => {
+      // the arrow always stands outside its face: a push ends on the face, a pull starts on it, an in-plane load
+      // lies just above it (without a face: ends on the anchor)
+      const face = loadFace(l, anchor, surfaces, this.diag * 0.02);
+      const on = face ? face.p : anchor.clone();
+      // loads drawn at the same spot (two loads on one bore) step aside so each arrow stays visible
+      const near = this.loadSpots.filter((p) => p.distanceTo(on) < this.diag * 0.02).length;
+      this.loadSpots.push(on.clone());
+      if (near) {
+        const side = new THREE.Vector3().crossVectors(dir, face ? face.n : new THREE.Vector3(0, 0, 1));
+        if (side.lengthSq() < 1e-9) side.crossVectors(dir, new THREE.Vector3(1, 0, 0));
+        on.addScaledVector(side.normalize(), near * coneR * 2.6);
+      }
+      const dn = face ? dir.dot(face.n) : -1;
+      let tip: THREE.Vector3;
+      if (face && dn > 0.3) tip = on.clone().addScaledVector(face.n, this.diag * 0.004).addScaledVector(dir, len);
+      else if (face && dn > -0.3) tip = on.clone().addScaledVector(face.n, coneR * 1.3);
+      else tip = on.clone().addScaledVector(face ? face.n : dir, (face ? 1 : -1) * this.diag * 0.004);
+      // local frame: the tip at the origin, the arrow extending along +Y (mapped to -dir below)
+      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len - head, 12), mat);
+      shaft.position.y = head + (len - head) / 2;
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(coneR, head, 16), mat);
+      cone.rotation.x = Math.PI; // apex towards -Y, i.e. along the force
+      cone.position.y = head / 2;
+      const arrow = new THREE.Group();
+      arrow.add(shaft, cone);
+      arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().negate());
+      arrow.position.copy(tip);
+      arrow.traverse((o) => (o.userData.label = l.label));
+      addXray(arrow);
+      group.add(arrow);
+      // the tag hangs off the free end of the first arrow (the head of a pull, the tail otherwise)
+      if (i === 0) {
+        const free = face && dn > 0.3 ? tip.clone() : tip.clone().addScaledVector(dir, -len * 1.04);
+        this.anchors.set(l.label, { label: l.label, pos: free, normal: null });
+      }
+    });
+    // a remote load: a dashed lever from the part to the point where force and moment act
+    if (remote) {
+      const geo = new THREE.BufferGeometry().setFromPoints([points[0]!, remote]);
+      const lever = new THREE.Line(geo, new THREE.LineDashedMaterial({ color: this.pal.load, dashSize: this.diag * 0.02, gapSize: this.diag * 0.012 }));
+      lever.computeLineDistances();
+      lever.userData.label = l.label;
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(this.diag * 0.008, 12, 8), mat);
+      dot.position.copy(remote);
+      dot.userData.label = l.label;
+      group.add(lever, dot);
+    }
+    if (moment) {
+      const glyph = this.momentGlyph(moment, mat);
+      glyph.position.copy(remote ?? points[0]!);
+      glyph.traverse((o) => (o.userData.label = l.label));
+      addXray(glyph);
+      group.add(glyph);
+      if (!this.anchors.has(l.label) || !(l.magnitude > 0)) {
+        this.anchors.set(l.label, { label: l.label, pos: glyph.position.clone(), normal: null });
+      }
+    }
     group.userData.label = l.label;
     this.markerGroup.add(group);
     this.markers.set(l.label, { group, kind: 'L' });
-    // the tag hangs off the free end of the arrow (the head of a pull, the tail otherwise)
-    const free = face && dn > 0.3 ? tip.clone() : tip.clone().addScaledVector(dir, -len * 1.04);
-    this.anchors.set(l.label, { label: l.label, pos: free, normal: null });
+  }
+
+  /** A curved arrow (3/4 turn, right-hand rule) about the moment's axis, centred on the origin. */
+  private momentGlyph(moment: THREE.Vector3, mat: THREE.Material): THREE.Group {
+    const R = this.diag * 0.05;
+    const r = this.diag * 0.005;
+    const arc = new THREE.Mesh(new THREE.TorusGeometry(R, r, 8, 40, 1.5 * Math.PI), mat);
+    const head = new THREE.Mesh(new THREE.ConeGeometry(r * 3.2, this.diag * 0.03, 16), mat);
+    head.position.set(0, -R, 0); // the arc's end (angle 3/2 pi), pointing on along +x (counter-clockwise)
+    head.rotation.z = -Math.PI / 2;
+    const axis = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.6, r * 0.6, R * 1.4, 8), mat);
+    axis.rotation.x = Math.PI / 2; // along local z, the moment vector
+    const g = new THREE.Group();
+    g.add(arc, head, axis);
+    g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), moment.clone().normalize());
+    return g;
   }
 
   private addSupport(f: SupportRow): void {
-    if (!f.anchor) return;
+    const points = anchorPoints(f);
+    if (!points.length) return;
     const n = new THREE.Vector3(...(f.normal ?? [0, 0, 1]));
     if (n.lengthSq() < 1e-12) n.set(0, 0, 1);
     n.normalize();
@@ -543,23 +609,32 @@ export class Scene3D {
     const r = this.diag * 0.018;
     const mat = new THREE.MeshBasicMaterial({ color: this.pal.support }); // flat: the CAD fixture triangle
     const group = new THREE.Group();
-    const pin = new THREE.Group();
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(r, h, 16), mat);
-    cone.rotation.x = Math.PI; // tip at -Y
-    cone.position.y = h / 2;
-    // the ground bar on top of the triangle
-    const cap = new THREE.Mesh(new THREE.BoxGeometry(r * 3, h * 0.08, r * 3), mat);
-    cap.position.y = h * 1.04;
-    pin.add(cone, cap);
-    pin.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n); // stands on the surface, tip touching it
-    pin.position.copy(new THREE.Vector3(...f.anchor));
-    pin.traverse((o) => (o.userData.label = f.label));
-    addXray(pin);
-    group.add(pin);
+    // one fixture triangle per patch of the support's nodes (each bolt hole its own), the tag on the first
+    for (const p of points) {
+      const pin = new THREE.Group();
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(r, h, 16), mat);
+      cone.rotation.x = Math.PI; // tip at -Y
+      cone.position.y = h / 2;
+      // the ground bar on top of the triangle
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(r * 3, h * 0.08, r * 3), mat);
+      cap.position.y = h * 1.04;
+      pin.add(cone, cap);
+      pin.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n); // stands on the surface, tip touching it
+      pin.position.copy(p);
+      pin.traverse((o) => (o.userData.label = f.label));
+      addXray(pin);
+      group.add(pin);
+    }
     group.userData.label = f.label;
     this.markerGroup.add(group);
     this.markers.set(f.label, { group, kind: 'F' });
-    this.anchors.set(f.label, { label: f.label, pos: new THREE.Vector3(...f.anchor).addScaledVector(n, h * 1.5), normal: null });
+    this.anchors.set(f.label, { label: f.label, pos: points[0]!.clone().addScaledVector(n, h * 1.5), normal: null });
+  }
+
+  /** World positions of a load's arrows (their tips) / a support's triangles (their points): one per node patch. */
+  glyphPositions(label: string): THREE.Vector3[] {
+    const m = this.markers.get(label);
+    return m ? m.group.children.map((g) => g.getWorldPosition(new THREE.Vector3())) : [];
   }
 
   setSelection(labels: Iterable<string>): void {

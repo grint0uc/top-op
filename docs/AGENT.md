@@ -32,9 +32,9 @@ The server has 39 tools. The server instructions
 | label | entity | numbering |
 |---|---|---|
 | `S1, S2, ...` | surfaces of the design mesh (`plane`, `cylinder`, `sphere`, `other`) | `S<n>` = facet id `n-1` of `describe_mesh` at the default 5 degrees: ranked by area, largest first, identical for the same mesh in every session. STEP: the B-rep faces in `describe_mesh` order |
-| `B1, B2, ...` | bodies: `B1` the design, `B2..` the reference models (`keep_in` / `keep_out`) in project order | positional |
-| `L1, ...` / `F1, ...` | loads / supports in project order | positional: removing one renumbers the ones after it |
-| `R1, R2, ...` | regions of a finished run (`topop/core/regions.py`): `member` (length, thickness), `node` (junction), `blob` | per run: longest member first; the latest finished run unless `run_id` is given |
+| `B1, B2, ...` | bodies: `B1` the design, `B2..` the reference models (`keep_in` / `keep_out`, also from `add_zone` and `thicken_region`) in project order; zone warnings name them (`keep_out B3 (walkway clearance) removes no elements`) | positional |
+| `L1, ...` / `F1, ...` | loads / supports in project order; `anchors` holds one node per connected patch of resolved nodes (the viewer draws a glyph at each), `anchor` the largest patch's | positional: removing one renumbers the ones after it |
+| `R1, R2, ...` | regions of a finished run (`topop/core/regions.py`): `member` (length, thickness), `plate` (length x width, outward `normal`, wall thickness), `node` (junction), `blob`. Thickness: `thickness_mean`, `thickness_p10` (10th percentile, a robust minimum), `thickness_min`. Keep-in cells belong to their `B#`, not to any region; stubs shorter than 2x their thickness merge into their node; mirror twins of a symmetric run report identical numbers | per run: longest member first; the latest finished run unless `run_id` is given |
 
 Label arguments accept lists and ranges, any case: `"S3, s5-S7"`, `"S5-7"`, `["R1-2"]`. An unknown
 label is an error that lists what exists ("unknown label S9: surfaces are S1-S6").
@@ -53,12 +53,19 @@ label is an error that lists what exists ("unknown label S9: surfaces are S1-S6"
 4. `add_support(project_id, target="S1")`, `add_load(project_id, target="S3", force=[100,0,0])`
    (exactly one of `target` or `selection`; raw selections below cover places no surface does).
    Each returns its label (`F1`, `L1`) and how many grid nodes it resolved to: 0 means it missed.
+   Remote loads, moments and distributions: see [Loads](#loads-remote-point-moment-distribution).
+   An `add_load` reply with `"error"` means the load cannot be applied (the run refuses it).
    Confirm back by label. `remove_entities(project_id, "L1,F2,B3")` removes by label.
-5. `voxel_stats(project_id)`: grid size, `n_active`, memory/time estimate, warnings, node counts per
-   load/support.
+5. `voxel_stats(project_id)`: grid size, `n_active`, memory, `est_sec_per_iter` and `est_total_s`,
+   warnings (including symmetry), node counts per load/support. `est_total_s` covers `max_iter`
+   iterations on an idle machine: an upper bound when the run converges earlier.
 6. `run(project_id, max_iter=5)` as a smoke test, then the real run (it blocks until done and sends
    one progress notification per iteration). Compliance should fall and flatten, volume should sit
-   at `volfrac`, `change` should drop below `tol` (0.01).
+   at `volfrac`. `outcome` is `converged` when `change` drops below `tol` (0.01) **or** on the
+   objective plateau (compliance within 0.1 % over the last 10 iterations at the final penalization,
+   projection and p-norm, volume met, stress feasible); `message` says which, and for a plateau stop
+   how many cells still change by more than `tol`. Read `checks` and `warnings` (below) before
+   showing the result.
 7. `show_model(run_id=...)` shows the result coloured by region and lists `R#` with length,
    thickness and neighbours. `list_entities(project_id, kind="regions", polylines=true)` and
    `describe_entity(project_id, "R2")` give details; `result_preview(run_id, view=...)` renders PNGs
@@ -70,13 +77,57 @@ label is an error that lists what exists ("unknown label S9: surfaces are S1-S6"
    regions into a new reference body `B#` (keep_in: grown by `extra` world units and clipped to the
    domain; keep_out: forbids material there). `extra` below one voxel `h` does not grow the region
    (the result says so).
-9. `export_stl(run_id, path, trim=true)` or `export_files(run_id, directory)`. Export paths
+9. `export_stl(run_id, path, trim=true)` or `export_files(run_id, directory)`.
+   `fill_cavities=true` makes sealed internal voids solid first; the reply counts `bodies` (separate
+   shells) and `cavity_shells`. Export paths
    (`export_stl`, `export_files`, `export_case`) must be **absolute** (the MCP server's working
    directory is not yours) and end in `.stl` / `.json`; an existing file is only replaced with
    `overwrite=true`.
 
 The user's clicks in the browser viewer reach `get_selection` through the shared data dir; they tell you
 in chat ("use my selection").
+
+## Loads: remote point, moment, distribution
+
+`add_load` takes, besides `force` (the total vector):
+
+- `moment` = total moment `[mx,my,mz]` (force x length), right-hand rule. Without `point` it acts
+  about the weighted centroid of the selected nodes. A pure torque (`force` `[0,0,0]`) is allowed.
+- `point` = world point where the force and moment act (a lever, pole, tyre patch, pin centre off
+  the part). It is moved onto the selection exactly: the moment gains `(point - centroid) x force`.
+  The nodal split is an RBE3-like spider: the nodes carry exactly the total force and moment, spread
+  along a rigid rotation (like a bonded or press fit). A loose pin or pole that only pushes where it
+  touches loads the part more locally; for a slip fit, compare with `bearing`. A moment needs nodes
+  that are not all on one line (or a moment not about that line).
+- `distribution`: `uniform` (default, equal per node), `area` (tributary surface area per node: a
+  uniform pressure; use it for decks, floors and pressures, `uniform` over-loads face edges),
+  `bearing` (pin or bolt in a hole: only the half of the bore wall the force pushes into, cosine
+  weighted). `bearing` needs a `cylinder` surface (or a cylinder selection on the bore's axis) and a
+  force that is not along the hole axis.
+
+Lever example (mm, N): a camera on a pole in a socket whose wall is S8 (socket axis x=-40, y=0, top
+at z=50), camera 1.14 m above the socket top, 3.5 N sideways sway:
+`add_load(target="S8", force=[0,3.5,0], point=[-40,0,1190])`. The socket wall carries 3.5 N plus the
+~4.0e3 N*mm lever moment; no hand-built couples, and the resultant is the same at every resolution.
+Pin example: `add_load(target="S16", force=[0,0,35600], distribution="bearing")`.
+
+## Reading a run: checks, per-case output, stress at supports
+
+- `checks` (also stored as `RunInfo.checks`) describes the result thresholded at density 0.5:
+  `n_bodies`, `face_pieces`, sealed `cavities` and `cavity_volume`. `warnings` then says when the
+  result falls apart: a keep-in body or piece not connected to the main body (the largest one that
+  touches a support), a load with nodes on no solid element, a support that no solid touches at
+  all, sealed cavities (`export_stl(fill_cavities=true)` fills those in design space; cavities in
+  keep-out space cannot be filled). A support face the result uses only in part is normal.
+- With several load cases, `case_compliance` and `case_stress_max` give the last iteration per case,
+  in the order of `cases` (the project case numbers); compliance is their sum. Every history record
+  carries them too.
+- `result_stress_summary`: `at_bc` is true when the max sits on an element touching a load or
+  support node (a boundary-condition singularity). Quote `max_excluding_bc` (`location_excluding_bc`,
+  `max_excluding_bc_over_limit`) against yield or the limit instead.
+- `message` notes: `projection unfinished (beta=N of 64)` (Heaviside had too few iterations: raise
+  `max_iter`), `stress: constraint inactive ...` (the stress row was dropped for a while, see
+  [STRESS.md](STRESS.md)), symmetry warnings.
 
 ## The viewer
 
@@ -159,9 +210,10 @@ holes of equal radius apart. `facet_faces(mesh_id, facet_id)` returns the triang
 | field | effect |
 |---|---|
 | `optimizer` | `oc` (default: volume constraint only, fastest) or `mma` (any constraints, slower per iteration) |
-| `symmetry` | mirror planes, `[{"axis":"y","position":null}]`; `position` is a world coordinate, `null` = centre of the design's bbox, snapped to the nearest voxel boundary or centre. Design variables are tied across the plane, so the result is exactly mirror-symmetric. Loads, supports and domain should be symmetric too (else `run` warns). `[]` removes |
-| `stress_limit` | von Mises limit in the units of E (MCP: `0` removes). A p-norm aggregated constraint; forces `mma` (`voxel_stats` says so when `optimizer` is `oc`). `stress_pnorm` (default 64) is the FINAL exponent of an automatic p-continuation that starts at min(8, `stress_pnorm`) and doubles up to it as the run settles; the move limit is capped at 0.1/0.05 while the constraint is active. See docs/STRESS.md |
-| `overhang` | additive-manufacturing build direction, `+x` .. `-z` (MCP: `"none"` removes): 45 degree Langelaar filter, every voxel must be supported from below. The base plate is the domain's **min** face along the axis for `+`, **max** face for `-`; no support structures are generated |
+| `symmetry` | mirror planes, `[{"axis":"y","position":null}]`; `position` is a world coordinate, `null` = centre of the design's bbox, snapped to the nearest voxel boundary or centre. Design variables are tied across the plane, so the result is exactly mirror-symmetric. `voxel_stats` and `run` warn per plane about a load case whose mirror image is neither +F nor -F of a case (mirror-image case pairs and antisymmetric cases are fine), a support without a mirror image (by F#), an asymmetric domain, and keep-in / keep-out bodies (by B#) that are not symmetric, e.g. a face on voxel centres that voxelizes one layer short. The run makes the mirror images of keep-in cells solid too (about every plane). `[]` removes |
+| `stress_limit` | von Mises limit in the units of E (MCP: `0` removes). A p-norm aggregated constraint; forces `mma` (`voxel_stats` says so when `optimizer` is `oc`). `stress_pnorm` (default 64) is the FINAL exponent of an automatic p-continuation that starts at min(8, `stress_pnorm`) and doubles up to it as the run settles. The move is capped at 0.1 (0.05 once g > -0.1); while g < -0.3 for 5 iterations the stress row is dropped (no adjoint solve, full `move`) until g > -0.2. See docs/STRESS.md |
+| `overhang` | additive-manufacturing build direction, `+x` .. `-z` (MCP: `"none"` removes): 45 degree Langelaar filter, every voxel must be supported from below. The base plate is the domain's **min** face along the axis for `+`, **max** face for `-`; no support structures are generated. OC halves the move of cells that flip-flop at the print front |
+| `heaviside` | projection for crisp 0/1 edges: beta doubles 1 -> 64 on a schedule fitted to `max_iter` (finished by about 70 % of it, iteration 61 at the earliest), so the stop rules get time at the final projection. Shorter runs end with `projection unfinished (beta=N of 64)` in the message |
 
 Reading the outcome: `run` returns `stress_max` (max von Mises of the last evaluated design) and `constraint` (`g`, null without a
 limit: `g <= 0` is satisfied, the optimizer accepts up to 0.01; a larger value needs more iterations or a higher limit).
@@ -209,7 +261,7 @@ and `struts.png`. A warning that every bar sits at `min_radius` means the target
   state-changing requests from pages of other sites (403); uploads above `TOPOP_MAX_UPLOAD_MB` (200) get 413, and
   `POST /api/runs` gets 429 while `TOPOP_MAX_QUEUED` (4) runs wait. A stream client that falls behind gets every
   progress message but only the newest density frame, and is disconnected after 30 s without reading.
-- Size: keep `n_active` <= about 150k on a 16 GB machine (`est_bytes` and `est_sec_per_iter` in `voxel_stats`, about 30 KB per element).
+- Size: keep `n_active` <= about 150k on a 16 GB machine (`est_bytes`, `est_sec_per_iter` and `est_total_s` in `voxel_stats`, about 30 KB per element; the time counts load cases, stress, mma, overhang, heaviside, slenderness and volfrac, for an idle 4-core machine).
   Debug at 30-40 elements along the longest side, refine to 60-100 at the end. Above the memory cap `run` fails fast (exit 3).
 - Features thinner than about 2 voxels vanish; `rmin` (voxels, default 2) also limits the smallest member. Non-watertight
   meshes voxelize poorly (see `is_watertight`).

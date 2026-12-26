@@ -18,7 +18,7 @@ const ROLE: Record<string, string> = {
   keep_out: 'Keep-out zone',
 };
 const SURFACE: Record<string, string> = { plane: 'Plane', cylinder: 'Cylinder', sphere: 'Sphere' };
-const REGION: Record<string, string> = { member: 'Member', node: 'Node', blob: 'Blob' };
+const REGION: Record<string, string> = { member: 'Member', node: 'Node', plate: 'Plate', blob: 'Blob' };
 
 /** "Ø12", "Ø6", "Ø2.5" */
 const dia = (r: number) => `Ø${num(2 * r).replace(/\.0$/, '')}`;
@@ -56,15 +56,17 @@ export function cols(row: Row): { name: string; value: string } {
     }
     case 'L': {
       const l = row as LoadRow;
-      return { name: 'Force', value: `${num(l.magnitude)} ${axisDir(l.direction)}` };
+      const m = l.moment ? Math.hypot(...l.moment) : 0;
+      if (l.magnitude > 0 || !m) return { name: m ? 'Force + moment' : 'Force', value: `${num(l.magnitude)} ${axisDir(l.direction)}` };
+      return { name: 'Moment', value: `${num(m)} ${axisDir(l.moment!)}` };
     }
     case 'F':
       return { name: fixText(row as SupportRow), value: '' };
     case 'R': {
       const r = row as RegionRow;
-      return r.kind === 'member'
-        ? { name: 'Member', value: `L ${num(r.length)}` }
-        : { name: regionName(r), value: `t ${num(r.thickness_mean)}` };
+      if (r.kind === 'member') return { name: 'Member', value: `L ${num(r.length)}` };
+      if (r.kind === 'plate') return { name: 'Plate', value: `${num(r.length)} × ${num(r.width ?? 0)}` };
+      return { name: regionName(r), value: `t ${num(r.thickness_mean)}` };
     }
     default:
       return { name: '', value: '' };
@@ -90,7 +92,8 @@ export function iconFor(row: Row): { name: IconName; cls: string } {
     case 'F':
       return { name: 'support', cls: 'k-F' };
     default:
-      return { name: (row as RegionRow).kind === 'member' ? 'region-member' : 'region-node', cls: 'k-R' };
+      const k = (row as RegionRow).kind;
+      return { name: k === 'member' ? 'region-member' : k === 'plate' ? 'region-plate' : 'region-node', cls: 'k-R' };
   }
 }
 
@@ -113,7 +116,15 @@ export function describe(row: Row): string {
     }
     case 'L': {
       const l = row as LoadRow;
-      return [`Force ${num(l.magnitude)}`, vec(l.direction), ...on(l.targets), ...(l.name ? [l.name] : [])].join(' · ');
+      const parts: string[] = [];
+      if (l.magnitude > 0 || !l.moment) parts.push(`Force ${num(l.magnitude)}`, vec(l.direction));
+      if (l.moment) parts.push(`Moment ${num(Math.hypot(...l.moment))} ${vec(l.moment)}`);
+      if (l.point) parts.push(`at ${vec(l.point)}`);
+      if (l.distribution) parts.push(l.distribution === 'bearing' ? 'pin bearing' : 'area (pressure)');
+      if (l.n_loaded !== undefined && l.n_nodes !== undefined && l.n_loaded < l.n_nodes) parts.push(`${l.n_loaded} of ${l.n_nodes} nodes loaded`);
+      const mc = l.moment_at_centroid;
+      if (mc && l.point && Math.hypot(...mc) > 0) parts.push(`moment on the part ${vec(mc)}`);
+      return [...parts, ...on(l.targets), ...(l.name ? [l.name] : [])].join(' · ');
     }
     case 'F': {
       const f = row as SupportRow;
@@ -123,7 +134,10 @@ export function describe(row: Row): string {
       const r = row as RegionRow;
       const parts = [regionName(r)];
       if (r.kind === 'member') parts.push(`L ${num(r.length)}`);
-      parts.push(`t ${num(r.thickness_mean)} (min ${num(r.thickness_min)})`);
+      if (r.kind === 'plate') parts.push(`${num(r.length)} × ${num(r.width ?? 0)}`);
+      const p10 = r.thickness_p10 !== undefined ? `p10 ${num(r.thickness_p10)}, ` : '';
+      parts.push(`${r.kind === 'plate' ? 'wall' : 't'} ${num(r.thickness_mean)} (${p10}min ${num(r.thickness_min)})`);
+      if (r.kind === 'plate' && r.normal) parts.push(`normal ${vec(r.normal)}`);
       return parts.join(' · ');
     }
     default:

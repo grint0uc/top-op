@@ -7,6 +7,52 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+- Customer-trial fixes:
+  - Loads: `add_load` takes `moment`, a remote `point` (force and moment act there and are carried
+    exactly by the selection through an RBE3-like spider: a lever, pole or tyre patch is one load)
+    and `distribution` `uniform` | `area` (tributary area: pressures) | `bearing` (pin in a hole:
+    the half of the bore the force pushes into, cosine-weighted). Pure torques run. Loads that
+    cannot be applied are reported by `add_load` (`"error"`) instead of only at `run`.
+  - Stopping: runs also converge on an objective plateau (compliance within 0.1 % over 10 settled
+    iterations; the message counts the cells still moving). OC halves the move of cells that
+    flip-flop at their move bounds (overhang print front). The stress row is dropped (no adjoint,
+    full move) while g < -0.3 and comes back at g > -0.2, before a stop and for the last 5
+    iterations. Heaviside beta doubles on a schedule fitted to `max_iter` (beta 64 by ~70 % of it;
+    was >= 121 iterations, so no stop rule could fire at the default 100), and MMA's move shrinks
+    with beta like OC's; a run too short to finish says "projection unfinished (beta=N of 64)".
+  - Results: per-load-case `case_compliance` / `case_stress_max` in every iteration record, `run`
+    and `result_stress_summary` (with `cases`); `RunInfo.checks` after every run (separate bodies,
+    floating keep-ins, face-only joins, loads/supports on no solid element, sealed cavities) with
+    warnings; `export_stl(fill_cavities=true)` and shell counts; `max_excluding_bc` (peak stress
+    away from load/support singularities).
+  - `voxel_stats`: `est_sec_per_iter` counts load cases, stress, mma, overhang, heaviside,
+    slenderness and volfrac, and `est_total_s` gives the whole run (docs/PERF.md). Symmetry planes
+    are checked against load cases, supports (F#), the domain and zones (B#), and keep-in cells are
+    mirrored for the run. Zone warnings name bodies by `B#`.
+  - Regions: keep-in cells are left out (they stay their B#), short stubs merge into nodes,
+    symmetric results give mirror twins with equal numbers, flat walls become `plate` regions
+    (length x width, outward normal, wall thickness), and `thickness_p10` is reported. Load and
+    support glyphs sit on each connected patch (`anchors`) instead of the centroid of all nodes.
+  - Case files and `run.json` keep the mesh paths across `load_mesh` + `create_project` and
+    restarts.
+  - Docs: `add_zone` makes box / sphere / cylinder zones from numbers (README and the user guide
+    said it could not); agent docs, tool descriptions and server instructions cover the above.
+  - Integration-review fixes: run checks count only load nodes that carry force (the unloaded
+    half of a bearing bore no longer reads as "touches no solid") and give the share of the force
+    on void; mirrored keep-in cells of a symmetric run are named "B# (mirror image)"; floating
+    keep-ins name the loads they carry; overhanging keep-ins are warned about (voxel_stats and
+    run checks). `add_load` / `voxel_stats` / L# rows report `n_loaded`, `loaded_bbox`, the
+    weighted `centroid` and `moment_at_centroid`, and warn when a bearing force is mostly axial or
+    a moment on a bore is carried by axial shear; bearing loads act on the hole axis and their
+    glyphs sit on the loaded half. A load on a keep-in face stays on the keep-in. The viewer
+    draws moments (curved arrow), remote points (dashed lever) and stays on an explicit `?run=`.
+    Not-runnable messages use the project's case numbers and L#/F#. Removed load/support ids are
+    never reused. Zones travel with case files and run.json (`topop_meshes/`). `get_run` returns
+    outcome, message and wall_s. `export_files(fill_cavities)`, `drop_debris` (default on in the
+    MCP export tools), a warning when the untrimmed STL pokes out of the design, `rho_at_max` and
+    `max_solid` in `result_stress_summary`, `est_typical_s` in `voxel_stats`, and the plateau stop
+    also needs no downward trend (the message tells flip-flopping from drifting cells).
+
 - L-bracket sample makes physical sense: bolted through the two holes next to the wall (was: the whole underside), loaded by a pin in the Ø12 hole (was: a patch of the wall face), with keep-in bolt bosses (Ø14) and pin eye (Ø20); the holes and cable slot stay empty, everything else is design space. With a result shown, keep-in zones draw as outlines only.
 - Viewer restyled as a CAD Part Studio: icon toolbar, feature tree on the left (Parts > Surfaces, Bodies, Loads, Supports, Regions; foldable, arrow keys), S#/L#/F#/R# tags beside their entity on leader lines, a selection field and measurements in the status bar, flat load/support glyphs, desaturated blue result regions, an X/Y/Z triad.
 - Viewer colours: white page, light-blue part, red loads, dark-blue supports (load/support surfaces are painted), yellow picks, green keep-in, black keep-out; red UI accent; one light theme, no gradients.

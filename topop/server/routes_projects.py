@@ -8,8 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from topop.core import selection as core_selection
 from topop.server.build import (
     BuiltDomain,
-    params_warnings,
-    resolve_project_selections,
+    project_voxel_stats,
     resolve_sel,
 )
 from topop.server.schemas import (
@@ -81,12 +80,8 @@ async def update_project(id: str, body: Project, store: StoreDep) -> Project:
 async def voxelize_project(id: str, store: StoreDep) -> VoxelStats:
     project = await _project(store, id)
     domain = await project_domain(store, project)
-    # loads/supports that resolve to nothing at this resolution are worth a warning here
-    _, _, warnings, errors = await asyncio.to_thread(resolve_project_selections, project, domain)
-    notes = params_warnings(project.params)
-    return VoxelStats(
-        **{**domain.stats, "warnings": [*domain.warnings, *warnings, *errors, *notes]}
-    )
+    # + loads/supports that resolve to nothing at this resolution, params notes, symmetry
+    return VoxelStats(**await asyncio.to_thread(project_voxel_stats, project, domain))
 
 
 @router.post(

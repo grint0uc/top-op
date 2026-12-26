@@ -48,9 +48,9 @@ browser does not open, use the link Claude prints, or set `TOPOP_NO_BROWSER=1` t
 |---|---|---|
 | **S1, S2, ...** | surfaces of your part: a flat face, a cylinder (hole, boss, round fillet) or another curved patch. S1 is the largest. The same file always gets the same numbers | coloured patches on the part |
 | **B1, B2, ...** | bodies. B1 is your part (the design space). B2 and up are keep-in zones (always solid) and keep-out zones (always empty) | keep-in and keep-out zones are see-through and hatched |
-| **L1, L2, ...** | loads (forces) Claude added | arrows |
-| **F1, F2, ...** | supports (fixtures) Claude added | triangles with a ground bar |
-| **R1, R2, ...** | regions of the optimized result: members (bars, with length and thickness), nodes (where members meet) and blobs (compact lumps). R1 is the longest member | the result, coloured by region |
+| **L1, L2, ...** | loads (forces) Claude added | arrows, one on each separate patch it acts on |
+| **F1, F2, ...** | supports (fixtures) Claude added | triangles with a ground bar, one on each patch |
+| **R1, R2, ...** | regions of the optimized result: members (bars, with length and thickness), plates (flat walls, with length x width and wall thickness), nodes (where members meet) and blobs (compact lumps). R1 is the longest member. Keep-in zones are not regions; they stay their B# | the result, coloured by region |
 
 L# and F# renumber when one is removed (remove L1, and L2 becomes L1). R# numbers belong to one run;
 a new run numbers its own regions.
@@ -184,6 +184,13 @@ Rules that matter:
 - **Forces** are the total force on the surface. top-op spreads it over the surface; you do not
   divide it yourself.
 - Do not put a force on a fixed surface. It goes straight into the support and loads nothing.
+- **Forces off the part**: say where the force really acts ("a camera 1.14 m above the socket
+  pushes 3.5 N sideways"). Claude adds one load on the socket surface acting at that point; the
+  surface then carries the force plus the lever moment. A twisting moment (torque) works the same
+  way, with or without a force.
+- **Pressure** on a face (a deck, a floor, a lid): ask for a pressure, so every bit of area gets the
+  same share. **A pin or bolt in a hole**: ask for a bearing load; only the half of the hole the pin
+  pushes into is loaded.
 - **Load cases**: forces in the same case act together. Forces in different cases are separate
   situations ("pushed left" and "pushed right"); the optimizer finds one shape that works for all
   of them. Say "as a separate load case".
@@ -195,11 +202,12 @@ Rules that matter:
 - **Keep-out**: no material inside. For bolt access, cable paths, clearance for moving parts.
 - **Keep-in**: always solid. For bosses, mounting pads and faces you must keep.
 
-A zone is a mesh: give Claude an STL of the zone and say where it goes ("keep this cylinder clear",
-"/home/me/parts/clearance.stl is a keep-out"). It becomes the next B#. After a run you can also lock
-a result member: "keep R3 and make it 2 mm thicker" (`thicken_region`), or forbid material where a
-member was ("no material where R5 is"). Claude cannot yet make a box, sphere or cylinder zone from
-numbers alone; it needs a mesh file for that.
+Describe a box, sphere or cylinder zone in numbers ("keep a 20 mm cylinder along Y clear around
+the axle at (0, 0, 40)", `add_zone`), or give Claude an STL of the zone and say where it goes
+("/home/me/parts/clearance.stl is a keep-out"). It becomes the next B#, and warnings name it by that
+label. Make zones at least two cells thick. After a run you can also lock a result member: "keep R3
+and make it 2 mm thicker" (`thicken_region`), or forbid material where a member was ("no material
+where R5 is").
 
 Keep-in and keep-out cells do not count towards the volume you keep. "Remove B2" deletes a zone.
 
@@ -208,8 +216,10 @@ Keep-in and keep-out cells do not count towards the volume you keep. "Remove B2"
 Resolution is the number of cells along the longest side of the part. It is the biggest speed
 knob: time and memory grow roughly with its cube. Claude starts at 30-40 for a first look and goes
 to 60-100 for the final run. `voxel_stats` reports the grid, the cell size, the number of active
-elements, memory and time estimates, and warnings. Keep to about 150 000 active elements on a 16 GB
-machine.
+elements, memory and time estimates, and warnings. The time estimate (`est_total_s`, for the full
+iteration limit on an otherwise idle computer) counts load cases, a stress limit, overhang,
+projection and slender parts; a run that converges early takes less. Keep to about 150 000 active
+elements on a 16 GB machine.
 
 ### 5. Run
 
@@ -217,7 +227,13 @@ machine.
 
 One run runs at a time. While it runs, the viewer shows its progress. Claude's `run` call waits
 until the run ends before Claude answers, so start coarse and check the time estimate first. A good run shows compliance falling and then
-flattening, with the volume at your volume fraction.
+flattening, with the volume at your volume fraction; it ends as "converged" once the shape stops
+changing or the compliance has levelled off.
+
+After every run top-op checks the result: pieces or keep-in zones that do not connect to the part,
+loads that sit on empty space, supports nothing touches, and sealed cavities (traps for resin or
+powder; "fill the cavities" when exporting closes them). Claude tells you about these before
+exporting. With several load cases, it reports compliance and peak stress per case.
 
 ### 6. Talk about the result
 
@@ -255,7 +271,8 @@ Defaults are in brackets. If you are unsure, keep the default; Claude knows the 
   The limit applies to a smoothed peak, so the real peak can end slightly above it; keep a margin.
   Background: [STRESS.md](STRESS.md).
 - **Symmetry**: "make it symmetric about the middle in Y". The result is exactly mirror-symmetric.
-  Loads, supports and the part should be symmetric too.
+  Loads, supports and the part should be symmetric too; top-op warns about the ones that are not
+  (by L#, F# and B#) and makes keep-in zones solid on both sides of the plane.
 - **Overhang / build direction** [none]: "it will be printed upright, +Z". The result has no
   overhang steeper than 45 degrees in that direction. It shapes the part; it does not add support
   structures.
@@ -266,9 +283,11 @@ Defaults are in brackets. If you are unsure, keep the default; Claude knows the 
 
 - **Filter radius** [2 cells]: the thinnest member. Larger gives fewer, thicker members. Counted in
   cells, so it gives thicker members at a lower resolution.
-- **Max iterations** [100] and **tolerance** [0.01]: the run stops at the iteration limit, or when
-  no cell changes by more than the tolerance.
-- **Penalization** [3], **move limit** [0.2], **Heaviside projection** [off] (crisper result, more
+- **Max iterations** [100] and **tolerance** [0.01]: the run stops at the iteration limit, when no
+  cell changes by more than the tolerance, or when the compliance has stayed within 0.1 % for 10
+  iterations.
+- **Penalization** [3], **move limit** [0.2], **Heaviside projection** [off] (crisper result; it
+  sharpens in steps that finish by about 70 % of the iteration limit, so give it at least about 80
   iterations), **continuation** [off] (eases in the penalization over 20 iterations), **solver**
   [auto], **precision** [float64; float32 saves memory on very large runs].
 
@@ -276,13 +295,16 @@ Defaults are in brackets. If you are unsure, keep the default; Claude knows the 
 
 - **Density**: every cell has a density between 0 (empty) and 1 (solid). The threshold [0.5] sets
   which cells count as solid in the view and in the export.
-- **Regions**: the result split into members, nodes and blobs, with lengths and thicknesses in your
-  mesh units. They are measured from the voxel result, so expect about one cell of error. Regions
-  suit bar-like results; a plate-like result shows up as one long member or many short pieces.
+- **Regions**: the result split into members, plates, nodes and blobs, with lengths and thicknesses
+  in your mesh units (mean, a robust minimum "p10" and the minimum). They are measured from the
+  voxel result, so expect about one cell of error. Mirror twins of a symmetric result get the same
+  numbers. Lattice-like results still give many short pieces.
 - **Compliance**: how much the part gives under the load. Lower means stiffer. Compare it only
   between runs with the same part, forces, supports and resolution.
 - **Von Mises stress**: one number per cell. Use it to find hot spots, not as a final stress check:
   voxel surfaces are stair-stepped, so stresses at sharp inner corners come out too high or too low.
+  The peak often sits right at a load or support, where a point-like fixture overstates it; the
+  stress summary then also gives the peak away from loads and supports.
 - Scattered islands of material usually mean the supports or forces are not where you think, or
   the resolution is too low.
 
@@ -295,7 +317,8 @@ in your usual FE tool before it carries a real load. How accurate the numbers ar
 Ask for:
 
 - **STL**: the result surface. **Smoothing** (0-10 passes) rounds off the voxel steps but shrinks
-  thin members. **Trim to CAD** intersects the result with your original part, so mounting faces
+  thin members. **Fill cavities** makes sealed internal voids solid. The reply counts separate
+  shells. **Trim to CAD** intersects the result with your original part, so mounting faces
   and hole walls stay exact (it needs a watertight part). Use both for printing.
 - **All files** into a folder: `result.stl`, `result.png`, `result.vti` (density and stress for
   [ParaView](https://www.paraview.org)), `density.npz` (raw arrays for your own scripts) and
@@ -406,7 +429,8 @@ server, not through the chat.
 - **Roller**: a support with some directions free, so the part can slide along it.
 - **Rigid-body motion**: sliding or spinning of the whole part. The supports must prevent all of it.
 - **Load case**: a group of forces that act at the same time.
-- **Region (R#)**: a piece of the optimized result: a member (bar), a node (a joint) or a blob.
+- **Region (R#)**: a piece of the optimized result: a member (bar), a plate (wall), a node (a joint)
+  or a blob.
 - **Voxel / cell / element**: one small cube of the grid. top-op works on these, not on your
   triangles.
 - **Resolution**: the number of cells along the longest side of the part.

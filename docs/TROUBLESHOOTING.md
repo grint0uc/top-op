@@ -195,7 +195,24 @@ smaller or remove one ("remove B3").
 ### "load case N acts only on fixed DOFs (nothing loads the part)" / "load case N has zero total force"
 
 The forces of that load case sit only on fixed surfaces, so they go straight into the support, or
-they add up to zero. Move the force away from the support, or free that direction on the support.
+they add up to zero (a moment counts, so a pure torque is fine). Move the force away from the
+support, or free that direction on the support.
+
+### `add_load` answers with an "error" ("bearing distribution needs a cylindrical hole ...", "... cannot carry a moment ...")
+
+The load is stored, but it cannot be applied, and `run` refuses it. Typical causes: a `bearing`
+load on a surface that is not a hole, or with a force along the hole axis (use `area` for an axial
+push); a moment (or a remote `point`) on a single node or on one row of nodes. Remove the load and
+add it again with another surface or distribution.
+
+### "symmetry y: load case N (L2) is not mirror-symmetric ..." and other symmetry warnings
+
+With a symmetry plane, `voxel_stats` checks the set-up against it. A load case whose mirror image
+is neither the same nor the opposite force of some case, supports without a mirror image (named by
+F#), an asymmetric part and keep-in / keep-out zones (named by B#) give a warning. The result is
+mirror-symmetric anyway, so it is a compromise. A keep-in that is "not mirror-symmetric by one voxel
+layer" has a face on cell centres; the run makes the mirror cells solid too. Move the zone by half a
+cell, or accept it.
 
 ### "stiffness matrix is singular or badly conditioned: check supports"
 
@@ -221,10 +238,12 @@ field. The AI normally fixes this by itself.
 
 ### The run is very slow
 
-Time per iteration grows roughly with the cube of the resolution. Ask for `voxel_stats` (it
-estimates seconds per iteration) before a fine run, and do a first run at 30-40 elements along the
-longest side. A stress limit and many load cases make each iteration slower. The AI's `run` call
-waits until the run ends.
+Time per iteration grows roughly with the cube of the resolution. Ask for `voxel_stats` before a
+fine run: `est_sec_per_iter` and `est_total_s` (the whole run at the iteration limit) count load
+cases, a stress limit (about x2), overhang, projection, slender parts and low volume fractions, for
+an otherwise idle computer; other programs slow it down. Do a first run at 30-40 elements along the
+longest side; halving the resolution cuts the time about 6x. The AI's `run` call waits until the
+run ends.
 
 ### "out of memory: ..."
 
@@ -234,8 +253,16 @@ memory.
 
 ### The run stops early
 
-It stops when no cell changes by more than the tolerance (0.01), or at the iteration limit. If the
-result still looks unfinished, ask for more iterations or a lower tolerance.
+It stops as "converged" when no cell changes by more than the tolerance (0.01), or when the
+compliance has stayed within 0.1 % over the last 10 iterations (the objective plateau; the message
+says how many cells still move), or at the iteration limit. If the result still looks unfinished,
+ask for more iterations or a lower tolerance.
+
+### "stopped at max_iter=N; projection unfinished (beta=16 of 64)"
+
+With Heaviside projection the projection sharpens in six steps that finish by about 70 % of the
+iteration limit, at iteration 61 at the earliest. The run was too short for that: ask for more
+iterations (at least about 80), or turn the projection off.
 
 ### With a stress limit, the peak stress ends above the limit
 
@@ -249,7 +276,15 @@ a little above it. Sharp inner corners overshoot most. Keep a margin. Details in
 
 Usually the supports or loads are not where you think. Look at the arrows and pins in the viewer,
 and the node counts in `voxel_stats`. Also try a higher resolution, a larger filter radius, or more
-iterations.
+iterations. The run's `checks` and warnings name what is loose: "keep-in B3 is a separate body not
+connected to the part", "the part has N separate bodies besides the main one", "L2: no solid element
+... touches any of its nodes". A keep-in with no load or support on it floats unless the part grows
+to it; connect it, or remove it.
+
+### "N sealed cavities ... export_stl(fill_cavities=true) fills them"
+
+The result encloses empty space (a trap for resin or powder). Export with fill cavities. Cavities in
+keep-out space stay empty.
 
 ### Thin features are missing
 
@@ -263,13 +298,15 @@ resolution gives smoother results.
 
 ### The regions do not look like the members I see
 
-Regions come from a curve skeleton of the voxel result. They suit bar-like results. Plate-like or
-spongy results split into one long member or many short pieces, and lengths can be off by about one
-cell. Point at the region in the viewer to see what it covers.
+Regions come from a curve skeleton of the voxel result. They suit bar-like results; flat walls come
+out as plates (length x width, wall thickness). Spongy or lattice-like results split into many short
+pieces, and lengths can be off by about one cell. Keep-in zones are not regions. Point at the region
+in the viewer to see what it covers.
 
 ### Hot spots in the stress at corners and edges
 
-Grid stresses are unreliable at surfaces and sharp corners. Use them to compare areas, not to sign
+Grid stresses are unreliable at surfaces and sharp corners. A peak on a load or support
+(`result_stress_summary` `at_bc: true`) comes from the point-like fixture; read `max_excluding_bc`. Use them to compare areas, not to sign
 off a part. Check the final design in a proper FE tool.
 
 ### The compliance number is huge or tiny
@@ -279,7 +316,8 @@ E in your unit system. Compare compliance only between runs with the same set-up
 
 ### The result is not symmetric although the part is
 
-Small numerical differences break symmetry. Ask for a symmetry plane.
+Small numerical differences break symmetry. Ask for a symmetry plane, and check the symmetry
+warnings of `voxel_stats` (a keep-in with a face on cell centres is one layer short on one side).
 
 ## Projects and files
 

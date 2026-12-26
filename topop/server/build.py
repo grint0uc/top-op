@@ -17,13 +17,17 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import trimesh
 
+from topop.core import loads, solidcheck, symcheck
 from topop.core.problem import (
+    HEX8_OFFSETS,
     Grid,
     Load,
     Material,
@@ -32,16 +36,17 @@ from topop.core.problem import (
     Support,
     SymmetryPlane,
 )
-from topop.core.selection import facet_faces, resolve_selection
+from topop.core.selection import faces_from_normal, facet_faces, resolve_selection
 from topop.core.step import facet_triangles
 from topop.core.voxelize import (
     apply_transform,
-    build_domain,
     domain_grid,
     domain_stats,
     transform_matrix,
+    voxelize_domain,
+    voxelize_mesh,
 )
-from topop.server.schemas import MaterialSpec, ParamsSpec, ProjectIn
+from topop.server.schemas import LoadSpec, MaterialSpec, ParamsSpec, ProjectIn
 
 DESIGN = "design"
 SLOW_ACTIVE = 150_000
@@ -72,6 +77,10 @@ class BuiltDomain:
     meshes_world: dict[str, trimesh.Trimesh]
     # untransformed meshes under the keys of `meshes_world` (empty: facets resolve on the world mesh)
     meshes_raw: dict[str, trimesh.Trimesh] = field(default_factory=dict, kw_only=True)
+    # int16 per cell: index into zone_labels/zone_modes of the zone that set it, -1 none
+    zone: np.ndarray | None = field(default=None, kw_only=True)
+    zone_labels: list[str] = field(default_factory=list, kw_only=True)  # "B3 (bolt heads)"
+    zone_modes: list[str] = field(default_factory=list, kw_only=True)
 
 
 @dataclass
@@ -139,23 +148,88 @@ def domain_key(project: ProjectIn) -> str:
     d = project.design_mesh
     payload = {
         "design": None if d is None else [d.mesh_id, d.path, list(d.transform)],
-        "refs": [[r.id, r.mesh_id, r.path, list(r.transform), r.mode] for r in project.ref_models],
+        # name: the zone warnings (cached with the domain) name each body "B3 (name)"
+        "refs": [
+            [r.id, r.mesh_id, r.path, list(r.transform), r.mode, r.name] for r in project.ref_models
+        ],
         "grid": project.grid.model_dump(),
         "dtype": project.params.dtype,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def estimate_sec_per_iter(n_active: int) -> float:
+def estimate_sec_per_iter(n_active: int, n_cases: int = 1, **kw) -> float:
+    """`fem.estimate_seconds_per_iter` (keywords: stress, overhang, projection, mma, extent,
+    volfrac)."""
     try:
         from topop.core import fem
 
         fn = getattr(fem, "estimate_seconds_per_iter", None)
         if fn is not None:
-            return float(fn(n_active))
+            return float(fn(n_active, n_cases, **kw))
     except ImportError:
         pass
-    return max(0.05, 2e-4 * n_active)
+    return max(0.05, 2e-4 * n_active * n_cases)
+
+
+def active_extent(active: np.ndarray) -> tuple[int, int, int]:
+    """Sides (in cells) of the active region's bounding box."""
+    ext = []
+    for a in range(3):
+        idx = np.flatnonzero(np.asarray(active).any(axis=tuple(k for k in range(3) if k != a)))
+        ext.append(int(idx[-1] - idx[0] + 1) if idx.size else 1)
+    return ext[0], ext[1], ext[2]
+
+
+# share of max_iter after which runs typically stop on the objective plateau (trials: 0.64-0.70
+# for OC; a heaviside projection only reaches beta 64 at 70 % of max_iter)
+TYPICAL_STOP = 0.7
+TYPICAL_STOP_PROJECTION = 0.85
+
+
+def typical_total_seconds(params: ParamsSpec, est_sec_per_iter: float | None) -> float | None:
+    """Expected wall time of a run that stops on the plateau (`TYPICAL_STOP` x max_iter), next
+    to `est_total_s`, the max_iter upper bound."""
+    if est_sec_per_iter is None:
+        return None
+    from topop.core import fem
+
+    frac = TYPICAL_STOP_PROJECTION if params.heaviside else TYPICAL_STOP
+    setup = getattr(fem, "_SETUP_ITERS", 0)
+    return float(est_sec_per_iter) * (round(frac * int(params.max_iter)) + setup)
+
+
+def run_estimates(project: ProjectIn, active: np.ndarray, n_active: int) -> dict:
+    """`est_sec_per_iter` and `est_total_s` (max_iter iterations plus set-up) for the project's
+    load cases and params, on an otherwise idle machine."""
+    from topop.core import fem
+
+    p = project.params
+    n_cases = max(1, len({ld.case for ld in project.loads}))
+    kw = {
+        "stress": p.stress_limit is not None,
+        "overhang": p.overhang is not None,
+        "projection": bool(p.heaviside),
+        "mma": p.optimizer == "mma" or p.stress_limit is not None,
+        "extent": active_extent(active),
+        "volfrac": float(p.volfrac),
+    }
+    out = {"est_sec_per_iter": estimate_sec_per_iter(n_active, n_cases, **kw)}
+    total = getattr(fem, "estimate_total_seconds", None)
+    out["est_total_s"] = (
+        float(total(n_active, int(p.max_iter), n_cases, **kw)) if total is not None else None
+    )
+    return out
+
+
+def zone_labels(project: ProjectIn) -> list[str]:
+    """Body label per reference model, as list_entities numbers them: "B3 (bolt heads)"."""
+    d = project.design_mesh
+    first = 2 if d is not None and d.mesh_id else 1
+    out = []
+    for i, ref in enumerate(project.ref_models):
+        out.append(f"B{first + i} ({ref.name})" if ref.name else f"B{first + i}")
+    return out
 
 
 def estimate_bytes(n_active: int, dtype: str = "float64", n_cases: int = 1) -> int:
@@ -224,16 +298,19 @@ def build_domain_from_project(
     design = meshes_world[DESIGN]
     warnings: list[str] = []
     refs: list[tuple[trimesh.Trimesh, str]] = []
-    for ref in project.ref_models:
+    labels: list[str] = []
+    for ref, label in zip(project.ref_models, zone_labels(project), strict=True):
         mesh = meshes_world.get(f"ref:{ref.id}")
         if mesh is None:
-            warnings.append(f"reference model {ref.name or ref.id!r} has no mesh; ignored")
+            warnings.append(f"reference model {label} has no mesh; ignored")
         else:
             refs.append((mesh, ref.mode))
+            labels.append(label)
     eal, padding = project.grid.elements_along_longest, project.grid.padding
     _check_voxel_memory(project, domain_grid(design, refs, eal, padding))
-    grid, active, passive, w = build_domain(design, refs, eal, padding)
-    warnings += w
+    vox = voxelize_domain(design, refs, eal, padding, labels)
+    grid, active, passive = vox.grid, vox.active, vox.passive
+    warnings += vox.warnings
     if not design.is_watertight and not any("watertight" in s for s in warnings):
         warnings.append("design mesh is not watertight; the voxelization may be approximate")
     stats = domain_stats(grid, active, passive)
@@ -241,9 +318,125 @@ def build_domain_from_project(
     warnings += size_warnings(n_active)
     stats["est_bytes"] = estimate_bytes(n_active, project.params.dtype)
     stats["est_sec_per_iter"] = estimate_sec_per_iter(n_active)
+    stats["est_total_s"] = None  # needs the loads and params: `project_voxel_stats`
     stats["warnings"] = list(warnings)
     raw = getattr(meshes_world, "raw", {})
-    return BuiltDomain(grid, active, passive, stats, warnings, meshes_world, meshes_raw=raw)
+    return BuiltDomain(
+        grid,
+        active,
+        passive,
+        stats,
+        warnings,
+        meshes_world,
+        meshes_raw=raw,
+        zone=vox.zone,
+        zone_labels=labels,
+        zone_modes=[mode for _, mode in refs],
+    )
+
+
+def symmetric_passive(project: ProjectIn, domain: BuiltDomain) -> np.ndarray:
+    """The domain's passive mask, made mirror-symmetric (within the active domain) for the
+    project's symmetry planes; unchanged without planes."""
+    planes = run_params(project.params).symmetry
+    if not planes:
+        return domain.passive
+    snapped = symcheck.snap_planes(domain.grid, domain.active, planes)
+    return symcheck.symmetrize_passive(domain.active, domain.passive, snapped)[0]
+
+
+def symmetry_warnings(
+    project: ProjectIn,
+    domain: BuiltDomain,
+    loads: Sequence,
+    supports: Sequence,
+    check_domain: bool = True,
+) -> list[str]:
+    """symcheck warnings for the project's planes; `loads` / `supports` are core Load / Support
+    (or the same attributes), one per project load / support."""
+    planes = run_params(project.params).symmetry
+    if not planes:
+        return []
+    return symcheck.check(
+        domain.grid,
+        domain.active,
+        domain.passive,
+        planes,
+        loads=loads,
+        load_labels=[f"L{i + 1}" for i in range(len(loads))],
+        supports=supports,
+        support_labels=[f"F{i + 1}" for i in range(len(supports))],
+        zone=domain.zone,
+        zone_labels=domain.zone_labels,
+        zone_modes=domain.zone_modes,
+        domain=check_domain,
+    )
+
+
+def _passive_counts(active: np.ndarray, passive: np.ndarray) -> dict:
+    return {
+        "n_free": int((active & (passive == 0)).sum()),
+        "n_passive_solid": int((active & (passive == 1)).sum()),
+        "n_passive_void": int((active & (passive == -1)).sum()),
+    }
+
+
+def _checked_load(ld, nodes: np.ndarray, domain: BuiltDomain):
+    """The load as the run builds it, for the symmetry check: through `core_load` (the run's
+    load construction: distribution weights, moment, remote point) where this module has it, so
+    voxel_stats and the run judge the same nodal forces; an equal split otherwise."""
+    make = globals().get("core_load")
+    if make is not None and np.asarray(nodes).size:
+        try:
+            return make(ld, nodes, domain, ld.case)
+        except ValueError:  # reported by resolve_project_selections
+            pass
+    return SimpleNamespace(
+        nodes=nodes,
+        force=tuple(ld.force),
+        moment=tuple(getattr(ld, "moment", None) or (0.0, 0.0, 0.0)),
+        point=getattr(ld, "point", None),
+        weights=None,
+        case=ld.case,
+    )
+
+
+def project_voxel_stats(project: ProjectIn, domain: BuiltDomain) -> dict:
+    """`VoxelStats` fields of the project: the domain's stats, the time estimate for its load
+    cases and params, and every warning (domain, empty selections, params, symmetry)."""
+    load_nodes, support_nodes, warnings, errors = resolve_project_selections(project, domain)
+    loads = [_checked_load(ld, n, domain) for ld, n in zip(project.loads, load_nodes, strict=True)]
+    supports = [
+        SimpleNamespace(nodes=n, fix=tuple(sp.fix))
+        for sp, n in zip(project.supports, support_nodes, strict=True)
+    ]
+    sym = symmetry_warnings(project, domain, loads, supports)
+    passive = symmetric_passive(project, domain)
+    stats = {**domain.stats, **_passive_counts(domain.active, passive)}
+    stats.update(run_estimates(project, domain.active, int(stats["n_active"])))
+    notes = params_warnings(project.params)
+    stats["warnings"] = [*domain.warnings, *warnings, *errors, *notes, *sym]
+    if project.params.overhang is not None:  # keep-ins over space no material can fill
+        stats["warnings"] += overhang_warnings(project, domain, passive)
+    return stats
+
+
+def overhang_warnings(project: ProjectIn, domain: BuiltDomain, passive: np.ndarray) -> list[str]:
+    def masks() -> dict[str, np.ndarray]:
+        if domain.zone is None:
+            return {}
+        return {
+            label.split(" ")[0]: domain.zone == i
+            for i, (label, mode) in enumerate(
+                zip(domain.zone_labels, domain.zone_modes, strict=True)
+            )
+            if mode == "keep_in"
+        }
+
+    _, out = solidcheck.keep_in_overhang(
+        domain.active, domain.active, passive, domain.grid, project.params.overhang, masks
+    )
+    return out
 
 
 def step_facets_to_faces(sel: Mapping, meshes: Mapping[str, trimesh.Trimesh]) -> Mapping:
@@ -282,14 +475,210 @@ def facets_to_faces(
 
 def resolve_sel(sel: Mapping, domain: BuiltDomain) -> np.ndarray:
     """`core.selection.resolve_selection` on the domain; facet ids are those listed for the raw
-    mesh (STEP: B-rep faces). The one entry point to use."""
+    mesh (STEP: B-rep faces). A surface selection on a keep-in body ("ref:<id>") is clipped to the
+    nodes of that body's solid cells: the face tolerance (~1.3 h) must not spill the load onto
+    free design cells around it. The one entry point to use."""
     meshes = domain.meshes_world
     sel = facets_to_faces(sel, meshes, domain.meshes_raw)
-    return resolve_selection(sel, domain.grid, domain.active, meshes)
+    out = resolve_selection(sel, domain.grid, domain.active, meshes)
+    key = sel.get("mesh_id")
+    if (
+        out.size
+        and sel.get("kind") in ("faces", "facets", "normal")
+        and isinstance(key, str)
+        and key.startswith("ref:")
+        and key in meshes
+    ):
+        cells = voxelize_mesh(meshes[key], domain.grid)[0] & domain.active
+        cells &= np.asarray(domain.passive) == 1  # a keep-in (keep-out cells are not solid)
+        if cells.any():
+            corners = np.argwhere(cells)[:, None, :] + HEX8_OFFSETS[None, :, :]
+            body = np.ravel_multi_index(tuple(corners.reshape(-1, 3).T), domain.grid.node_shape)
+            clipped = out[np.isin(out, body)]
+            if clipped.size:
+                out = clipped
+    return out
 
 
 def _label(kind: str, item) -> str:
     return f"{kind} {item.name or item.id!r}"
+
+
+def _bearing_axes(sel: Mapping, domain: BuiltDomain) -> list[loads.HoleAxis]:
+    kind = sel.get("kind")
+    if kind == "cylinder":
+        return [loads.cylinder_selection_axis(sel.get("transform"), sel.get("size"))]
+    if kind not in ("faces", "facets", "normal"):
+        raise ValueError(
+            f"bearing distribution needs the hole's surface (S# target, or a faces/facets/normal "
+            f"or cylinder selection), not a {kind} selection"
+        )
+    meshes = domain.meshes_world
+    if kind == "normal":
+        mesh = meshes.get(sel.get("mesh_id"))
+        if mesh is None:
+            raise ValueError(f"selection refers to unknown mesh {sel.get('mesh_id')!r}")
+        within = sel.get("within")
+        box = None if within is None else np.asarray(within, dtype=np.float64).reshape(2, 3)
+        ids = faces_from_normal(mesh, sel["direction"], float(sel.get("angle_deg", 10.0)), box)
+        return loads.hole_axes(mesh, ids)
+    sel = facets_to_faces(sel, meshes, domain.meshes_raw)
+    mesh = meshes.get(sel.get("mesh_id"))
+    if mesh is None:
+        raise ValueError(f"selection refers to unknown mesh {sel.get('mesh_id')!r}")
+    if sel.get("kind") == "facets":
+        ids = facet_faces(mesh, float(sel.get("angle_deg", 5.0)), sel.get("facet_ids", []))
+    else:
+        ids = np.asarray(sel.get("face_ids", []), dtype=np.int64)
+    return loads.hole_axes(mesh, ids)
+
+
+def load_weights(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain) -> np.ndarray | None:
+    """Per-node weights of `ld.distribution` (None = equal split). ValueError if impossible."""
+    if ld.distribution == "uniform" or nodes.size == 0:
+        return None
+    if ld.distribution == "area":
+        return loads.area_weights(domain.grid, domain.active, nodes)
+    axes = _bearing_axes(ld.selection.model_dump(), domain)
+    wall = loads.vector_areas(domain.grid, domain.active, nodes)
+    xyz = loads.node_xyz(domain.grid, nodes)
+    return loads.bearing_weights(xyz, ld.force, axes, vector_area=wall)
+
+
+def _pin_point(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain, w: np.ndarray | None):
+    """A bearing load without `point` acts on the hole axis (the weighted node centroid projected
+    onto it), so a pin force has no moment about the pin from voxel asymmetry; None when the
+    holes are not coaxial."""
+    if ld.distribution != "bearing" or ld.point is not None or w is None or not nodes.size:
+        return None
+    try:
+        axes = _bearing_axes(ld.selection.model_dump(), domain)
+    except ValueError:
+        return None
+    if not axes:
+        return None
+    ax = axes[0]
+    for other in axes[1:]:  # all on one line (a clevis), else keep the centroid
+        rel = other.point - ax.point
+        off = rel - (rel @ ax.direction) * ax.direction
+        if abs(abs(float(other.direction @ ax.direction)) - 1) > 1e-6 or (
+            np.linalg.norm(off) > 0.5 * domain.grid.h
+        ):
+            return None
+    c = loads.normalized_weights(w, nodes.size) @ loads.node_xyz(domain.grid, nodes)
+    a = ax.point + float((c - ax.point) @ ax.direction) * ax.direction
+    return tuple(float(v) for v in a)
+
+
+def core_load(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain, case: int) -> Load:
+    """The `core.Load` of a resolved `LoadSpec`; ValueError when it cannot be applied (a moment on
+    a single node, bearing on a surface that is not a hole, ...). A bearing load without `point`
+    gets the point on the hole axis (`_pin_point`)."""
+    weights = load_weights(ld, nodes, domain)
+    point = None if ld.point is None else tuple(ld.point)
+    point = point or _pin_point(ld, nodes, domain, weights)
+    out = Load(
+        nodes=nodes,
+        force=tuple(ld.force),
+        case=case,
+        moment=tuple(ld.moment),
+        point=point,
+        weights=weights,
+    )
+    if nodes.size:
+        loads.load_nodal_forces(out, loads.node_xyz(domain.grid, nodes))  # raises if not carried
+    return out
+
+
+def load_force_magnitudes(load: Load, grid: Grid) -> np.ndarray | None:
+    """(n,) |nodal force| of a built load (zero on the unloaded side of a bearing bore); None
+    when it cannot be computed."""
+    nodes = np.asarray(load.nodes)
+    if nodes.size == 0:
+        return None
+    try:
+        f = loads.load_nodal_forces(load, loads.node_xyz(grid, nodes))
+    except ValueError:
+        return None
+    return np.linalg.norm(f, axis=1)
+
+
+AXIAL_WARN = 0.3  # bearing: warn when this share of |F| is along the hole axis
+MOMENT_AXIAL_WARN = 0.15  # warn when the spider carries this share of a moment as bore shear
+
+
+def load_summary(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain) -> dict:
+    """What a load does on the grid, as the run applies it: `n_loaded` nodes carry force (fewer
+    than the selection for a bearing load), their `loaded_bbox`, the weighted `centroid` the
+    spider acts about and `moment_at_centroid` (moment + (point - centroid) x force), plus
+    `nodal_force` (n,) |f| per selected node. Bearing loads also get `axial_share`, the part of
+    |F| along the hole axis. Empty when the load cannot be applied."""
+    nodes = np.asarray(nodes, dtype=np.int64)
+    if nodes.size == 0:
+        return {}
+    try:
+        built = core_load(ld, nodes, domain, ld.case)
+        f = loads.load_nodal_forces(built, loads.node_xyz(domain.grid, nodes))
+    except ValueError:
+        return {}
+    xyz = loads.node_xyz(domain.grid, nodes)
+    w = loads.normalized_weights(built.weights, nodes.size)
+    c = w @ xyz
+    M = np.asarray(ld.moment, dtype=np.float64)
+    if built.point is not None:  # given, or the pin axis of a bearing load
+        M = M + np.cross(np.asarray(built.point, dtype=np.float64) - c, np.asarray(ld.force))
+    mag = np.linalg.norm(f, axis=1)
+    loaded = mag > 1e-12 * float(mag.sum()) if mag.sum() > 0 else np.ones(nodes.size, bool)
+    out: dict = {
+        "n_loaded": int(loaded.sum()),
+        "loaded_bbox": [xyz[loaded].min(0).tolist(), xyz[loaded].max(0).tolist()],
+        "centroid": c.tolist(),
+        "moment_at_centroid": M.tolist(),
+        "nodal_force": mag,
+    }
+    axes: list = []
+    if ld.distribution == "bearing" or np.linalg.norm(M) > 0:
+        try:  # the selection is a hole (or several)
+            axes = _bearing_axes(ld.selection.model_dump(), domain)
+        except ValueError:
+            axes = []
+    F = np.asarray(ld.force, dtype=np.float64)
+    if ld.distribution == "bearing" and axes and np.linalg.norm(F) > 0:
+        share = max(abs(float(F @ ax.direction)) for ax in axes) / float(np.linalg.norm(F))
+        out["axial_share"] = share
+    m_norm = float(np.linalg.norm(M))
+    if axes and m_norm > 0 and ld.distribution != "bearing":
+        # the part of the moment the spider carries by shear along the bore (axial nodal
+        # forces): a loose pin can only take it by friction
+        d = axes[0].direction
+        axial = np.outer(f @ d, d)
+        out["moment_axial_share"] = abs(float(np.cross(xyz - c, axial).sum(0) @ M)) / m_norm**2
+    return out
+
+
+def load_summary_warnings(label: str, summary: Mapping) -> list[str]:
+    out = []
+    share = summary.get("axial_share")
+    if share is not None and share > AXIAL_WARN:
+        out.append(
+            f"{label}: {100 * share:.0f} % of the force is along the hole axis; a bearing load "
+            "spreads that part as shear over the loaded half of the bore wall, which a loose pin "
+            "cannot apply; split it into a radial bearing load plus an axial load on the floor "
+            "or shoulder the pin bears on (distribution 'area')"
+        )
+    m_share = summary.get("moment_axial_share")
+    if m_share is not None and m_share > MOMENT_AXIAL_WARN:
+        out.append(
+            f"{label}: {100 * m_share:.0f} % of the moment is carried by shear along the bore "
+            "(axial nodal forces), as by a bonded or press-fit pin; a slip-fit pin carries it "
+            "only by friction: for that use distribution 'bearing' (a force at `point`), or "
+            "apply the moment as opposite bearing forces on separate bores (one load each)"
+        )
+    return out
+
+
+def plain_load(ld: LoadSpec) -> bool:
+    return ld.distribution == "uniform" and ld.point is None and not any(ld.moment)
 
 
 def resolve_project_selections(
@@ -310,6 +699,16 @@ def resolve_project_selections(
         return nodes
 
     load_nodes = [resolve("load", ld) for ld in project.loads]
+    for ld, nodes in zip(project.loads, load_nodes, strict=True):
+        if nodes.size and not plain_load(ld):
+            try:
+                core_load(ld, nodes, domain, ld.case)
+            except ValueError as exc:
+                errors.append(f"{_label('load', ld)}: {exc}")
+                continue
+            if ld.distribution == "bearing" or any(ld.moment) or ld.point is not None:
+                summary = load_summary(ld, nodes, domain)
+                warnings += load_summary_warnings(_label("load", ld), summary)
     support_nodes = [resolve("support", sp) for sp in project.supports]
     return load_nodes, support_nodes, warnings, errors
 
@@ -345,6 +744,46 @@ def material(spec: MaterialSpec) -> Material:
     return Material(E=spec.E, nu=spec.nu)
 
 
+def _apply_symmetry(project: ProjectIn, domain: BuiltDomain, problem: Problem) -> list[str]:
+    """Symmetry warnings for the built loads/supports (the domain asymmetry is reported by the
+    optimizer itself); makes `problem.passive` mirror-symmetric."""
+    if not project.params.symmetry:
+        return []
+    loads = [
+        SimpleNamespace(
+            nodes=pl.nodes,
+            force=pl.force,
+            moment=getattr(pl, "moment", (0.0, 0.0, 0.0)),
+            point=getattr(pl, "point", None),
+            weights=getattr(pl, "weights", None),
+            case=ld.case,
+        )
+        for ld, pl in zip(project.loads, problem.loads, strict=True)
+    ]
+    out = symmetry_warnings(project, domain, loads, problem.supports, check_domain=False)
+    problem.passive = symmetric_passive(project, domain)
+    return out
+
+
+_CORE_REF = re.compile(r"\b(load case|load|support) (\d+)\b")
+
+
+def project_wording(issues: Sequence[str], project: ProjectIn, case_index: Mapping) -> list[str]:
+    """`Problem.validate` issues in the project's terms: its load case numbers (build_problem
+    renumbers them 0..k-1) with the L# of each case, and L# / F# for load / support indices."""
+    case_of = {i: c for c, i in case_index.items()}
+
+    def sub(m: re.Match) -> str:
+        what, i = m.group(1), int(m.group(2))
+        if what == "load case":
+            c = case_of.get(i, i)
+            labels = [f"L{k + 1}" for k, ld in enumerate(project.loads) if ld.case == c]
+            return f"load case {c}" + (f" ({', '.join(labels)})" if labels else "")
+        return f"{'L' if what == 'load' else 'F'}{i + 1}"
+
+    return [_CORE_REF.sub(sub, msg) for msg in issues]
+
+
 def build_problem(
     project: ProjectIn,
     meshes_world: dict[str, trimesh.Trimesh],
@@ -363,29 +802,38 @@ def build_problem(
     load_nodes, support_nodes, sel_warnings, sel_errors = resolve_project_selections(
         project, domain
     )
+    core_loads = []
+    for ld, n in zip(project.loads, load_nodes, strict=True):
+        try:
+            core_loads.append(core_load(ld, n, domain, case_index[ld.case]))
+        except ValueError:  # reported in sel_errors by resolve_project_selections
+            core_loads.append(Load(nodes=n, force=tuple(ld.force), case=case_index[ld.case]))
     problem = Problem(
         grid=domain.grid,
         active=domain.active,
         passive=domain.passive,
         material=material(project.material),
-        loads=[
-            Load(nodes=n, force=tuple(ld.force), case=case_index[ld.case])
-            for ld, n in zip(project.loads, load_nodes, strict=True)
-        ],
+        loads=core_loads,
         supports=[
             Support(nodes=n, fix=tuple(sp.fix))
             for sp, n in zip(project.supports, support_nodes, strict=True)
         ],
     )
-    issues = sel_errors + problem.validate()
+    sym_warnings = _apply_symmetry(project, domain, problem)
+    issues = sel_errors + project_wording(problem.validate(), project, case_index)
     if issues:
         raise ProblemInvalid(issues)
-    warnings = [*domain.warnings, *sel_warnings, *params_warnings(project.params)]
+    warnings = [*domain.warnings, *sel_warnings, *params_warnings(project.params), *sym_warnings]
+    stats = {
+        **domain.stats,
+        **_passive_counts(problem.active, problem.passive),
+        **run_estimates(project, domain.active, int(domain.stats["n_active"])),
+    }
     return BuiltProblem(
         grid=domain.grid,
         active=domain.active,
-        passive=domain.passive,
-        stats={**domain.stats, "est_bytes": est, "warnings": list(warnings)},
+        passive=problem.passive,
+        stats={**stats, "est_bytes": est, "warnings": list(warnings)},
         warnings=warnings,
         meshes_world=domain.meshes_world,
         meshes_raw=domain.meshes_raw,

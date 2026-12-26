@@ -19,10 +19,19 @@ from typing import Any
 import numpy as np
 import trimesh
 from pydantic import TypeAdapter, ValidationError
+from scipy import ndimage
 
 from topop import entities as ent
 from topop import licensing
-from topop.core.export import density_to_mesh, render_png, to_npz_bytes, to_stl_bytes, to_vti_bytes
+from topop.core import solidcheck
+from topop.core.export import (
+    density_to_mesh,
+    mesh_bodies,
+    render_png,
+    to_npz_bytes,
+    to_stl_bytes,
+    to_vti_bytes,
+)
 from topop.core.optimize import optimize
 from topop.core.problem import IterationInfo
 from topop.core.selection import compute_facets, node_xyz, resolved_preview
@@ -33,12 +42,17 @@ from topop.server.build import (
     DESIGN,
     ProblemInvalid,
     build_problem,
+    core_load,
+    load_force_magnitudes,
     load_project_meshes,
-    params_warnings,
+    load_summary,
+    load_summary_warnings,
+    plain_load,
+    project_voxel_stats,
     resolve_project_selections,
     resolve_sel,
 )
-from topop.server.jobs import density_frame, iteration_record
+from topop.server.jobs import density_frame, iteration_record, run_checks, solid_checks
 from topop.server.routes_runs import DESIGN_RGB, PREVIEW_SMOOTH, RESULT_RGB
 from topop.server.routes_struts import (
     StrutRequest,
@@ -198,6 +212,14 @@ def _rewrite_selection_meshes(body: ProjectIn, remap: Mapping[str, str]) -> None
 
 
 @dataclass
+class RunBoundaries:
+    loads: list[np.ndarray]
+    supports: list[np.ndarray]
+    meshes: Callable[[], dict | None]
+    forces: list[np.ndarray | None] | None  # |force| per node of each load
+
+
+@dataclass
 class _Outcome:
     status: str  # core status: converged | max_iter | cancelled | error
     message: str
@@ -218,9 +240,15 @@ class Session:
         p = Path(path).expanduser()
         if not p.is_file():
             raise FileNotFoundError(f"mesh file not found: {p}")
-        info = self.store.add_mesh(p.read_bytes(), p.name)
+        info = self.store.add_mesh(p.read_bytes(), p.name, source=str(p.resolve()))
         self._paths[info.id] = str(p.resolve())
         return info
+
+    def _mesh_source(self, mesh_id: str | None) -> str | None:
+        """The file a mesh was loaded from: this session's, else the one in the mesh meta."""
+        if not mesh_id:
+            return None
+        return self._paths.get(mesh_id) or self.store.mesh_source(mesh_id)
 
     def mesh_info(self, mesh_id: str) -> MeshInfo:
         return self.store.mesh_info(mesh_id)  # NotFoundError
@@ -320,6 +348,8 @@ class Session:
                 )
         if ref.mesh_id:
             self.store.get_mesh(ref.mesh_id)  # NotFoundError if it was never uploaded
+            if not ref.path:  # keep where it came from: case files and run.json name it by path
+                ref.path = self._mesh_source(ref.mesh_id)
 
     def _materialize(self, body: ProjectIn, base: Path | None = None) -> ProjectIn:
         """Upload every mesh given by `path` and rewrite selections that named a mesh by path."""
@@ -350,12 +380,42 @@ class Session:
             body = ProjectIn.model_validate(
                 self.store.get_project(project_id).model_dump(exclude=_ENVELOPE)
             )
+            before = self._item_ids(body)
             result = fn(body)
             body = ProjectIn.model_validate(body.model_dump())  # re-validate what fn changed
-            return self.store.update_project(project_id, body), result
+            out = self.store.update_project(project_id, body)
+            gone = before - self._item_ids(body)
+            if gone:
+                self._retire(project_id, gone)
+            return out, result
 
     @staticmethod
-    def _fresh_id(prefix: str, taken: set[str]) -> str:
+    def _item_ids(body: ProjectIn) -> set[str]:
+        return {x.id for x in [*body.loads, *body.supports, *body.ref_models]}
+
+    def _retired_path(self, project_id: str) -> Path:
+        return self.store.root / "retired_ids" / f"{project_id}.json"
+
+    def retired_ids(self, project_id: str) -> set[str]:
+        """Ids of loads / supports / reference bodies removed from the project: never handed out
+        again, so a case file or script naming "load1" cannot end up meaning another load."""
+        try:
+            return set(json.loads(self._retired_path(project_id).read_text()))
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def _retire(self, project_id: str, ids: set[str]) -> None:
+        path = self._retired_path(project_id)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(self.retired_ids(project_id) | ids)))
+            tmp.replace(path)
+        except OSError:  # best effort: the edit itself has succeeded
+            pass
+
+    def _fresh_id(self, prefix: str, taken: set[str], project_id: str) -> str:
+        taken = taken | self.retired_ids(project_id)
         n = 1
         while f"{prefix}{n}" in taken:
             n += 1
@@ -370,7 +430,9 @@ class Session:
 
         def fn(body: ProjectIn) -> LoadSpec:
             taken = self._boundary_ids(body)
-            spec = load.model_copy(update={"id": load.id or self._fresh_id("load", taken)})
+            spec = load.model_copy(
+                update={"id": load.id or self._fresh_id("load", taken, project_id)}
+            )
             if spec.id in taken:
                 raise ValueError(f"id {spec.id!r} is already used by a load or support")
             body.loads.append(spec)
@@ -383,7 +445,9 @@ class Session:
 
         def fn(body: ProjectIn) -> SupportSpec:
             taken = self._boundary_ids(body)
-            spec = support.model_copy(update={"id": support.id or self._fresh_id("support", taken)})
+            spec = support.model_copy(
+                update={"id": support.id or self._fresh_id("support", taken, project_id)}
+            )
             if spec.id in taken:
                 raise ValueError(f"id {spec.id!r} is already used by a load or support")
             body.supports.append(spec)
@@ -396,7 +460,7 @@ class Session:
 
         def fn(body: ProjectIn) -> RefModel:
             taken = {r.id for r in body.ref_models}
-            spec = ref.model_copy(update={"id": ref.id or self._fresh_id("ref", taken)})
+            spec = ref.model_copy(update={"id": ref.id or self._fresh_id("ref", taken, project_id)})
             if spec.id in taken:
                 raise ValueError(f"reference model id {spec.id!r} already exists")
             self._attach(spec, Path.cwd(), {})
@@ -474,14 +538,13 @@ class Session:
     def voxel_stats(self, project_id: str) -> VoxelStats:
         """Grid statistics; warnings include loads/supports that resolve to nothing."""
         project, domain = self._domain(project_id)
-        _, _, warnings, errors = resolve_project_selections(project, domain)
-        notes = params_warnings(project.params)
-        return VoxelStats(
-            **{**domain.stats, "warnings": [*domain.warnings, *warnings, *errors, *notes]}
-        )
+        return VoxelStats(**project_voxel_stats(project, domain))
 
     def boundaries(self, project_id: str) -> dict:
-        """Per load/support: resolved node count and bbox (what the optimizer will actually use)."""
+        """Per load/support: resolved node count and bbox (what the optimizer will actually use);
+        loads with a moment, point or distribution also give `n_loaded` / `loaded_bbox` (the
+        nodes that carry force), the weighted `centroid` and `moment_at_centroid`
+        (`build.load_summary`)."""
         project, domain = self._domain(project_id)
         load_nodes, support_nodes, _, _ = resolve_project_selections(project, domain)
 
@@ -492,16 +555,43 @@ class Session:
                 out["bbox"] = [xyz.min(0).tolist(), xyz.max(0).tolist()]
             return out
 
+        def load_row(ld: Any, nodes: np.ndarray) -> dict:
+            out = {**row(ld, nodes), "force": ld.force, "case": ld.case}
+            if any(ld.moment):
+                out["moment"] = ld.moment
+            if ld.point is not None:
+                out["point"] = ld.point
+            if ld.distribution != "uniform":
+                out["distribution"] = ld.distribution
+            if not plain_load(ld) and nodes.size:
+                summary = load_summary(ld, nodes, domain)
+                summary.pop("nodal_force", None)
+                out.update(summary)
+            return out
+
         return {
-            "loads": [
-                {**row(ld, n), "force": ld.force, "case": ld.case}
-                for ld, n in zip(project.loads, load_nodes, strict=True)
-            ],
+            "loads": [load_row(ld, n) for ld, n in zip(project.loads, load_nodes, strict=True)],
             "supports": [
                 {**row(sp, n), "fix": sp.fix}
                 for sp, n in zip(project.supports, support_nodes, strict=True)
             ],
         }
+
+    def load_applied(self, project_id: str, load_id: str) -> dict:
+        """How the run applies one load (`build.load_summary` without the per-node array) plus
+        `warnings` about it; {} for a plain load or one that cannot be applied."""
+        project, domain = self._domain(project_id)
+        index = next(i for i, ld in enumerate(project.loads) if ld.id == load_id)
+        ld = project.loads[index]
+        if plain_load(ld):
+            return {}
+        nodes = resolve_sel(ld.selection.model_dump(), domain)
+        out = load_summary(ld, nodes, domain)
+        out.pop("nodal_force", None)
+        warnings = load_summary_warnings(f"L{index + 1}", out)
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     def resolve(
         self, project_id: str, selection: Mapping[str, Any] | Any, samples: int = 8
@@ -606,6 +696,7 @@ class Session:
         outcome: str = "cancelled",
         stress: np.ndarray | None = None,
     ) -> None:
+        checks = run_checks(rec, rho)
         with rec.lock:
             final = rec.final = rec.info.model_copy(deep=True)
             final.status = status
@@ -613,6 +704,7 @@ class Session:
             rec.message = message
             final.message = message
             final.outcome = outcome
+            final.checks = checks
             if status == "error":
                 final.error = message or "run failed"
             if rho is not None:
@@ -637,6 +729,11 @@ class Session:
 
     def list_runs(self) -> list[RunInfo]:
         return [r.snapshot() for r in self.store.list_runs()]
+
+    def run_cases(self, run_id: str) -> list[int]:
+        """Project load-case numbers of a run, in the order of its per-case lists
+        (`case_compliance`, `case_stress_max`): the optimizer numbers the cases in use 0..k-1."""
+        return sorted({ld.case for ld in self.store.get_run(run_id).project.loads})
 
     def run_outcome(self, run_id: str) -> dict:
         """How a run of this session ended: converged | max_iter | cancelled | error, message, wall s."""
@@ -673,15 +770,184 @@ class Session:
         return mesh
 
     def export_stl(
-        self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
+        self,
+        run_id: str,
+        threshold: float = 0.5,
+        smooth: int = 0,
+        trim: bool = False,
+        fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
         """(binary STL, warnings). `trim` intersects the surface with the design mesh; if that is
         impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning.
         The 80-byte header carries the licence notice (`licensing.stl_header`)."""
-        rec, (rho, grid, _, _) = self._result(run_id)
+        data, warnings, _ = self.export_stl_report(run_id, threshold, smooth, trim, fill_cavities)
+        return data, warnings
+
+    def export_stl_report(
+        self,
+        run_id: str,
+        threshold: float = 0.5,
+        smooth: int = 0,
+        trim: bool = False,
+        fill_cavities: bool = False,
+        drop_debris: bool = False,
+    ) -> tuple[bytes, list[str], dict]:
+        """`export_stl` plus a report of what was written: `bodies`, `cavity_shells` and
+        `slivers_removed` (degenerate shells dropped) of the mesh, `filled_cavities` (sealed voids
+        set solid first when `fill_cavities`), `debris_dropped` (with `drop_debris`: separate
+        bodies under DEBRIS_VOXELS voxels that touch no load, support or keep-in, left out), and
+        `checks` (`core.solidcheck.solid_report` of the exported density at `threshold`; None if
+        the run's meshes are gone)."""
+        rec, (rho, grid, active, passive) = self._result(run_id)
+        report: dict[str, Any] = {}
+        if fill_cavities:
+            rho, report["filled_cavities"] = self._fill(rho, grid, active, threshold)
+        if drop_debris:
+            rho, dropped = self._drop_debris(rec, rho, grid, active, passive, threshold)
+            if dropped["count"]:
+                report["debris_dropped"] = dropped
+        checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
         mesh = self._isosurface(rho, grid, threshold, smooth)
         mesh, warnings = self.store.trim_result(rec, mesh) if trim else (mesh, [])
-        return to_stl_bytes(mesh, licensing.stl_header()), warnings
+        if not trim:
+            warnings += self._outside_design(rec, mesh, grid.h)
+        mesh, shells = mesh_bodies(mesh, grid.h)
+        report.update(shells)
+        report["checks"] = checks
+        return to_stl_bytes(mesh, licensing.stl_header()), warnings, report
+
+    def _outside_design(self, rec: RunRecord, mesh: trimesh.Trimesh, h: float) -> list[str]:
+        """A warning when the untrimmed voxel surface pokes out of the design mesh's bbox."""
+        try:
+            design = self.store.design_world(rec)
+        except (NotFoundError, ValueError):
+            return []
+        if design is None or not design.is_watertight or not len(mesh.faces):
+            return []  # without a watertight design trim cannot help
+        over = float(
+            np.max(np.maximum(design.bounds[0] - mesh.bounds[0], mesh.bounds[1] - design.bounds[1]))
+        )
+        if over <= 0.25 * h:
+            return []
+        msg = (
+            f"the untrimmed voxel surface reaches {over:.3g} outside the design mesh (h = {h:.3g}); "
+            "it also narrows holes and fills small clearances: trim=true clips it to the CAD "
+            "surface"
+        )
+        return [msg]
+
+    DEBRIS_VOXELS = 8
+
+    def _drop_debris(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Any,
+        active: np.ndarray,
+        passive: np.ndarray,
+        threshold: float,
+    ) -> tuple[np.ndarray, dict]:
+        """(rho without small separate bodies that carry nothing, {"count", "voxels"})."""
+        solid = np.asarray(active, dtype=bool) & (np.nan_to_num(rho) >= threshold)
+        labels, n = ndimage.label(solid, structure=np.ones((3, 3, 3), dtype=bool))
+        none = {"count": 0, "voxels": 0}
+        if n <= 1:
+            return rho, none
+        sizes = np.bincount(labels.ravel(), minlength=n + 1)
+        keep = np.zeros(n + 1, dtype=bool)
+        keep[0] = True
+        keep[int(np.argmax(sizes[1:])) + 1] = True
+        keep[sizes >= self.DEBRIS_VOXELS] = True
+        keep[np.unique(labels[(np.asarray(passive) == 1) & solid])] = True
+        bcs = self._run_boundaries(rec, rho.shape)
+        if bcs is None:
+            return rho, none  # cannot tell what carries a load: keep everything
+        _, loaded = solidcheck.loaded_nodes(
+            dict(enumerate(bcs.loads)), dict(enumerate(bcs.forces or []))
+        )
+        at_bc = solidcheck.bc_element_mask([*loaded.values(), *bcs.supports], rho.shape)
+        keep[np.unique(labels[at_bc & solid])] = True
+        drop = ~keep[labels]
+        if not drop.any():
+            return rho, none
+        count = int(np.count_nonzero(~keep[1:]))
+        return np.where(drop, 0.0, rho), {"count": count, "voxels": int(drop.sum())}
+
+    @staticmethod
+    def _fill(rho: np.ndarray, grid: Any, active: np.ndarray, threshold: float) -> tuple:
+        """(rho with sealed voids set solid, {"count", "volume"} of what was filled)."""
+        solid = np.asarray(active, dtype=bool) & (np.nan_to_num(rho) >= threshold)
+        labels, _ = solidcheck.enclosed_voids(solid)
+        filled = (labels > 0) & np.asarray(active, dtype=bool)  # keep-out cells stay empty
+        n = int(np.unique(labels[filled]).size)  # cavities wholly in keep-out are not filled
+        info = {"count": n, "volume": float(filled.sum() * grid.h**3)}
+        return np.where(filled, 1.0, rho), info
+
+    def _run_boundaries(self, rec: RunRecord, shape: tuple[int, ...]) -> RunBoundaries | None:
+        """Load nodes, support nodes, world meshes on demand and |force| per load node of a run,
+        in project order: from the live problem, else the ones kept when it finished, else
+        resolved once on the run's project and kept (None if its meshes are gone)."""
+        with rec.lock:
+            built, kept, forces = rec.built, rec.bc_nodes, rec.load_forces
+        if built is not None:
+            return RunBoundaries(
+                [ld.nodes for ld in built.problem.loads],
+                [sp.nodes for sp in built.problem.supports],
+                lambda: built.meshes_world,
+                [load_force_magnitudes(ld, built.grid) for ld in built.problem.loads],
+            )
+
+        def meshes() -> dict | None:
+            try:
+                return self.store.get_domain(rec.project).meshes_world
+            except (NotFoundError, ValueError, MemoryError):
+                return None
+
+        if kept is None:
+            try:
+                domain = self.store.get_domain(rec.project)
+                loads, supports, _, _ = resolve_project_selections(rec.project, domain)
+            except (NotFoundError, ValueError, MemoryError):
+                return None
+            if tuple(domain.grid.shape) != tuple(shape):
+                return None
+            forces = []
+            for ld, nodes in zip(rec.project.loads, loads, strict=True):
+                try:
+                    built_load = core_load(ld, nodes, domain, ld.case)
+                except ValueError:
+                    forces.append(None)
+                    continue
+                forces.append(load_force_magnitudes(built_load, domain.grid))
+            kept = (loads, supports)
+            with rec.lock:
+                rec.bc_nodes, rec.load_forces = kept, forces
+        return RunBoundaries(kept[0], kept[1], meshes, forces)
+
+    def _solid_checks(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Any,
+        active: np.ndarray,
+        passive: np.ndarray,
+        threshold: float,
+    ) -> dict | None:
+        bcs = self._run_boundaries(rec, rho.shape)
+        if bcs is None:
+            return None
+        return solid_checks(
+            rec.project,
+            grid,
+            active,
+            passive,
+            rho,
+            bcs.loads,
+            bcs.supports,
+            bcs.meshes,
+            threshold,
+            load_forces=bcs.forces,
+        )
 
     def result_stl(
         self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
@@ -689,10 +955,17 @@ class Session:
         return self.export_stl(run_id, threshold, smooth, trim)[0]
 
     def render_result(
-        self, run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool = False
+        self,
+        run_id: str,
+        threshold: float = 0.5,
+        view: str = "iso",
+        trim: bool = False,
+        fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
         """(PNG, warnings): the result in orange over the ghosted design mesh."""
-        rec, (rho, grid, _, _) = self._result(run_id)
+        rec, (rho, grid, active, _) = self._result(run_id)
+        if fill_cavities:
+            rho = self._fill(rho, grid, active, threshold)[0]
         design = self.store.design_world(rec)
         result = self._isosurface(rho, grid, threshold, PREVIEW_SMOOTH)
         result, warnings = self.store.trim_result(rec, result) if trim else (result, [])
@@ -717,6 +990,13 @@ class Session:
         """Von Mises of the final design: max, mean over solid cells (rho >= 0.5) and where the max is.
 
         `location` is the center of the element holding the maximum, in world coordinates.
+        `at_bc`: that element touches a load or support node (a boundary-condition singularity);
+        `max_excluding_bc` / `location_excluding_bc` / `cell_excluding_bc` are the same without
+        those elements. `rho_at_max` is the density there; `max_solid` / `location_solid` /
+        `cell_solid` (and `max_solid_excluding_bc` / `location_solid_excluding_bc`) take the max
+        over solid cells (rho >= 0.5) only, the part an export keeps. Per load case: `case_compliance` / `case_stress_max` of the last
+        iteration (when the optimizer reported them) and `cases`, the project case number of each
+        entry.
         """
         rec, (rho, grid, active, _) = self._result(run_id)
         stress = self.store.run_stress(rec)
@@ -725,18 +1005,55 @@ class Session:
         stress = np.where(active, np.nan_to_num(stress), 0.0)
         cell = np.unravel_index(int(np.argmax(stress)), stress.shape)
         solid = active & (rho >= 0.5)
+
+        def where(c: tuple) -> list[float]:
+            return (np.asarray(grid.origin) + grid.h * (np.asarray(c) + 0.5)).tolist()
+
         out: dict[str, Any] = {
             "run_id": run_id,
             "max": float(stress[cell]),
             "mean_solid": float(stress[solid].mean()) if solid.any() else 0.0,
             "n_solid": int(solid.sum()),
-            "location": (np.asarray(grid.origin) + grid.h * (np.asarray(cell) + 0.5)).tolist(),
+            "location": where(cell),
             "cell": [int(c) for c in cell],
+            "rho_at_max": float(rho[cell]),
         }
+        # the max may sit in a grey cell that the exported part (rho >= 0.5) does not have
+        on_solid = np.where(solid, stress, 0.0)
+        c1 = np.unravel_index(int(np.argmax(on_solid)), stress.shape)
+        out["max_solid"] = float(on_solid[c1])
+        out["location_solid"] = where(c1)
+        out["cell_solid"] = [int(c) for c in c1]
+        bcs = self._run_boundaries(rec, stress.shape)
+        if bcs is not None:
+            _, loaded = solidcheck.loaded_nodes(
+                {i: n for i, n in enumerate(bcs.loads)}, dict(enumerate(bcs.forces or []))
+            )
+            at_bc = solidcheck.bc_element_mask([*loaded.values(), *bcs.supports], stress.shape)
+            out["at_bc"] = bool(at_bc[cell])
+            rest = np.where(at_bc, 0.0, stress)
+            c2 = np.unravel_index(int(np.argmax(rest)), rest.shape)
+            out["max_excluding_bc"] = float(rest[c2])
+            out["location_excluding_bc"] = where(c2)
+            out["cell_excluding_bc"] = [int(c) for c in c2]
+            rest = np.where(solid, rest, 0.0)
+            c3 = np.unravel_index(int(np.argmax(rest)), rest.shape)
+            out["max_solid_excluding_bc"] = float(rest[c3])
+            out["location_solid_excluding_bc"] = where(c3)
+        hist = rec.snapshot().history
+        last = hist[-1] if hist else None
+        if last is not None and last.case_compliance is not None:
+            out["case_compliance"] = list(last.case_compliance)
+        if last is not None and last.case_stress_max is not None:
+            out["case_stress_max"] = list(last.case_stress_max)
+        if "case_compliance" in out or "case_stress_max" in out:
+            out["cases"] = self.run_cases(run_id)
         limit = rec.project.params.stress_limit
         if limit is not None:
             out["stress_limit"] = float(limit)
             out["max_over_limit"] = out["max"] / limit
+            if "max_excluding_bc" in out:
+                out["max_excluding_bc_over_limit"] = out["max_excluding_bc"] / limit
         return out
 
     # ---- struts -------------------------------------------------------------------------------
@@ -773,9 +1090,12 @@ class Session:
         threshold: float = 0.5,
         smooth: int = 0,
         trim: bool = False,
+        fill_cavities: bool = False,
+        drop_debris: bool = False,
     ) -> dict[str, Any]:
         """result.stl, result.png (iso), result.vti, density.npz, run.json into `out_dir`; the STL
-        header and a `license` field of run.json carry the licence status.
+        header and a `license` field of run.json carry the licence status. `fill_cavities` makes
+        sealed voids solid in result.stl and result.png (`filled_cavities` in the result).
 
         Returns {"files": {name: path}, "errors": {name: why}, "warnings": [..]}; a file that
         cannot be made (e.g. a threshold above every density) is reported, the others are still
@@ -785,27 +1105,44 @@ class Session:
         out = Path(out_dir).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         warnings: list[str] = []
+        checks: list[str] = []
+        filled: dict[str, Any] = {}
+        debris: dict[str, Any] = {}
 
         def with_warnings(make: Callable[[], tuple[bytes, list[str]]]) -> bytes:
             data, ws = make()
             warnings.extend(w for w in ws if w not in warnings)
             return data
 
+        def stl() -> tuple[bytes, list[str]]:
+            data, ws, report = self.export_stl_report(
+                run_id, threshold, smooth, trim, fill_cavities, drop_debris
+            )
+            if "debris_dropped" in report:
+                debris.update(report["debris_dropped"])
+            checks.extend((report.get("checks") or {}).get("warnings", []))
+            if "filled_cavities" in report:
+                filled.update(report["filled_cavities"])
+            return data, ws
+
+        def run_json() -> bytes:
+            exp = self.export(run_id)
+            project = exp.project.model_copy(deep=True)
+            self._portable_paths(project, out.resolve())
+            data = {
+                **exp.model_copy(update={"project": project}).model_dump(mode="json"),
+                "license": licensing.license_field(),
+            }
+            return pretty_json(data).encode()
+
         makers = {  # keys: OUTPUT_FILES
-            "result.stl": lambda: with_warnings(
-                lambda: self.export_stl(run_id, threshold, smooth, trim)
-            ),
+            "result.stl": lambda: with_warnings(stl),
             "result.png": lambda: with_warnings(
-                lambda: self.render_result(run_id, threshold, "iso", trim)
+                lambda: self.render_result(run_id, threshold, "iso", trim, fill_cavities)
             ),
             "result.vti": lambda: self.result_vti(run_id),
             "density.npz": lambda: self.result_npz(run_id),
-            "run.json": lambda: pretty_json(
-                {
-                    **self.export(run_id).model_dump(mode="json"),
-                    "license": licensing.license_field(),
-                }
-            ).encode(),
+            "run.json": run_json,
         }
         files: dict[str, str] = {}
         errors: dict[str, str] = {}
@@ -815,7 +1152,14 @@ class Session:
                 files[name] = str(out / name)
             except ValueError as exc:
                 errors[name] = str(exc)
-        return {"files": files, "errors": errors, "warnings": warnings}
+        result: dict[str, Any] = {"files": files, "errors": errors, "warnings": warnings}
+        if checks:  # solid checks of result.stl (separate bodies, cavities, unloaded loads)
+            result["checks"] = checks
+        if filled:
+            result["filled_cavities"] = filled
+        if debris:
+            result["debris_dropped"] = debris
+        return result
 
     # ---- numbered entities (S#, B#, L#, F#, R#; see topop.entities) ---------------------------
 
@@ -1021,20 +1365,48 @@ class Session:
         body = ProjectIn.model_validate(raw)
         return self.store.create_project(self._materialize(body, p.resolve().parent))
 
+    EMBED_DIR = "topop_meshes"
+
+    def _embed_mesh(self, mesh_id: str | None, base: Path) -> str | None:
+        """Copy a stored mesh that has no source file (add_zone / thicken_region bodies, REST
+        uploads) to `base`/topop_meshes/<id>.<type>, so the case file does not depend on this data
+        dir; the same bytes, so loading it gives the same mesh id. Returns the copy's path."""
+        if not mesh_id:
+            return None
+        try:
+            file_type = self.store._mesh_meta(mesh_id).get("file_type")
+            data = (self.store.mesh_dir / f"{mesh_id}.{file_type}").read_bytes()
+        except (NotFoundError, OSError):
+            return None
+        dest = base / self.EMBED_DIR / f"{mesh_id}.{file_type}"
+        try:
+            if not (dest.is_file() and dest.read_bytes() == data):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+        except OSError:
+            return None
+        return str(dest)
+
+    def _portable_paths(self, body: Any, base: Path) -> None:
+        """Set every mesh `path` of a project (in place) to its source file, relative to `base`
+        when it lies below it (absolute otherwise); a mesh without a source file is copied next
+        to `base` (`_embed_mesh`)."""
+        for ref in [r for r in (body.design_mesh, *body.ref_models) if r is not None]:
+            src = ref.path or self._mesh_source(ref.mesh_id) or self._embed_mesh(ref.mesh_id, base)
+            if src:
+                try:
+                    rel = os.path.relpath(src, base)
+                except ValueError:  # different drive
+                    rel = str(src)
+                ref.path = str(src) if rel.startswith("..") else rel
+
     def save_case(self, project_id: str, path: str | os.PathLike) -> str:
         """Write the project as a case file; mesh `path`s are relative to the case file."""
         project = self.store.get_project(project_id)
         body = ProjectIn.model_validate(project.model_dump(exclude=_ENVELOPE))
         out = Path(path).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        for ref in [r for r in (body.design_mesh, *body.ref_models) if r is not None]:
-            src = ref.path or (self._paths.get(ref.mesh_id) if ref.mesh_id else None)
-            if src:
-                try:
-                    rel = os.path.relpath(src, out.parent)
-                except ValueError:  # different drive
-                    rel = str(src)
-                ref.path = str(src) if rel.startswith("..") else rel
+        self._portable_paths(body, out.parent)
         body_json = body.model_dump(mode="json", exclude_none=True)
         out.write_text(pretty_json(body_json) + "\n")
         return str(out)

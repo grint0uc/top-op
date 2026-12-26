@@ -165,6 +165,116 @@ def test_bodies_loads_supports(tmp_path, examples_dir):
     assert "L1 force (0, 0, -1) on S6" in lines and "F1 support fixing xyz on S5" in lines
 
 
+def test_anchor_one_per_node_patch():
+    """A load / support on two separate faces gets an anchor on each, never one floating in the
+    gap between them; a ring of nodes (a bore) is anchored on the ring, not at its empty centre."""
+    from topop.core.problem import Grid
+
+    grid = Grid(shape=(20, 10, 4), h=1.0, origin=(0.0, 0.0, 0.0))
+
+    def ids(pts):
+        return np.ravel_multi_index(np.array(pts).T, grid.node_shape)
+
+    left = [(x, y, 4) for x in range(2, 5) for y in range(2, 5)]
+    right = [(x, y, 4) for x in range(15, 17) for y in range(3, 5)]
+    a = ent._anchor(grid, ids(left + right))
+    assert a["n_nodes"] == 13 and len(a["anchors"]) == 2
+    assert a["anchors"][0] == [3.0, 3.0, 4.0]  # largest patch first, its centre node
+    assert a["anchors"][1][0] in (15.0, 16.0) and a["anchors"][1][1] in (3.0, 4.0)
+    assert a["anchor"] == a["anchors"][0]
+    assert a["bbox"] == [[2.0, 2.0, 4.0], [16.0, 4.0, 4.0]]
+    ring = [
+        (5 + dx, 5 + dy, 0)
+        for dx in range(-3, 4)
+        for dy in range(-3, 4)
+        if 2 <= max(abs(dx), abs(dy))
+    ]
+    (r,) = ent._anchor(grid, ids(ring))["anchors"]
+    assert tuple(r) in {tuple(map(float, p)) for p in ring}
+    assert ent._anchor(grid, np.zeros(0, dtype=np.int64)) == {
+        "n_nodes": 0,
+        "anchor": None,
+        "anchors": [],
+    }
+
+
+def test_bracket_bolt_support_anchors_on_both_holes(tmp_path):
+    """The bracket sample's F1 fixes two bolt bores: one anchor in each bore."""
+    from topop.server.routes_examples import SAMPLES_DIR
+
+    session = Session(tmp_path)
+    pid = session.load_case(SAMPLES_DIR / "bracket.json").id
+    (f1,) = session.entities(pid).supports
+    assert len(f1["anchors"]) == 2
+    holes = [s for s in session.entities(pid).surfaces if s["label"] in f1["targets"]]
+    for a in f1["anchors"]:
+        # on (the wall of) one of the two bores, not in the 44-unit gap between them
+        assert any(
+            np.all(np.array(a) >= np.array(h["bbox"][0]) - 1.5)
+            and np.all(np.array(a) <= np.array(h["bbox"][1]) + 1.5)
+            for h in holes
+        ), (a, [h["bbox"] for h in holes])
+    assert abs(f1["anchors"][0][1] - f1["anchors"][1][1]) > 30
+
+
+def test_regions_leave_the_keep_ins_out(tmp_path):
+    """Keep-in cells (the bracket's bosses and pin eye) are B# bodies, not parts of R# regions."""
+    from topop.server.routes_examples import SAMPLES_DIR
+
+    session = Session(tmp_path)
+    pid = session.load_case(SAMPLES_DIR / "bracket.json").id
+    session.set_grid(pid, elements_along_longest=24)
+    session.set_params(pid, max_iter=8)
+    info = session.run(pid)
+    assert info.status == "done"
+    rec = session.store.get_run(info.id)
+    regions, _ = ent.run_regions(session.store, rec)
+    _, _, _, passive = session.store.run_result(rec)
+    assert regions and (passive == 1).any()
+    covered = np.concatenate([r.voxels for r in regions])
+    assert not (passive.ravel()[covered] == 1).any()
+
+
+def test_bracket_regions_reach_the_keep_ins_and_paint_none(tmp_path):
+    """Bracket sample at 40 elements: the members running into the pin eye and the bolt bosses
+    are members (not pruned as stubs next to the keep-ins), and the result surface over keep-in
+    cells is no R# (not coloured, picked or tagged as the nearest region)."""
+    from scipy import ndimage
+
+    from topop.core.regions import keep_in_cells
+    from topop.server.routes_examples import SAMPLES_DIR
+
+    session = Session(tmp_path)
+    pid = session.load_case(SAMPLES_DIR / "bracket.json").id
+    session.set_grid(pid, elements_along_longest=40)
+    session.set_params(pid, max_iter=12)
+    info = session.run(pid)
+    rec = session.store.get_run(info.id)
+    _, grid, _, passive = session.store.run_result(rec)
+    res = ent.viewer_state(session.store, pid, info.id)["result"]
+    tri = _decode(res["indices"], "<u4").reshape(-1, 3)
+    xyz = _decode(res["positions"], "<f4").reshape(-1, 3)
+    lab = _decode(res["region_of_triangle"], "<u4")
+    centre = xyz[tri].mean(axis=1)
+    ijk = np.floor((centre - np.asarray(grid.origin)) / grid.h).astype(int)
+    ijk = np.clip(ijk, 0, np.asarray(grid.shape) - 1)
+    on_keep = passive[tuple(ijk.T)] == 1
+    assert on_keep.sum() > 100
+    assert not (lab[on_keep] > 0).any()
+    assert (lab[~on_keep] > 0).mean() > 0.8  # the free solid is still painted by its regions
+
+    regions, _ = ent.run_regions(session.store, rec)
+    rho, _, active, _ = session.store.run_result(rec)
+    bodies, n = ndimage.label(keep_in_cells(rho, active, passive), np.ones((3, 3, 3)))
+    assert n == 3  # pin eye + two bolt bosses
+    members = [r for r in regions if r.kind == "member"]
+    assert len(members) >= 4
+    assert max(len(r.voxels) for r in regions) < 0.5 * sum(len(r.voxels) for r in regions)
+    for body in range(1, n + 1):
+        near = ndimage.binary_dilation(bodies == body, np.ones((3, 3, 3), dtype=bool)).ravel()
+        assert sum(near[r.voxels].any() for r in members) >= 2, body  # two arms each
+
+
 def test_lookup_errors_name_what_exists(tmp_path, examples_dir):
     session = Session(tmp_path)
     pid = _project(session, examples_dir / "cantilever.stl")
@@ -196,6 +306,7 @@ def test_regions_of_a_finished_run(solved):
     assert lengths == sorted(lengths, reverse=True)
     assert all(len(r["polyline"]) <= ent.POLYLINE_POINTS for r in model.regions)
     assert all(n.startswith("R") for r in model.regions for n in r["neighbors"])
+    assert all(r["thickness_p10"] >= r["thickness_min"] for r in model.regions)
     assert session.entities(pid, rid).regions == model.regions  # cached, deterministic
     with pytest.raises(LookupError):
         session.entities(pid, "nonexistent00")
@@ -240,6 +351,20 @@ def test_item_ids_and_remove_by_label(tmp_path, examples_dir):
     out = session.remove_labels(pid, "L1,F1")
     assert {r["label"] for r in out["removed"]} == {"L1", "F1"}
     assert not out["project"].loads and not out["project"].supports
+
+
+def test_removed_load_ids_are_never_handed_out_again(tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")
+    _setup_cantilever(session, pid)  # load1
+    spec = session.get_project(pid).loads[0].model_copy(update={"id": ""})
+    assert session.add_load(pid, spec).id == "load2"
+    session.remove_labels(pid, "L1")  # load1
+    third = session.add_load(pid, spec)
+    assert third.id == "load3"  # not load1 again: L1 is load2 now, L2 load3
+    assert [ld.id for ld in session.get_project(pid).loads] == ["load2", "load3"]
+    session.remove_load(pid, "load3")
+    assert Session(tmp_path).add_load(pid, spec).id == "load4"  # kept across sessions
 
 
 # ---- selection ----------------------------------------------------------------------------------

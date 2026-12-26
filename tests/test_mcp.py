@@ -142,6 +142,9 @@ def test_full_workflow(examples_dir, tmp_path):
         stats = await agent("voxel_stats", project_id=pid)
         assert (stats["nx"], stats["ny"], stats["nz"]) == (18, 8, 8) and stats["h"] == 3.75
         assert stats["n_active"] == 576 and stats["warnings"] == []
+        # max_iter 50 is the upper bound; a plateau stop comes at about 70 % of it
+        assert stats["est_typical_s"] == pytest.approx(stats["est_sec_per_iter"] * 37, rel=1e-4)
+        assert stats["est_typical_s"] < stats["est_total_s"]
         assert [b["n_nodes"] for b in stats["boundaries"]["loads"]] == [28]
         assert [b["n_nodes"] for b in stats["boundaries"]["supports"]] == [49]
 
@@ -346,7 +349,10 @@ def test_run_summary_stress_trim_and_stress_summary(examples_dir, tmp_path):
 
         out = tmp_path / "trimmed.stl"
         saved = await agent("export_stl", run_id=plain["run_id"], path=str(out), trim=True)
-        assert "warnings" not in saved and saved["triangles"] > 0
+        # trimmed (no "not trimmed" note); a 6-iteration result is still in pieces, which the
+        # solid checks now report under "warnings" too
+        trim_notes = [w for w in saved.get("warnings", []) if "not trimmed" in w]
+        assert trim_notes == [] and saved["triangles"] > 0
         mesh = trimesh.load(out, force="mesh")
         assert (mesh.bounds[0] >= -1e-6).all() and (
             mesh.bounds[1] <= [60.000001, 20.000001, 20.000001]

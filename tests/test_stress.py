@@ -345,10 +345,10 @@ def test_oscillation_detector_sees_the_applied_symmetric_step(spy):
 
 
 def test_projection_restart_resets_the_stress_path_asymptotes(spy):
-    # heaviside: beta doubles at iteration 41 at the latest (earlier once change < 0.05), which
-    # restarts the MMA asymptotes through StressControl.restart
+    # heaviside: beta doubles every 10 iterations here (the schedule fits beta = 64 into ~70 % of
+    # max_iter), and every doubling restarts the MMA asymptotes through StressControl.restart
     p = l_bracket(16, 2)
-    base = RunParams(volfrac=0.5, rmin=1.5, max_iter=50, heaviside=True, optimizer="mma")
+    base = RunParams(volfrac=0.5, rmin=1.5, max_iter=80, heaviside=True, optimizer="mma")
     s0 = float(optimize(p, base).stress.max())
     limit = 0.8 * s0
     res = optimize(p, dataclasses.replace(base, stress_limit=limit))
@@ -357,7 +357,7 @@ def test_projection_restart_resets_the_stress_path_asymptotes(spy):
     assert ctl.p == ctl.p_max  # the continuation still completed
     assert all(np.isfinite(h.compliance) and np.isfinite(h.constraint) for h in res.history)
     assert np.isfinite(res.rho).all() and np.isfinite(res.stress).all()
-    # feasible, or close to fully stressed at the target volume after 50 iterations
+    # feasible, or close to fully stressed at the target volume after 80 iterations
     assert res.history[-1].constraint <= opt.STRESS_FEAS_TOL or (
         float(res.stress.max()) <= 1.15 * limit and res.history[-1].constraint < 0.15
     )
