@@ -58,9 +58,11 @@ The plugin brings the MCP server and a `topology-optimization` skill that teache
 workflow. You need nothing else installed: the plugin's launcher (`plugin/bin/topop-mcp.sh`) uses
 [uv](https://docs.astral.sh/uv/) if you have it, otherwise downloads a pinned, checksum-verified uv
 into the plugin's data folder, then installs top-op from the GitHub source archive (no git) with
-its own Python and numpy/scipy (about 400 MB, once). Later starts work offline. If Claude Code gives
-up waiting on the first start, reconnect the server in `/mcp`. On Windows the plugin needs Git for
-Windows (for `sh`); otherwise register the server directly as below. The numbered viewer opens in your browser (see [The viewer](#the-viewer)).
+its own Python and numpy/scipy (about 400 MB, once). Later starts run the installed copy with no
+network; updates install in the background at most once a day. If Claude Code gives
+up waiting on the first start, reconnect the server in `/mcp`. On Windows the plugin needs `sh` on
+PATH: Git for Windows with `C:\Program Files\Git\bin` added to PATH (its default install adds only
+`Git\cmd`); otherwise register the server directly as below. The numbered viewer opens in your browser (see [The viewer](#the-viewer)).
 
 Without the plugin, register the server directly:
 

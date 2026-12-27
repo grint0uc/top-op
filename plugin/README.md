@@ -17,19 +17,20 @@ On Claude Code 2.1.275 or later this also works in one step:
 Nothing else to install: no Python, no uv, no git. The plugin starts the server with
 `bin/topop-mcp.sh`, which uses [uv](https://docs.astral.sh/uv/) if you have it and otherwise
 downloads a pinned, checksum-verified copy into the plugin's data folder. The first start then
-downloads top-op's source (from GitHub, as an archive), its own Python and the numeric packages
+installs top-op from its GitHub source archive with its own Python and the numeric packages
 (numpy, scipy, ...): about 400 MB on disk, kept in the plugin's data folder and removed with the
-plugin (with your own uv they go to uv's usual cache). Later starts are offline; the launcher
-checks GitHub for a newer top-op at most once a day and starts from the installed copy when there
-is no network.
+plugin (with your own uv, Python and the package cache go where your uv keeps them). Later starts
+run the installed copy directly, with no network. At most once a day the launcher installs the
+latest top-op in the background and switches to it at the next start, only if it runs.
 
 If Claude Code gives up waiting on the first start, reconnect the server in `/mcp` (or restart
 Claude Code): each try keeps what already finished downloading.
 
-Needs `sh`, `curl` or `wget`, and `tar`, which macOS and Linux have. On Windows the plugin needs
-Git for Windows (Git Bash) for `sh`; without it, register the server yourself as in the
-[main README](https://github.com/grint0uc/top-op#claude-code). The launcher has been run on Linux;
-CI runs it on Linux, macOS and Windows.
+Needs `sh`, `curl` or `wget`, and `tar`, which macOS and Linux have. Windows has no `sh` of its
+own: install [Git for Windows](https://git-scm.com/download/win) and put its `bin` folder
+(`C:\Program Files\Git\bin`) on your PATH, which its default install does not do (it adds only
+`Git\cmd`), then restart Claude Code. Or register the server yourself as in the
+[main README](https://github.com/grint0uc/top-op#claude-code).
 
 ## What you get
 

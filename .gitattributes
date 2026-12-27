@@ -1,0 +1,2 @@
+*.sh text eol=lf
+plugin/bin/* text eol=lf

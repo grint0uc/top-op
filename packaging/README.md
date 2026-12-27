@@ -60,9 +60,12 @@ plugin is the route.
 ```
 
 `plugin/.mcp.json` runs `sh ${CLAUDE_PLUGIN_ROOT}/bin/topop-mcp.sh`: uv from PATH, else a pinned
-uv (sha256 per target in the script) downloaded into `${CLAUDE_PLUGIN_DATA}`, then
-`uv tool run --offline --from <GitHub source archive> topop mcp` after an online refresh at most once a
-day. `python packaging/smoke_plugin.py` starts it on a fresh profile with uv hidden from PATH. The
+uv (sha256 per target in the script) downloaded into `${CLAUDE_PLUGIN_DATA}`; it
+`uv tool install`s top-op from the GitHub source archive into `envs/<epoch>.<pid>/` there, points
+`current` at it once `topop --help` runs, and execs `envs/<current>/bin/topop mcp`. A background
+refresh (at most once a day, `TOPOP_REFRESH_MINUTES`) installs a new env the same way and keeps the
+previous one. `python packaging/smoke_plugin.py` runs it on a fresh profile with uv hidden from PATH,
+including a forced refresh. The
 skill in `plugin/skills/topology-optimization/` teaches the workflow, and `userConfig.licence_key`
 fills `TOPOP_LICENSE_KEY`. `make plugin` validates both manifests (`claude plugin validate`, strict,
 with the plugin directory's checks).

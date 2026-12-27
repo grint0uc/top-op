@@ -5,8 +5,9 @@
     python packaging/smoke_plugin.py --source <url>   # TOPOP_PLUGIN_SOURCE (default: main archive)
 
 Fills ${CLAUDE_PLUGIN_ROOT}, ${CLAUDE_PLUGIN_DATA} and ${user_config.*} like Claude Code does,
-then checks the MCP handshake and tools/list twice: the first start bootstraps uv, Python and the
-packages; the second must start from the cache. Stdlib only.
+then checks the MCP handshake and tools/list three times: the first start bootstraps uv, Python and
+the packages; the second runs the installed copy; the third has its daily refresh forced, which
+must install a new copy in the background and switch to it. Stdlib only.
 """
 
 from __future__ import annotations
@@ -77,6 +78,17 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("smoke: the second start lists different tools")
         if not args.keep_uv and not any(data.glob("uv-*/uv*")):
             raise SystemExit("smoke: the launcher did not install its own uv")
+        old = (data / "current").read_text().strip()
+        time.sleep(1.1)  # env ids start with the epoch second
+        handshake(cmd, {**env, "TOPOP_REFRESH_MINUTES": "0"}, 120, "topop-plugin-smoke")
+        deadline = time.monotonic() + args.timeout
+        while (data / "refresh.lock").exists() or (data / "current").read_text().strip() == old:
+            if time.monotonic() > deadline:
+                log = (data / "last-update.log").read_text(errors="replace")[-2000:]
+                raise SystemExit(f"smoke: the background refresh did not switch\n{log}")
+            time.sleep(1)
+        handshake(cmd, env, 120, "topop-plugin-smoke")
+        print("smoke: background refresh switched to a new copy")
     return 0
 
 
