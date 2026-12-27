@@ -89,7 +89,7 @@ def refreshed(env, **extra) -> str:
     log = data(env) / "last-update.log"
     log.unlink(missing_ok=True)
     time.sleep(1.1)  # env ids start with the epoch second
-    r = launch(env, TOPOP_REFRESH_MINUTES="0", **extra)
+    r = launch(env, **{"TOPOP_REFRESH_MINUTES": "0", **extra})
     assert r.stdout == "SERVER\n"  # started at once from the installed copy
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -122,7 +122,7 @@ def test_first_start_installs_then_runs_the_installed_copy(env):
     e = data(env) / "envs" / current(env)
     assert (e / "bin" / "topop").exists()
     assert (e / "source").read_text() == env["TOPOP_PLUGIN_SOURCE"] + "\n"
-    assert (e / "etag").read_text() == '"v1"\n'
+    assert (e / "etag").read_text() == "\n"  # a first start does not wait for a HEAD request
     assert "first start" in r.stderr
 
 
@@ -151,9 +151,11 @@ def test_refresh_switches_after_it_works(env):
 
 def test_refresh_skips_an_unchanged_archive(env):
     launch(env, ETAG="v1")
+    assert "updated" in refreshed(env, ETAG="v1")  # the first start did not know the ETag
     old = current(env)
+    n = len(calls(env))
     assert "up to date" in refreshed(env, ETAG="v1")
-    assert current(env) == old and len(calls(env)) == 1
+    assert current(env) == old and len(calls(env)) == n
     assert "updated top-op" in refreshed(env, ETAG="v2")
     assert current(env) != old
 
@@ -168,22 +170,39 @@ def test_failed_or_broken_refresh_keeps_the_working_copy(env, bad):
     assert launch(env).stdout == "SERVER\n"
 
 
-def test_changed_source_installs_before_the_start(env):
+def test_changed_source_installs_in_the_background_for_the_next_start(env):
     launch(env)
     old = current(env)
-    r = launch(env, TOPOP_PLUGIN_SOURCE="https://example.invalid/top-op/v9.tar.gz")
-    assert r.stdout == "SERVER\n"
-    assert "changed top-op's source" in r.stderr
+    v9 = "https://example.invalid/top-op/v9.tar.gz"
+    log = refreshed(env, TOPOP_PLUGIN_SOURCE=v9, TOPOP_REFRESH_MINUTES="9999")
+    assert "updated top-op" in log
     assert current(env) != old
     assert "v9.tar.gz" in (data(env) / "envs" / current(env) / "source").read_text()
+    n = len(calls(env))
+    assert launch(env, TOPOP_PLUGIN_SOURCE=v9).stdout == "SERVER\n"
+    assert len(calls(env)) == n  # nothing left to do
 
 
-def test_changed_source_offline_starts_the_installed_copy(env):
+def test_same_etag_but_new_source_still_installs(env):
+    launch(env, ETAG="v1")
+    old = current(env)
+    v9 = "https://example.invalid/top-op/v9.tar.gz"
+    assert "updated" in refreshed(env, ETAG="v1", TOPOP_PLUGIN_SOURCE=v9)
+    assert current(env) != old
+
+
+def test_changed_source_offline_keeps_the_installed_copy(env):
     launch(env)
     old = current(env)
-    r = launch(env, TOPOP_PLUGIN_SOURCE="https://example.invalid/v9.tar.gz", FAIL="1")
-    assert r.stdout == "SERVER\n"
+    assert "update failed" in refreshed(env, TOPOP_PLUGIN_SOURCE="https://x.invalid/v9", FAIL="1")
     assert current(env) == old
+
+
+def test_users_uv_settings_cannot_block_the_python_download(env):
+    r = lib(env, "export UV_PYTHON=3.11 UV_PYTHON_DOWNLOADS=never UV_OFFLINE=1; use_uv; "
+            'echo "${UV_PYTHON:-}|$UV_PYTHON_DOWNLOADS|${UV_OFFLINE:-}"')  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "|automatic|"
 
 
 def test_broken_install_is_repaired(env):

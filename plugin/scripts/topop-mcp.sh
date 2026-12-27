@@ -6,7 +6,8 @@
 # - every start runs that installed copy directly: no uv, no network;
 # - at most once a day a background refresh installs the latest source (if its ETag changed) into
 #   a new folder and switches only once it runs, so a failed update never breaks the next start;
-# - a changed source (plugin update pinning a new tag) is installed before the start.
+# - a changed source (plugin update pinning a new tag) is installed the same way, right away,
+#   in the background; the start after that runs it.
 # stdout is the MCP channel: every message from this script goes to stderr.
 set -eu
 
@@ -138,6 +139,8 @@ uv_download_running() {
 use_uv() {
   export UV_PYTHON_INSTALL_DIR="$data/python"
   export UV_PYTHON_PREFERENCE=only-managed
+  export UV_PYTHON_DOWNLOADS=automatic # env beats a uv.toml that turned downloads off
+  unset UV_PYTHON UV_NO_MANAGED_PYTHON UV_OFFLINE
   if [ -n "${TOPOP_UV:-}" ]; then UV=$TOPOP_UV; return; fi
   if command -v uv >/dev/null 2>&1; then UV=$(command -v uv); return; fi
   export UV_CACHE_DIR="${UV_CACHE_DIR:-$data/cache}"
@@ -171,9 +174,10 @@ remote_etag() {
     tr -d '\r' | awk 'tolower($1) == "etag:" { e = $2 } END { print e }'
 }
 
-# installs top-op into a new env folder; switches `current` to it once `topop --help` runs there
+# installs top-op into a new env folder; switches `current` to it once `topop --help` runs there.
+# $1: the archive's ETag as seen just before (empty: unknown, the next refresh installs again)
 install_env() {
-  ie_tag=$(remote_etag)
+  ie_tag=${1:-}
   ie_id="$(now).$$"
   ie_dir="$data/envs/$ie_id"
   if UV_TOOL_DIR="$ie_dir/tools" UV_TOOL_BIN_DIR="$ie_dir/bin" \
@@ -215,11 +219,12 @@ refresh() { # background, one at a time
   now >"$lock/started"
   tag=$(remote_etag)
   cur=$(current_id || true)
-  if [ -n "$tag" ] && [ "$tag" = "$(cat "$data/envs/$cur/etag" 2>/dev/null)" ]; then
+  if [ -n "$tag" ] && [ "$tag" = "$(cat "$data/envs/$cur/etag" 2>/dev/null)" ] &&
+    [ "$SRC" = "$(cat "$data/envs/$cur/source" 2>/dev/null)" ]; then
     say "top-op is up to date"
   else
     use_uv
-    if install_env; then say "updated top-op; the next start uses it"
+    if install_env "$tag"; then say "updated top-op; the next start uses it"
     else say "update failed; keeping the installed copy"; fi
   fi
   prune_envs
@@ -231,11 +236,12 @@ refresh() { # background, one at a time
 mkdir -p "$data/envs"
 
 if bin=$(env_bin "$(current_id)"); then
+  moved=""
   if [ "$(cat "$data/envs/$(current_id)/source" 2>/dev/null)" != "$SRC" ]; then
-    say "the plugin changed top-op's source; installing it"
-    use_uv
-    if install_env; then bin=$(env_bin "$(current_id)"); else say "could not install it; starting the copy already installed"; fi
-  elif stale "$data/last-attempt" "$REFRESH_MINUTES"; then
+    moved=1
+    say "the plugin changed top-op's source; installing it in the background for the next start"
+  fi
+  if [ -n "$moved" ] || stale "$data/last-attempt" "$REFRESH_MINUTES"; then
     now >"$data/last-attempt" || true
     (refresh) </dev/null >/dev/null 2>"$data/last-update.log" &
   fi
@@ -250,8 +256,9 @@ if install_env; then
   bin=$(env_bin "$(current_id)") || die "top-op installed but did not start"
   exec "$bin" mcp
 fi
+# helps when the current env folder is damaged (not when the shared python/ folder is gone)
 if bin=$(env_bin "$(cat "$data/previous" 2>/dev/null)"); then
   say "could not install top-op; starting the previous copy"
   exec "$bin" mcp
 fi
-die "could not install top-op; check the network and restart (the next try keeps what finished downloading)"
+die "could not install top-op (network down, or uv could not get Python 3.12+; see above); restart to try again, the next try keeps what finished downloading"

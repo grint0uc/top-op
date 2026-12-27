@@ -17,8 +17,8 @@ On Claude Code 2.1.275 or later this also works in one step:
 Nothing else to install: no Python, no uv, no git. The plugin starts the server with
 `scripts/topop-mcp.sh`, which uses [uv](https://docs.astral.sh/uv/) if you have it and otherwise
 downloads a pinned, checksum-verified copy into the plugin's data folder. The first start then
-installs top-op from its GitHub source archive with a Python of its own and the numeric packages
-(numpy, scipy, ...): about 600 MB on disk, kept in the plugin's data folder and removed with the
+installs top-op from its GitHub source archive with a Python of its own (whatever your uv settings
+say) and the numeric packages (numpy, scipy, ...): about 600 MB on disk, kept in the plugin's data folder and removed with the
 plugin (with your own uv, its package cache stays where your uv keeps it). Later starts run the
 installed copy directly, with no network. At most once a day the launcher checks GitHub in the
 background; when top-op changed, it installs the new version next to the old one (about 40 MB

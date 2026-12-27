@@ -66,7 +66,7 @@ into `envs/<epoch>.<pid>/` there, points `current` at it once `topop --help` run
 `envs/<current>/bin/topop mcp`. A background refresh (at most once a day, `TOPOP_REFRESH_MINUTES`)
 installs a new env the same way when the archive's ETag changed and keeps the previous one; other
 envs are deleted two days after they were retired. A changed `SRC` (a plugin update pinning a new
-tag) is installed in the foreground before the start. `python packaging/smoke_plugin.py` runs it on a fresh profile with uv hidden from PATH,
+tag) starts that refresh at once; the start after it runs the new tag. `python packaging/smoke_plugin.py` runs it on a fresh profile with uv hidden from PATH,
 including a forced refresh. The
 skill in `plugin/skills/topology-optimization/` teaches the workflow, and `userConfig.licence_key`
 fills `TOPOP_LICENSE_KEY`. `make plugin` validates both manifests (`claude plugin validate`, strict,
