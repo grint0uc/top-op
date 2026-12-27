@@ -59,7 +59,10 @@ plugin is the route.
 /plugin install top-op@top-op
 ```
 
-`plugin/.mcp.json` runs `uvx --from git+https://github.com/grint0uc/top-op@main topop mcp`, the
+`plugin/.mcp.json` runs `sh ${CLAUDE_PLUGIN_ROOT}/bin/topop-mcp.sh`: uv from PATH, else a pinned
+uv (sha256 per target in the script) downloaded into `${CLAUDE_PLUGIN_DATA}`, then
+`uv tool run --offline --from <GitHub source archive> topop mcp` after an online refresh at most once a
+day. `python packaging/smoke_plugin.py` starts it on a fresh profile with uv hidden from PATH. The
 skill in `plugin/skills/topology-optimization/` teaches the workflow, and `userConfig.licence_key`
 fills `TOPOP_LICENSE_KEY`. `make plugin` validates both manifests (`claude plugin validate`, strict,
 with the plugin directory's checks).
@@ -71,6 +74,8 @@ In the release commit, together with `__version__`/`RELEASE_DATE`/CHANGELOG:
 1. set `version` in `plugin/.claude-plugin/plugin.json` to the semver of the package version
    (`build_mcpb.py` fails otherwise; the plugin's version is what makes Claude Code offer users the
    update);
-2. pin `plugin/.mcp.json` to the tag (`...top-op@v0.4.0`) so plugin users run the released code;
+2. pin `SRC` in `plugin/bin/topop-mcp.sh` to the tag's archive
+   (`https://github.com/grint0uc/top-op/archive/refs/tags/v0.4.0.tar.gz`) so plugin users run the
+   released code;
    `release.yml` warns when it does not. The tag does not exist until you push it, so push the tag
    right after the commit reaches `main`; plugin installs in between fail to start the server.

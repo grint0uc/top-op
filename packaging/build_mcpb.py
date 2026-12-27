@@ -104,6 +104,60 @@ def _launch_command(bundle: Path, data_dir: Path) -> tuple[list[str], dict[str, 
     return cmd, env
 
 
+def handshake(cmd: list[str], env: dict[str, str], timeout: float, client: str) -> list[str]:
+    """Start an MCP stdio server; initialize + tools/list. Returns the tool names."""
+    print("smoke:", " ".join(cmd))
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True, bufsize=1
+    )
+    assert proc.stdin and proc.stdout
+
+    def send(msg: dict) -> None:
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+
+    def reply(msg_id: int) -> dict:
+        # the first start installs dependencies, so allow a long wait for the first answer
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                raise SystemExit(f"smoke: server exited (code {proc.poll()})")
+            msg = json.loads(line)
+            if msg.get("id") == msg_id:
+                if "error" in msg:
+                    raise SystemExit(f"smoke: {msg['error']}")
+                return msg["result"]
+        raise SystemExit("smoke: timed out")
+
+    try:
+        send({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": client, "version": "0"},
+            },
+        })  # fmt: skip
+        init = reply(1)
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        tools = [t["name"] for t in reply(2)["tools"]]
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    info = init.get("serverInfo", {})
+    print(f"smoke: {info.get('name')} {info.get('version')}, {len(tools)} tools, "
+          f"{time.perf_counter() - t0:.1f} s")  # fmt: skip
+    if not tools:
+        raise SystemExit("smoke: the server lists no tools")
+    return tools
+
+
 def smoke(mcpb: Path, timeout: float) -> None:
     """Start the packed server as the manifest says; initialize + tools/list over stdio."""
     with tempfile.TemporaryDirectory(prefix="topop-mcpb-") as tmp:
@@ -111,55 +165,7 @@ def smoke(mcpb: Path, timeout: float) -> None:
         with zipfile.ZipFile(mcpb) as z:
             z.extractall(bundle)
         cmd, env = _launch_command(bundle, Path(tmp) / "data")
-        print("smoke:", " ".join(cmd))
-        t0 = time.perf_counter()
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True, bufsize=1
-        )
-        assert proc.stdin and proc.stdout
-
-        def send(msg: dict) -> None:
-            proc.stdin.write(json.dumps(msg) + "\n")
-            proc.stdin.flush()
-
-        def reply(msg_id: int) -> dict:
-            # the first start installs dependencies, so allow a long wait for the first answer
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                line = proc.stdout.readline()
-                if not line:
-                    raise SystemExit(f"smoke: server exited (code {proc.poll()})")
-                msg = json.loads(line)
-                if msg.get("id") == msg_id:
-                    if "error" in msg:
-                        raise SystemExit(f"smoke: {msg['error']}")
-                    return msg["result"]
-            raise SystemExit("smoke: timed out")
-
-        try:
-            send({
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "topop-mcpb-smoke", "version": "0"},
-                },
-            })  # fmt: skip
-            init = reply(1)
-            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-            tools = [t["name"] for t in reply(2)["tools"]]
-        finally:
-            proc.stdin.close()
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        info = init.get("serverInfo", {})
-        print(f"smoke: {info.get('name')} {info.get('version')}, {len(tools)} tools, "
-              f"{time.perf_counter() - t0:.1f} s")  # fmt: skip
-        if not tools:
-            raise SystemExit("smoke: the server lists no tools")
+        handshake(cmd, env, timeout, "topop-mcpb-smoke")
 
 
 def main(argv: list[str] | None = None) -> int:

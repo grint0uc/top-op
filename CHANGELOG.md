@@ -7,6 +7,10 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
+- Claude Code plugin needs no uv or git: `plugin/bin/topop-mcp.sh` uses uv from PATH or downloads a
+  pinned, sha256-checked uv into the plugin's data folder, installs top-op from the GitHub source
+  archive, refreshes at most once a day and starts offline from the cache. `packaging/smoke_plugin.py`
+  and the `plugin launcher` CI job start it on a fresh profile without uv (Linux, macOS, Windows).
 - Customer-trial fixes:
   - Loads: `add_load` takes `moment`, a remote `point` (force and moment act there and are carried
     exactly by the selection through an RBE3-like spider: a lever, pole or tyre patch is one load)

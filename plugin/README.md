@@ -14,11 +14,22 @@
 On Claude Code 2.1.275 or later this also works in one step:
 `/plugin install top-op --marketplace grint0uc/top-op`.
 
-The plugin starts the MCP server with
-`uvx --from git+https://github.com/grint0uc/top-op@main topop mcp`, so it needs
-[uv](https://docs.astral.sh/uv/) and git on your PATH. The first start downloads Python and the
-numeric packages (numpy, scipy, ...); if Claude Code gives up waiting, run that command once in a
-terminal (`uvx --from git+https://github.com/grint0uc/top-op@main topop --help`) and restart.
+Nothing else to install: no Python, no uv, no git. The plugin starts the server with
+`bin/topop-mcp.sh`, which uses [uv](https://docs.astral.sh/uv/) if you have it and otherwise
+downloads a pinned, checksum-verified copy into the plugin's data folder. The first start then
+downloads top-op's source (from GitHub, as an archive), its own Python and the numeric packages
+(numpy, scipy, ...): about 400 MB on disk, kept in the plugin's data folder and removed with the
+plugin (with your own uv they go to uv's usual cache). Later starts are offline; the launcher
+checks GitHub for a newer top-op at most once a day and starts from the installed copy when there
+is no network.
+
+If Claude Code gives up waiting on the first start, reconnect the server in `/mcp` (or restart
+Claude Code): each try keeps what already finished downloading.
+
+Needs `sh`, `curl` or `wget`, and `tar`, which macOS and Linux have. On Windows the plugin needs
+Git for Windows (Git Bash) for `sh`; without it, register the server yourself as in the
+[main README](https://github.com/grint0uc/top-op#claude-code). The launcher has been run on Linux;
+CI runs it on Linux, macOS and Windows.
 
 ## What you get
 
