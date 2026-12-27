@@ -15,13 +15,14 @@ On Claude Code 2.1.275 or later this also works in one step:
 `/plugin install top-op --marketplace grint0uc/top-op`.
 
 Nothing else to install: no Python, no uv, no git. The plugin starts the server with
-`bin/topop-mcp.sh`, which uses [uv](https://docs.astral.sh/uv/) if you have it and otherwise
+`scripts/topop-mcp.sh`, which uses [uv](https://docs.astral.sh/uv/) if you have it and otherwise
 downloads a pinned, checksum-verified copy into the plugin's data folder. The first start then
-installs top-op from its GitHub source archive with its own Python and the numeric packages
-(numpy, scipy, ...): about 400 MB on disk, kept in the plugin's data folder and removed with the
-plugin (with your own uv, Python and the package cache go where your uv keeps them). Later starts
-run the installed copy directly, with no network. At most once a day the launcher installs the
-latest top-op in the background and switches to it at the next start, only if it runs.
+installs top-op from its GitHub source archive with a Python of its own and the numeric packages
+(numpy, scipy, ...): about 600 MB on disk, kept in the plugin's data folder and removed with the
+plugin (with your own uv, its package cache stays where your uv keeps it). Later starts run the
+installed copy directly, with no network. At most once a day the launcher checks GitHub in the
+background; when top-op changed, it installs the new version next to the old one (about 40 MB
+more until the old copy is deleted) and switches at the next start, only if the new one runs.
 
 If Claude Code gives up waiting on the first start, reconnect the server in `/mcp` (or restart
 Claude Code): each try keeps what already finished downloading.

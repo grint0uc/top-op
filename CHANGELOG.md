@@ -7,7 +7,7 @@ and API format). The release workflow uses the section of the tagged version as 
 
 ## [Unreleased]
 
-- Claude Code plugin needs no uv or git: `plugin/bin/topop-mcp.sh` uses uv from PATH or downloads a
+- Claude Code plugin needs no uv or git: `plugin/scripts/topop-mcp.sh` uses uv from PATH or downloads a
   pinned, sha256-checked uv into the plugin's data folder and installs top-op from the GitHub source
   archive into a versioned folder there. Starts run that copy (no uv, no network); a background
   refresh at most once a day switches to a new copy only once it runs. `packaging/smoke_plugin.py`

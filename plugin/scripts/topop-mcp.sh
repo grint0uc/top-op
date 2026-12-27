@@ -1,11 +1,12 @@
 #!/bin/sh
 # top-op MCP server launcher for the Claude Code plugin. Needs only sh, curl or wget, and tar.
 # - first start: uv from PATH, else a pinned, sha256-checked uv downloaded into the plugin data
-#   folder; then `uv tool install` of top-op from the GitHub source archive (no git) into a
-#   versioned folder there;
+#   folder; then `uv tool install` of top-op from the GitHub source archive (no git), with a
+#   Python of its own, into a versioned folder there;
 # - every start runs that installed copy directly: no uv, no network;
-# - at most once a day a background refresh installs the latest source into a new folder and
-#   switches to it only once it runs, so a failed or cut-off update never breaks the next start.
+# - at most once a day a background refresh installs the latest source (if its ETag changed) into
+#   a new folder and switches only once it runs, so a failed update never breaks the next start;
+# - a changed source (plugin update pinning a new tag) is installed before the start.
 # stdout is the MCP channel: every message from this script goes to stderr.
 set -eu
 
@@ -97,7 +98,12 @@ install_uv() { # run in a subshell; writes nothing to stdout
   tmp="$data/.uv-$UV_VERSION.$$"
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 1' INT TERM HUP
-  rm -rf "$data"/.uv-*.* # leftovers of downloads that were cut off
+  for old in "$data"/.uv-*.*; do # leftovers of cut-off downloads, not those still running
+    [ -d "$old" ] || continue
+    pid=${old##*.}
+    case "$pid" in "" | *[!0-9]*) continue ;; esac
+    kill -0 "$pid" 2>/dev/null || rm -rf "$old"
+  done
   mkdir -p "$tmp/x" "$tmp/bin"
   say "first start: downloading uv $UV_VERSION ($target)"
   fetch "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$target.$ext" "$tmp/uv.$ext"
@@ -119,57 +125,82 @@ own_uv() {
   return 1
 }
 
-# sets UV; with our own uv, Python and uv's cache also live in the plugin's folder (removed with it)
-use_uv() {
-  if [ -n "${TOPOP_UV:-}" ]; then UV=$TOPOP_UV; return; fi
-  if command -v uv >/dev/null 2>&1; then UV=$(command -v uv); return; fi
-  UV=$(own_uv) || { (install_uv) >&2; UV=$(own_uv) || die "could not install uv"; }
-  export UV_CACHE_DIR="${UV_CACHE_DIR:-$data/cache}"
-  export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$data/python}"
-  export UV_PYTHON_PREFERENCE="${UV_PYTHON_PREFERENCE:-only-managed}"
+# another session's uv download still running?
+uv_download_running() {
+  for d in "$data"/.uv-*.*; do
+    [ -d "$d" ] && kill -0 "${d##*.}" 2>/dev/null && return 0
+  done
+  return 1
 }
 
-env_bin() { # env id -> its topop executable
-  for b in "$data/envs/$1/bin/topop" "$data/envs/$1/bin/topop.exe"; do
+# sets UV. top-op always gets a Python of its own in the plugin's folder (removed with it), so
+# nothing the user does to their Pythons breaks it; with our own uv, uv's cache lives there too.
+use_uv() {
+  export UV_PYTHON_INSTALL_DIR="$data/python"
+  export UV_PYTHON_PREFERENCE=only-managed
+  if [ -n "${TOPOP_UV:-}" ]; then UV=$TOPOP_UV; return; fi
+  if command -v uv >/dev/null 2>&1; then UV=$(command -v uv); return; fi
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-$data/cache}"
+  if UV=$(own_uv); then return; fi
+  (install_uv) >&2 || true
+  waited=0
+  until UV=$(own_uv); do # a session started at the same moment may be fetching it
+    uv_download_running && [ "$waited" -lt 300 ] || die "could not install uv"
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+# env id -> its topop executable, if the env and its Python are still there
+env_bin() {
+  [ -n "$1" ] || return 1
+  e="$data/envs/$1"
+  [ -e "$e/tools/topop/bin/python" ] || [ -e "$e/tools/topop/Scripts/python.exe" ] || return 1
+  for b in "$e/bin/topop" "$e/bin/topop.exe"; do
     if [ -x "$b" ]; then echo "$b"; return 0; fi
   done
   return 1
 }
 
-current_bin() {
-  id=$(cat "$data/current" 2>/dev/null) || return 1
-  env_bin "$id"
+current_id() { cat "$data/current" 2>/dev/null; }
+
+# the archive's ETag (empty if unknown), so an unchanged source is not installed again
+remote_etag() {
+  command -v curl >/dev/null 2>&1 || return 0
+  curl -sfIL --connect-timeout 20 --max-time 60 "$SRC" 2>/dev/null |
+    tr -d '\r' | awk 'tolower($1) == "etag:" { e = $2 } END { print e }'
 }
 
 # installs top-op into a new env folder; switches `current` to it once `topop --help` runs there
 install_env() {
-  id="$(now).$$"
-  dir="$data/envs/$id"
-  if UV_TOOL_DIR="$dir/tools" UV_TOOL_BIN_DIR="$dir/bin" \
+  ie_tag=$(remote_etag)
+  ie_id="$(now).$$"
+  ie_dir="$data/envs/$ie_id"
+  if UV_TOOL_DIR="$ie_dir/tools" UV_TOOL_BIN_DIR="$ie_dir/bin" \
     "$UV" tool install --force --refresh-package topop --from "$SRC" topop >&2 &&
-    b=$(env_bin "$id") && "$b" --help >/dev/null 2>&1; then
-    prev=$(cat "$data/current" 2>/dev/null || true)
-    printf '%s\n' "$id" >"$data/current.$$"
-    mv -f "$data/current.$$" "$data/current"
-    [ -z "$prev" ] || printf '%s\n' "$prev" >"$data/previous"
-    return 0
+    ie_bin=$(env_bin "$ie_id") && "$ie_bin" --help >/dev/null 2>&1 &&
+    printf '%s\n' "$SRC" >"$ie_dir/source" && printf '%s\n' "$ie_tag" >"$ie_dir/etag"; then
+    ie_prev=$(current_id || true)
+    if printf '%s\n' "$ie_id" >"$data/current.$$" && mv -f "$data/current.$$" "$data/current"; then
+      [ -z "$ie_prev" ] || printf '%s\n' "$ie_prev" >"$data/previous" || true
+      return 0
+    fi
+    rm -f "$data/current.$$"
   fi
-  rm -rf "$dir"
+  rm -rf "$ie_dir"
   return 1
 }
 
-# drops envs that are neither current nor previous and older than two days (a server started
-# from one may still be running)
+# envs that are neither current nor previous get a `retired` stamp; they are deleted two days
+# after it (a server started from one may still be running)
 prune_envs() {
-  keep1=$(cat "$data/current" 2>/dev/null || true)
+  keep1=$(current_id || true)
   keep2=$(cat "$data/previous" 2>/dev/null || true)
-  limit=$(($(now) - 2 * 86400))
   for d in "$data"/envs/*; do
     [ -d "$d" ] || continue
-    id=${d##*/}
-    if [ "$id" = "$keep1" ] || [ "$id" = "$keep2" ]; then continue; fi
-    case "${id%%.*}" in "" | *[!0-9]*) continue ;; esac
-    if [ "${id%%.*}" -lt "$limit" ]; then rm -rf "$d" 2>/dev/null || true; fi
+    if [ "${d##*/}" = "$keep1" ] || [ "${d##*/}" = "$keep2" ]; then rm -f "$d/retired"; continue; fi
+    if [ ! -f "$d/retired" ]; then now >"$d/retired" || true
+    elif stale "$d/retired" 2880; then rm -rf "$d" 2>/dev/null || true; fi
   done
 }
 
@@ -182,26 +213,45 @@ refresh() { # background, one at a time
   fi
   trap 'rm -rf "$lock"' EXIT
   now >"$lock/started"
-  use_uv
-  if install_env; then say "updated top-op; the next start uses it"; fi
+  tag=$(remote_etag)
+  cur=$(current_id || true)
+  if [ -n "$tag" ] && [ "$tag" = "$(cat "$data/envs/$cur/etag" 2>/dev/null)" ]; then
+    say "top-op is up to date"
+  else
+    use_uv
+    if install_env; then say "updated top-op; the next start uses it"
+    else say "update failed; keeping the installed copy"; fi
+  fi
   prune_envs
+  say "refresh done"
 }
 
 [ -z "${TOPOP_LAUNCHER_LIB:-}" ] || return 0 # tests source the functions above
 
 mkdir -p "$data/envs"
 
-if bin=$(current_bin); then
-  if stale "$data/last-attempt" "$REFRESH_MINUTES"; then
-    now >"$data/last-attempt"
+if bin=$(env_bin "$(current_id)"); then
+  if [ "$(cat "$data/envs/$(current_id)/source" 2>/dev/null)" != "$SRC" ]; then
+    say "the plugin changed top-op's source; installing it"
+    use_uv
+    if install_env; then bin=$(env_bin "$(current_id)"); else say "could not install it; starting the copy already installed"; fi
+  elif stale "$data/last-attempt" "$REFRESH_MINUTES"; then
+    now >"$data/last-attempt" || true
     (refresh) </dev/null >/dev/null 2>"$data/last-update.log" &
   fi
   exec "$bin" mcp
 fi
 
-say "first start: installing top-op with its own Python and numpy/scipy (a few minutes, once)"
+if [ -f "$data/current" ]; then say "the installed copy is broken; installing top-op again"
+else say "first start: installing top-op with its own Python and numpy/scipy (a few minutes, once)"; fi
 use_uv
-install_env || die "could not install top-op; check the network and restart (the next try keeps what finished downloading)"
-now >"$data/last-attempt"
-bin=$(current_bin) || die "top-op installed but did not start"
-exec "$bin" mcp
+if install_env; then
+  now >"$data/last-attempt" || true
+  bin=$(env_bin "$(current_id)") || die "top-op installed but did not start"
+  exec "$bin" mcp
+fi
+if bin=$(env_bin "$(cat "$data/previous" 2>/dev/null)"); then
+  say "could not install top-op; starting the previous copy"
+  exec "$bin" mcp
+fi
+die "could not install top-op; check the network and restart (the next try keeps what finished downloading)"

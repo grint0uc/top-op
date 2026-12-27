@@ -58,8 +58,11 @@ jobs:
           npx -y "$CLAUDE_CLI" plugin validate plugin --strict --profile directory
           npx -y "$CLAUDE_CLI" plugin validate . --strict
 
+  # network-heavy; not run for a release (workflow_call passes `ref`), so it cannot hold back the
+  # .mcpb upload. PRs and manual runs cover it.
   plugin-launcher:
     name: plugin launcher (${{ matrix.os }})
+    if: ${{ !inputs.ref }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -68,8 +71,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
 
       # no setup-uv: the launcher must bootstrap its own uv; the smoke also hides any uv on PATH
       - uses: actions/setup-python@v5
@@ -80,7 +81,7 @@ jobs:
       - name: Start the plugin's server on a fresh profile without uv
         shell: bash
         run: |
-          sha="${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}"
+          sha="${{ github.event.pull_request.head.sha || github.sha }}"
           python packaging/smoke_plugin.py --source "https://github.com/${{ github.repository }}/archive/${sha}.tar.gz"
 
   mcpb:

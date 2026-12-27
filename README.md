@@ -55,10 +55,10 @@ On Claude Code 2.1.275 or later, this works in one step:
 `/plugin install top-op --marketplace grint0uc/top-op`.
 
 The plugin brings the MCP server and a `topology-optimization` skill that teaches Claude the
-workflow. You need nothing else installed: the plugin's launcher (`plugin/bin/topop-mcp.sh`) uses
+workflow. You need nothing else installed: the plugin's launcher (`plugin/scripts/topop-mcp.sh`) uses
 [uv](https://docs.astral.sh/uv/) if you have it, otherwise downloads a pinned, checksum-verified uv
 into the plugin's data folder, then installs top-op from the GitHub source archive (no git) with
-its own Python and numpy/scipy (about 400 MB, once). Later starts run the installed copy with no
+its own Python and numpy/scipy (about 600 MB, once). Later starts run the installed copy with no
 network; updates install in the background at most once a day. If Claude Code gives
 up waiting on the first start, reconnect the server in `/mcp`. On Windows the plugin needs `sh` on
 PATH: Git for Windows with `C:\Program Files\Git\bin` added to PATH (its default install adds only

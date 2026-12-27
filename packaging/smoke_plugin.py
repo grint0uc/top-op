@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.keep_uv and not any(data.glob("uv-*/uv*")):
             raise SystemExit("smoke: the launcher did not install its own uv")
         old = (data / "current").read_text().strip()
+        (data / "envs" / old / "etag").unlink()  # else an unchanged archive is not reinstalled
         time.sleep(1.1)  # env ids start with the epoch second
         handshake(cmd, {**env, "TOPOP_REFRESH_MINUTES": "0"}, 120, "topop-plugin-smoke")
         deadline = time.monotonic() + args.timeout

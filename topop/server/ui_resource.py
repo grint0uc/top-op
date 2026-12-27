@@ -43,9 +43,6 @@ def viewer_html(path: Path | None = None) -> str:
         return PLACEHOLDER.format(detail=detail)
 
 
-PLUGIN_SOURCE = "git+https://github.com/grint0uc/top-op"
-
-
 def serve_port() -> int:
     try:
         return int(os.environ.get("TOPOP_PORT") or DEFAULT_PORT)
@@ -79,9 +76,9 @@ def standalone_hint(project_id: str, run_id: str | None = None) -> dict[str, Any
         "standalone_url": url,
         "serve_running": False,
         "how": (
-            f"run `topop serve --port {serve_port()}` (or `uvx --from {PLUGIN_SOURCE} topop serve"
-            f" --port {serve_port()}` if top-op came from the Claude plugin or extension), then"
-            " open the URL"
+            f"run `topop serve --port {serve_port()}` and open the URL; with the Claude plugin or"
+            f" extension, port {serve_port()} is most likely taken by another program: set"
+            " TOPOP_PORT to a free port and restart Claude"
         ),
     }
 

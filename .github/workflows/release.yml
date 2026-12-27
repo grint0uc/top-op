@@ -68,8 +68,8 @@ jobs:
       # should pin its own tag there (and in plugin.json's version, which extension.yml checks)
       - name: The Claude Code plugin pins this tag
         run: |
-          if ! grep -qF "github.com/grint0uc/top-op/archive/refs/tags/${TAG}.tar.gz" plugin/bin/topop-mcp.sh; then
-            echo "::warning::plugin/bin/topop-mcp.sh does not install archive/refs/tags/${TAG}.tar.gz; plugin users get whatever ref it names"
+          if ! grep -qF "github.com/grint0uc/top-op/archive/refs/tags/${TAG}.tar.gz" plugin/scripts/topop-mcp.sh; then
+            echo "::warning::plugin/scripts/topop-mcp.sh does not install archive/refs/tags/${TAG}.tar.gz; plugin users get whatever ref it names"
           fi
 
       - name: Build sdist and wheel

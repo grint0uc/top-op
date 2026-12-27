@@ -59,12 +59,14 @@ plugin is the route.
 /plugin install top-op@top-op
 ```
 
-`plugin/.mcp.json` runs `sh ${CLAUDE_PLUGIN_ROOT}/bin/topop-mcp.sh`: uv from PATH, else a pinned
+`plugin/.mcp.json` runs `sh ${CLAUDE_PLUGIN_ROOT}/scripts/topop-mcp.sh`: uv from PATH, else a pinned
 uv (sha256 per target in the script) downloaded into `${CLAUDE_PLUGIN_DATA}`; it
-`uv tool install`s top-op from the GitHub source archive into `envs/<epoch>.<pid>/` there, points
-`current` at it once `topop --help` runs, and execs `envs/<current>/bin/topop mcp`. A background
-refresh (at most once a day, `TOPOP_REFRESH_MINUTES`) installs a new env the same way and keeps the
-previous one. `python packaging/smoke_plugin.py` runs it on a fresh profile with uv hidden from PATH,
+`uv tool install`s top-op (with a uv-managed Python in `python/`) from the GitHub source archive
+into `envs/<epoch>.<pid>/` there, points `current` at it once `topop --help` runs, and execs
+`envs/<current>/bin/topop mcp`. A background refresh (at most once a day, `TOPOP_REFRESH_MINUTES`)
+installs a new env the same way when the archive's ETag changed and keeps the previous one; other
+envs are deleted two days after they were retired. A changed `SRC` (a plugin update pinning a new
+tag) is installed in the foreground before the start. `python packaging/smoke_plugin.py` runs it on a fresh profile with uv hidden from PATH,
 including a forced refresh. The
 skill in `plugin/skills/topology-optimization/` teaches the workflow, and `userConfig.licence_key`
 fills `TOPOP_LICENSE_KEY`. `make plugin` validates both manifests (`claude plugin validate`, strict,
@@ -77,7 +79,7 @@ In the release commit, together with `__version__`/`RELEASE_DATE`/CHANGELOG:
 1. set `version` in `plugin/.claude-plugin/plugin.json` to the semver of the package version
    (`build_mcpb.py` fails otherwise; the plugin's version is what makes Claude Code offer users the
    update);
-2. pin `SRC` in `plugin/bin/topop-mcp.sh` to the tag's archive
+2. pin `SRC` in `plugin/scripts/topop-mcp.sh` to the tag's archive
    (`https://github.com/grint0uc/top-op/archive/refs/tags/v0.4.0.tar.gz`) so plugin users run the
    released code;
    `release.yml` warns when it does not. The tag does not exist until you push it, so push the tag
