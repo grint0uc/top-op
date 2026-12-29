@@ -1101,7 +1101,8 @@ def create_server(session: Session | None = None) -> MCPServer:
             ent.write_selection(session.store, pid, select, run_id, source="ai")
         model = session.entities(pid, run_id)
         sel = ent.selection_details(session.store, pid, model)
-        hint = standalone_hint(pid, model.live_run_id or model.run_id)
+        browser = open_standalone(pid, model.live_run_id or model.run_id)
+        hint = standalone_hint(pid, model.live_run_id or model.run_id)  # the port browser uses
         project = session.get_project(pid)
         head = f"project {pid} ({project.name})"
         if model.run_id:
@@ -1116,7 +1117,6 @@ def create_server(session: Session | None = None) -> MCPServer:
         )  # fmt: skip
         if sel["stale"]:
             lines.append(f"selection labels that no longer exist: {', '.join(sel['stale'])}")
-        browser = open_standalone(pid, model.live_run_id or model.run_id)
         _log(f"viewer {browser}")
         if browser["opened"]:
             lines.append(f"viewer opened in the user's browser: {browser['url']}")

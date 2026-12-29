@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +30,7 @@ from topop.server import (
 from topop.server.jobs import RunManager
 from topop.server.schemas import Selection, WsMessage
 from topop.server.store import Store
+from topop.server.ui_resource import APP_NAME, data_dir_id
 
 STATIC_DIR = Path(__file__).parent / "static"
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]")
@@ -172,6 +173,9 @@ app.add_middleware(LocalHostMiddleware, allowed_hosts=allowed_hosts())
 class Health(BaseModel):
     status: str
     version: str
+    app: str = APP_NAME
+    # fingerprint of the data dir: show_model reuses a running server only when it matches
+    data_dir_id: str = ""
 
 
 app.include_router(routes_meshes.router)
@@ -184,8 +188,10 @@ app.include_router(routes_entities.router)
 
 
 @app.get("/api/health", response_model=Health, tags=["meta"])
-async def health() -> Health:
-    return Health(status="ok", version=__version__)
+async def health(request: Request) -> Health:
+    store = getattr(request.app.state, "store", None)
+    dir_id = data_dir_id(store.root if store is not None else None)
+    return Health(status="ok", version=__version__, app=APP_NAME, data_dir_id=dir_id)
 
 
 if STATIC_DIR.is_dir():

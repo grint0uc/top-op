@@ -327,3 +327,110 @@ def test_open_standalone_serves_in_process_and_opens_once(monkeypatch):
     assert ui_resource.serve_running(unused_port)  # the in-process server answers /api/health
     assert ui_resource.open_standalone("p1")["opened"] is False  # once per project
     assert urls == [first["url"]]
+
+
+@pytest.fixture
+def foreign_server():
+    """Start an HTTP server on a free port answering GET /api/health with `body`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    servers = []
+
+    def start(body: dict) -> int:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - http.server API
+                data = json.dumps(body).encode()
+                self.send_response(200 if self.path == "/api/health" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        return srv.server_address[1]
+
+    yield start
+    for srv in servers:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.fixture
+def real_viewer(monkeypatch):
+    """The real open_standalone machinery with no server of this process running yet."""
+    monkeypatch.setattr(ui_resource, "serve_running", REAL_SERVE_RUNNING)
+    monkeypatch.setattr(ui_resource, "_server_thread", None)
+    monkeypatch.setattr(ui_resource, "_bound_port", None)
+    monkeypatch.setenv("TOPOP_NO_BROWSER", "1")
+
+
+def test_health_identifies_app_version_and_data_dir(data_dir):
+    from topop import __version__
+
+    with TestClient(app) as client:
+        h = client.get("/api/health").json()
+    assert h == {"status": "ok", "version": __version__, "app": "top-op",
+                 "data_dir_id": ui_resource.data_dir_id(data_dir)}  # fmt: skip
+    assert str(data_dir) not in json.dumps(h)  # a fingerprint, not the path
+    assert ui_resource.is_our_server(h)
+    assert not ui_resource.is_our_server({**h, "data_dir_id": "0" * 12})
+    assert not ui_resource.is_our_server({**h, "version": "0.0.1"})
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"status": "healthy"}, "other-data-dir", "other-version"],
+    ids=["foreign-app", "other-data-dir", "other-version"],
+)
+def test_open_standalone_moves_past_a_port_held_by_something_else(
+    monkeypatch, foreign_server, real_viewer, body
+):
+    from topop import __version__
+
+    ours = {"status": "ok", "version": __version__, "app": "top-op",
+            "data_dir_id": ui_resource.data_dir_id()}  # fmt: skip
+    if body == "other-data-dir":
+        body = {**ours, "data_dir_id": "0" * 12}
+    elif body == "other-version":
+        body = {**ours, "version": "0.0.1"}
+    taken = foreign_server(body)
+    monkeypatch.setenv("TOPOP_PORT", str(taken))
+    res = ui_resource.open_standalone("p1")
+    assert res["served"] is True, res
+    port = int(res["url"].split(":")[2].split("/")[0])
+    assert port != taken and taken < port < taken + ui_resource.PORT_TRIES
+    assert ui_resource.serve_running(port) and not ui_resource.serve_running(taken)
+    assert ui_resource.viewer_url("p1").startswith(f"http://127.0.0.1:{port}/")  # hint agrees
+    assert ui_resource.open_standalone("p2")["url"].startswith(f"http://127.0.0.1:{port}/")
+
+
+def test_open_standalone_reuses_a_matching_server(monkeypatch, foreign_server, real_viewer):
+    from topop import __version__
+
+    port = foreign_server({"status": "ok", "version": __version__, "app": "top-op",
+                           "data_dir_id": ui_resource.data_dir_id()})  # fmt: skip
+    monkeypatch.setenv("TOPOP_PORT", str(port))
+    res = ui_resource.open_standalone("p1")
+    assert res == {"url": f"http://127.0.0.1:{port}/viewer?project=p1", "served": True,
+                   "opened": False}  # fmt: skip
+    assert ui_resource._server_thread is None  # nothing started
+
+
+def test_open_standalone_reports_when_every_port_is_taken(monkeypatch, foreign_server, real_viewer):
+    port = foreign_server({"status": "healthy"})
+    monkeypatch.setenv("TOPOP_PORT", str(port))
+    monkeypatch.setattr(ui_resource, "PORT_TRIES", 1)
+    res = ui_resource.open_standalone("p1")
+    assert res["served"] is False and "in use by other programs" in res["error"]
+    assert "Viewer port" in ui_resource.standalone_hint("p1")["how"]
+
+
+@pytest.mark.parametrize("value", ["", "abc", "0", "70000"])
+def test_bad_topop_port_falls_back_to_the_default(monkeypatch, value):
+    monkeypatch.setenv("TOPOP_PORT", value)
+    assert ui_resource.serve_port() == ui_resource.DEFAULT_PORT

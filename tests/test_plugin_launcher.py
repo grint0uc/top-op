@@ -12,22 +12,30 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "plugin" / "scripts" / "topop-mcp.sh"
+CONSTRAINTS = ROOT / "plugin" / "constraints.txt"
 SH = os.environ.get("TOPOP_TEST_SH") or shutil.which("sh")
 
 pytestmark = pytest.mark.skipif(SH is None or os.name == "nt", reason="needs a POSIX sh")
 
 # stands in for uv: logs its argv; `tool install` writes a fake env (python + topop).
-# FAIL=1: the install fails. BROKEN=1: the installed topop fails its `--help` check.
+# FAIL=1: the install fails. PIN_FAILS=1: it fails with --constraints. BROKEN=1: `topop --help`
+# runs but the env's Python cannot import the stack. The fake python logs its argv to $PYLOG.
 FAKE_UV = """#!/bin/sh
 echo "$*" >> "$LOG"
 [ "${FAIL:-0}" = 1 ] && exit 1
+case " $* " in *" --constraints "*) [ "${PIN_FAILS:-0}" = 1 ] && exit 1 ;; esac
 mkdir -p "$UV_TOOL_BIN_DIR" "$UV_TOOL_DIR/topop/bin"
-: > "$UV_TOOL_DIR/topop/bin/python"
 rc=0; [ "${BROKEN:-0}" = 1 ] && rc=1
+cat > "$UV_TOOL_DIR/topop/bin/python" <<EOS
+#!/bin/sh
+echo "\\$*" >> "${PYLOG:-/dev/null}"
+exit $rc
+EOS
+chmod +x "$UV_TOOL_DIR/topop/bin/python"
 cat > "$UV_TOOL_BIN_DIR/topop" <<EOS
 #!/bin/sh
 [ "\\$1" = mcp ] && { echo SERVER; exit 0; }
-exit $rc
+exit 0
 EOS
 chmod +x "$UV_TOOL_BIN_DIR/topop"
 """
@@ -104,6 +112,12 @@ def test_mcp_json_runs_the_launcher():
     assert cfg["command"] == "sh"
     assert cfg["args"] == ["${CLAUDE_PLUGIN_ROOT}/scripts/topop-mcp.sh"]
     assert cfg["env"]["TOPOP_LICENSE_KEY"] == "${user_config.licence_key}"
+    assert cfg["env"]["TOPOP_PORT"] == "${user_config.viewer_port}"
+    manifest = json.loads((ROOT / "plugin" / ".claude-plugin" / "plugin.json").read_text())
+    assert manifest["userConfig"]["viewer_port"]["default"] == "8000"
+    mcpb = json.loads((ROOT / "packaging" / "mcpb" / "manifest.json").read_text())
+    assert mcpb["server"]["mcp_config"]["env"]["TOPOP_PORT"] == "${user_config.viewer_port}"
+    assert "viewer_port" in mcpb["user_config"]
     assert os.access(LAUNCHER, os.X_OK)
     assert b"\r" not in LAUNCHER.read_bytes()
     assert "plugin/scripts/* text eol=lf" in (ROOT / ".gitattributes").read_text()
@@ -116,7 +130,8 @@ def test_first_start_installs_then_runs_the_installed_copy(env):
     assert r.stdout == "SERVER\n"  # stdout is the MCP channel: nothing else may reach it
     (install,) = calls(env)
     assert install == (
-        "tool install --force --refresh-package topop --from "
+        "tool install --force --refresh-package topop --python 3.13 "
+        f"--constraints {CONSTRAINTS} --from "
         "https://example.invalid/top-op/main.tar.gz topop"
     )
     e = data(env) / "envs" / current(env)
@@ -344,3 +359,45 @@ def test_pinned_uv_checksums_cover_every_target():
         digest = line.split("echo", 1)[1].split(";")[0].strip()
         assert len(digest) == 64
         int(digest, 16)
+
+
+def test_install_checks_that_the_mcp_stack_imports(env, tmp_path):
+    pylog = tmp_path / "pylog"
+    r = launch(env, PYLOG=str(pylog))
+    assert r.stdout == "SERVER\n", r.stderr
+    assert pylog.read_text().split() == ["-c", "import", "numpy,", "scipy,", "trimesh,",
+                                         "topop.mcp_server"]  # fmt: skip
+
+
+def test_first_install_with_broken_imports_is_not_used(env):
+    r = launch(env, BROKEN="1")
+    assert r.returncode == 1 and r.stdout == ""
+    assert not (data(env) / "current").exists()
+
+
+def test_pinned_install_failure_falls_back_to_the_newest_versions(env):
+    r = launch(env, PIN_FAILS="1")
+    assert r.stdout == "SERVER\n", r.stderr
+    pinned, newest = calls(env)
+    assert "--constraints" in pinned and "--constraints" not in newest
+    assert "trying the newest" in r.stderr
+
+
+def test_without_a_constraints_file_installs_unpinned(env, tmp_path):
+    r = launch(env, TOPOP_PLUGIN_CONSTRAINTS=str(tmp_path / "none.txt"))
+    assert r.stdout == "SERVER\n", r.stderr
+    assert "--constraints" not in calls(env)[0]
+
+
+def test_constraints_match_uv_lock():
+    """plugin/constraints.txt is `uv export` of uv.lock: regenerate it after `uv lock`."""
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("needs uv")
+    cmd = CONSTRAINTS.read_text().splitlines()[1].strip("# ").split()
+    assert cmd[:2] == ["uv", "export"] and "--no-dev" in cmd and "--no-emit-project" in cmd
+    out = subprocess.run(
+        [uv, *cmd[1:-2], "--no-header", "-q"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    body = "".join(ln + "\n" for ln in CONSTRAINTS.read_text().splitlines()[2:])
+    assert body == out, "plugin/constraints.txt is stale: run the command on its line 2"
