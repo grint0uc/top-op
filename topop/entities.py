@@ -55,6 +55,8 @@ DEFAULT_MAX_BYTES = 1_500_000
 MIN_MAX_BYTES = 10_000
 MAX_MAX_BYTES = 8_000_000
 DEFAULT_PREVIEW_CELLS = 200_000
+NOISY_FACETS = 500  # above this many facets (and > 0.2 per triangle) the mesh is called noisy
+VIEW_SURFACES = 300  # S# the viewer payload draws (the largest; every label still resolves)
 POLYLINE_POINTS = 24  # region polylines are thinned to at most this many points
 RESULT_SMOOTH = 3  # Laplacian passes on the result iso-surface (as the PNG preview)
 _REGION_CACHE: OrderedDict[tuple[str, str, float], list[Region]] = OrderedDict()
@@ -489,6 +491,11 @@ def _add_surfaces(
         facets = place_facets(facets, labels, meshes[DESIGN], m)
     model.surfaces = _surface_rows(facets, labels)
     model.triangle_facet = labels
+    if len(facets) > NOISY_FACETS and len(facets) > 0.2 * max(len(labels), 1):
+        model.warnings.append(
+            f"the design mesh looks noisy or scanned ({len(facets)} surfaces on {len(labels)} "
+            "triangles): most S# are tiny patches; select loads/supports by box, plane or normal"
+        )
 
 
 def _add_bodies(
@@ -668,21 +675,44 @@ def _selection_path(store: Store, project_id: str) -> Path:
 
 
 def read_selection(store: Store, project_id: str) -> dict:
-    """{"project_id", "labels", "run_id", "updated_at", "source"} (empty if nothing selected)."""
+    """{"project_id", "labels", "run_id", "updated_at", "source", "keys"} as stored (empty if
+    nothing selected). `keys` maps each label to its entity's stable key (see `entity_key`)."""
     path = _selection_path(store, project_id)
     data: dict[str, Any] = {}
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         pass
-    labels = data.get("labels") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        data = {}
+    labels = data.get("labels")
+    keys = data.get("keys")
     return {
         "project_id": project_id,
         "labels": [x for x in labels if isinstance(x, str)] if isinstance(labels, list) else [],
         "run_id": data.get("run_id"),
         "updated_at": data.get("updated_at"),
         "source": data.get("source"),
+        "keys": {k: v for k, v in keys.items() if isinstance(v, str)}
+        if isinstance(keys, dict)
+        else {},
     }
+
+
+def entity_key(model: EntityModel, row: dict) -> str:
+    """A key that names the same entity while labels shift: load/support ids, reference-model
+    ids, the design mesh + facet id, the run + region id. Removing L1 makes the old L2 the new
+    L1, but its key stays."""
+    label = row["label"]
+    kind = label[0]
+    mesh = next((b.get("mesh_id") for b in model.bodies if b["role"] == "design"), None)
+    if kind in "LF":
+        return f"{kind}:{row.get('id')}"
+    if kind == "B":
+        return f"B:ref:{row['ref_id']}" if row.get("ref_id") else f"B:design:{mesh}"
+    if kind == "S":
+        return f"S:{mesh}:{row['facet_id']}"
+    return f"R:{model.run_id}:{row.get('region_id')}"
 
 
 def write_selection(
@@ -693,18 +723,21 @@ def write_selection(
     source: str = "viewer",
     model: EntityModel | None = None,
 ) -> dict:
-    """Validate the labels against the project's entities and store them as the selection.
-    An empty list clears it. LabelError for unknown labels."""
+    """Validate the labels against the project's entities and store them as the selection, each
+    with its entity's stable key. An empty list clears it. LabelError for unknown labels."""
     wanted = parse_labels(labels)
+    keys: dict[str, str] = {}
     if wanted:
         need_regions = any(label[0] == "R" for label in wanted)
         stale = model is not None and need_regions and run_id is not None and model.run_id != run_id
         if model is None or stale:
             model = build_entities(store, project_id, run_id, anchors=False, regions=need_regions)
-        model.lookup(wanted)
+        rows = model.lookup(wanted)
+        keys = {row["label"]: entity_key(model, row) for row in rows}
         run_id = model.run_id if need_regions else None
     payload = {
         "labels": wanted,
+        "keys": keys,
         "run_id": run_id,
         "updated_at": now_iso(),
         "source": source,
@@ -716,26 +749,50 @@ def write_selection(
     return {"project_id": project_id, **payload}
 
 
-def selection_details(store: Store, project_id: str, model: EntityModel | None = None) -> dict:
-    """The stored selection plus each label's entity row; labels that no longer exist (a load was
-    removed, a new run renumbered R#) are listed under `stale`."""
-    sel = read_selection(store, project_id)
-    if not sel["labels"]:
-        return {**sel, "entities": [], "stale": []}
-    if model is None:
-        need_regions = any(label[0] == "R" for label in sel["labels"])
-        model = build_entities(
-            store, project_id, sel["run_id"] if need_regions else None, regions=need_regions
-        )
+def resolve_selection(sel: dict, model: EntityModel) -> tuple[list[dict], list[str], dict]:
+    """(rows, stale, renamed) of a stored selection against the current entities. A label whose
+    key names no entity any more is stale; one whose entity now has another label (an earlier
+    L# was removed) is renamed {old: new}. Selections stored without keys go by label."""
     index = model._by_label()
-    rows, stale = [], []
+    by_key = {entity_key(model, row): row for row in index.values()}
+    rows: list[dict] = []
+    stale: list[str] = []
+    renamed: dict[str, str] = {}
     for label in sel["labels"]:
-        row = index.get(label)
+        key = sel["keys"].get(label)
+        row = index.get(label) if key is None else by_key.get(key)
         if row is None:
             stale.append(label)
-        else:
+            continue
+        if row["label"] != label:
+            renamed[label] = row["label"]
+        if row not in rows:
             rows.append(row)
-    return {**sel, "entities": rows, "stale": stale}
+    return rows, stale, renamed
+
+
+def selection_details(store: Store, project_id: str, model: EntityModel | None = None) -> dict:
+    """The stored selection resolved against the current entities: `labels` are the current
+    labels of the picked entities (with their rows under `entities`); picks whose entity is gone
+    (a load was removed, the design mesh replaced, R# of another run) are listed under `stale`
+    and left out of `labels`; picks whose label shifted are listed under `renamed` {old: new}."""
+    raw = read_selection(store, project_id)
+    sel = {k: v for k, v in raw.items() if k != "keys"}
+    if not raw["labels"]:
+        return {**sel, "entities": [], "stale": [], "renamed": {}}
+    if model is None or (model.run_id != raw["run_id"] and raw["run_id"] is not None):
+        need_regions = any(label[0] == "R" for label in raw["labels"])
+        model = build_entities(
+            store, project_id, raw["run_id"] if need_regions else None, regions=need_regions
+        )
+    rows, stale, renamed = resolve_selection(raw, model)
+    return {
+        **sel,
+        "labels": [r["label"] for r in rows],
+        "entities": rows,
+        "stale": stale,
+        "renamed": renamed,
+    }
 
 
 # ---- viewer payloads ----------------------------------------------------------------------------
@@ -857,8 +914,8 @@ def viewer_state(
     design; `budget.notes` says what happened.
     """
     max_bytes = int(min(max(int(max_bytes), MIN_MAX_BYTES), MAX_MAX_BYTES))
+    project = store.get_project(project_id)  # first: `revision` is never newer than what is drawn
     model = build_entities(store, project_id, run_id)
-    project = store.get_project(project_id)
     parts: list[_Part] = []
     notes: list[str] = []
     meshes: Mapping[str, trimesh.Trimesh] = {}
@@ -867,9 +924,20 @@ def viewer_state(
             meshes = load_project_meshes(project, store.get_mesh)
         except (NotFoundError, ValueError) as exc:
             notes.append(f"meshes not available: {exc}")
+    # a scanned / noisy mesh has thousands of tiny facets: the viewer gets the largest ones (S1..
+    # are area-sorted); the rest stay valid labels, drawn and picked as plain B1
+    n_surf = len(model.surfaces)
+    shown = min(n_surf, VIEW_SURFACES)
+    if shown < n_surf:
+        notes.append(
+            f"{n_surf - shown} small surfaces not drawn as S# (S{shown + 1}-S{n_surf}): "
+            "the mesh is noisy or finely faceted; select by box, plane or normal instead"
+        )
     if DESIGN in meshes:
         world = meshes[DESIGN]
         attr = None if model.triangle_facet is None else model.triangle_facet + 1
+        if attr is not None and shown < n_surf:
+            attr = np.where(attr <= shown, attr, 0)
         parts.append(
             _Part("B1", "design", world.vertices, world.faces, attr, "surface_of_triangle")
         )
@@ -887,8 +955,17 @@ def viewer_state(
             notes.append(f"result surface not available: {exc}")
 
     entities = model.to_json()
-    sel = read_selection(store, project_id)
+    entities["surfaces"] = entities["surfaces"][:shown]
+    raw = read_selection(store, project_id)
+    _, stale, renamed = resolve_selection(raw, model) if raw["labels"] else ([], [], {})
+    sel = {k: v for k, v in raw.items() if k != "keys"}
+    sel["labels"] = [renamed.get(x, x) for x in raw["labels"] if x not in stale]
+    sel["stale"], sel["renamed"] = stale, renamed
     fixed = len(json.dumps(entities)) + len(json.dumps(sel)) + 2_000
+    if fixed > max_bytes // 2 and model.regions:  # region centre lines are the next-biggest part
+        entities = {**entities, "regions": model.to_json("regions", polylines=False)["regions"]}
+        notes.append("region centre lines left out (over budget)")
+        fixed = len(json.dumps(entities)) + len(json.dumps(sel)) + 2_000
     budget = max_bytes - fixed
 
     def total() -> int:
@@ -909,7 +986,13 @@ def viewer_state(
         if result is not None and total() > budget:
             result.shrink(cell)
         cell *= 1.6
-    if any(p.decimated for p in parts):
+    design_part = next((p for p in parts if p.role == "design"), None)
+    if design_part is not None and design_part.decimated and DESIGN in meshes:
+        notes.append(
+            f"the part is drawn simplified ({len(design_part.faces)} of "
+            f"{len(meshes[DESIGN].faces)} triangles): small surfaces may be missing"
+        )
+    elif any(p.decimated for p in parts):
         notes.append("bodies decimated (vertex clustering): small surfaces may be missing")
     if total() > budget:  # still too big: drop reference bodies, then the result
         for p in [p for p in parts if p.role != "design"]:
@@ -924,6 +1007,7 @@ def viewer_state(
     out = {
         "version": VIEWER_STATE_VERSION,
         "project_id": project_id,
+        "revision": project.updated_at,
         "run_id": model.run_id,
         "live_run_id": model.live_run_id,
         "frame": "world",

@@ -384,9 +384,40 @@ def test_selection_round_trip_and_stale_labels(tmp_path, examples_dir):
     assert session.selection(pid)["labels"] == ["S6", "S5", "L1"]  # a failed write keeps it
     session.remove_labels(pid, "L1")
     again = Session(tmp_path).selection(pid)  # another process reads the same file
-    assert again["labels"] == ["S6", "S5", "L1"] and again["stale"] == ["L1"]
+    assert again["labels"] == ["S6", "S5"] and again["stale"] == ["L1"]
     ent.write_selection(session.store, pid, [], source="viewer")
     assert session.selection(pid)["labels"] == []
+
+
+def test_a_selection_follows_its_entity_when_labels_shift(tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")
+    _setup_cantilever(session, pid)
+    for name in ("A", "B"):  # L2, L3
+        spec = session.get_project(pid).loads[0].model_copy(update={"id": "", "name": name})
+        session.add_load(pid, spec)
+    ent.write_selection(session.store, pid, "L2, S6", source="viewer")
+    session.remove_labels(pid, "L1")  # "A" is L1 now, "B" L2
+    out = session.selection(pid)
+    assert out["labels"] == ["L1", "S6"] and out["renamed"] == {"L2": "L1"}
+    assert out["entities"][0]["name"] == "A" and out["stale"] == []
+    state = ent.viewer_state(session.store, pid)  # the viewer highlights the same entity
+    assert state["selection"]["labels"] == ["L1", "S6"]
+    session.remove_labels(pid, "L1")  # "A" gone: its pick is stale, not "B" (now L1)
+    out = session.selection(pid)
+    assert out["labels"] == ["S6"] and out["stale"] == ["L2"]
+    assert ent.viewer_state(session.store, pid)["selection"]["labels"] == ["S6"]
+
+
+def test_a_selection_without_keys_still_resolves_by_label(tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")
+    _setup_cantilever(session, pid)
+    path = session.store.root / "selections" / f"{pid}.json"
+    ent.write_selection(session.store, pid, "S6", source="viewer")
+    path.write_text(json.dumps({"labels": ["S6", "L1", "L9"], "source": "viewer"}))
+    out = session.selection(pid)
+    assert out["labels"] == ["S6", "L1"] and out["stale"] == ["L9"]
 
 
 # ---- viewer payloads ------------------------------------------------------------------------------
@@ -601,3 +632,41 @@ def test_describe_mesh_facets_carry_the_surface_labels(tmp_path, examples_dir):
     assert [f["label"] for f in facets] == [s["label"] for s in surfaces]
     assert all(f["label"] == f"S{f['id'] + 1}" for f in facets)
     assert "label" not in session.describe_mesh(info.mesh_id, angle_deg=10)["facets"][0]
+
+
+def test_a_noisy_mesh_fits_the_viewer_budget(tmp_path):
+    import trimesh
+
+    rng = np.random.default_rng(0)
+    mesh = trimesh.creation.icosphere(subdivisions=5, radius=15.0)  # 20480 triangles
+    mesh.vertices += rng.normal(scale=0.15, size=mesh.vertices.shape)  # a "scan"
+    path = tmp_path / "scan.stl"
+    mesh.export(path)
+    session = Session(tmp_path / "data")
+    pid = _project(session, path)
+    model = session.entities(pid)
+    assert len(model.surfaces) > ent.VIEW_SURFACES
+    assert any("noisy" in w for w in model.warnings)  # Claude is told to select by box/plane
+    state = ent.viewer_state(session.store, pid, max_bytes=400_000)
+    assert state["budget"]["bytes"] <= 400_000
+    assert len(state["entities"]["surfaces"]) == ent.VIEW_SURFACES
+    assert state["entities"]["counts"]["surfaces"] == len(model.surfaces)
+    (design,) = state["meshes"]
+    assert design["n_triangles"] > 1_000  # simplified, not collapsed
+    surf = _decode(design["surface_of_triangle"], "<u4")
+    assert surf.max() <= ent.VIEW_SURFACES
+    notes = " ".join(state["budget"]["notes"])
+    assert "small surfaces not drawn" in notes and "drawn simplified" in notes
+    assert ent.write_selection(session.store, pid, f"S{ent.VIEW_SURFACES + 5}")["labels"]
+
+
+def test_rest_revision_changes_with_the_project(api, tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")
+    first = api.get(f"/api/projects/{pid}/revision").json()
+    state = api.get(f"/api/projects/{pid}/viewer-state").json()
+    assert state["revision"] == first["revision"] and first["selection_updated_at"] is None
+    _setup_cantilever(session, pid)  # what add_support / add_load do from `topop mcp`
+    after = api.get(f"/api/projects/{pid}/revision").json()
+    assert after["revision"] != first["revision"]
+    assert api.get("/api/projects/nope/revision").status_code == 404
