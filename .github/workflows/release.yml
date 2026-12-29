@@ -64,12 +64,12 @@ jobs:
         run: |
           uv run --no-dev python -c "from topop.licensing import PUBLIC_KEYS; assert PUBLIC_KEYS, 'PUBLIC_KEYS is empty in topop/licensing.py: no paid key would verify'"
 
-      # warning only: the plugin's MCP server runs `uvx --from git+...@<ref>`; a release should pin
-      # its own tag there (and in plugin.json's version, which extension.yml checks)
+      # warning only: the plugin's launcher installs top-op from a GitHub source archive; a release
+      # should pin its own tag there (and in plugin.json's version, which extension.yml checks)
       - name: The Claude Code plugin pins this tag
         run: |
-          if ! grep -qF "github.com/grint0uc/top-op@${TAG}\"" plugin/.mcp.json; then
-            echo "::warning::plugin/.mcp.json does not run git+https://github.com/grint0uc/top-op@${TAG}; plugin users get whatever ref it names"
+          if ! grep -qF "github.com/grint0uc/top-op/archive/refs/tags/${TAG}.tar.gz" plugin/scripts/topop-mcp.sh; then
+            echo "::warning::plugin/scripts/topop-mcp.sh does not install archive/refs/tags/${TAG}.tar.gz; plugin users get whatever ref it names"
           fi
 
       - name: Build sdist and wheel
