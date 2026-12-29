@@ -339,7 +339,7 @@ def foreign_server():
 
     def start(body: dict) -> int:
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802 - http.server API
+            def do_GET(self):
                 data = json.dumps(body).encode()
                 self.send_response(200 if self.path == "/api/health" else 404)
                 self.send_header("Content-Type", "application/json")

@@ -70,7 +70,9 @@ def load_mesh(src: str | bytes | os.PathLike, file_type: str | None = None) -> t
             what = "is a folder, not a mesh file" if path.is_dir() else "not found"
             msg = f"mesh file {what}: {path.absolute()}"
             if not path.is_absolute():
-                msg += " (relative paths start in the server's working folder: use an absolute path)"
+                msg += (
+                    " (relative paths start in the server's working folder: use an absolute path)"
+                )
             raise ValueError(msg)
         file_obj = str(path)
         file_type = file_type or path.suffix
