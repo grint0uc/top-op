@@ -707,7 +707,14 @@ def create_server(session: Session | None = None) -> MCPServer:
         try:
             core_load(ld, nodes, domain, 0)
         except ValueError as exc:
-            return str(exc)
+            loads = session.get_project(project_id).loads
+            index = next((i for i, x in enumerate(loads) if x.id == ld.id), -1)
+            zones = [
+                w.split(" buries ")[0]
+                for w in session.zone_cover_warnings(project_id)
+                if f" of L{index + 1}'s " in w
+            ]
+            return f"{exc}; {', '.join(zones)} fills that bore" if zones else str(exc)
         return None
 
     def _resolved(project_id: str, selection: Any) -> dict:
@@ -750,25 +757,36 @@ def create_server(session: Session | None = None) -> MCPServer:
     @tool()
     def add_zone(
         project_id: str,
-        kind: Literal["box", "sphere", "cylinder"],
-        center: list[float],
-        size: list[float],
-        mode: Literal["keep_in", "keep_out"] = "keep_out",
-        axis: list[float] | None = None,
+        kind: Literal["box", "sphere", "cylinder"] | None = None,
+        center: list[float] | None = None,
+        size: list[float] | None = None,
+        mode: Literal["keep_in", "keep_out"] | None = None,
+        axis: list[float] | Literal["x", "y", "z"] | None = None,
         name: str = "",
+        inner_radius: float | None = None,
+        target: str | None = None,
+        wall: float | None = None,
     ) -> dict:
         """Add a keep_in (forced solid) or keep_out (forced void) zone as a new body B#, in WORLD
         coordinates (the frame of list_entities / describe_mesh with project_id). kind box: size =
         [sx, sy, sz] side lengths, axis aligned, centred on center; sphere: size = [radius];
-        cylinder: size = [radius, height], centred on center, along axis (default [0,1,0]). Use
-        keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material that
-        must exist (a boss, a pad). keep_in also extends the design domain. Zones are voxelized
-        like the design (an element is in when its centre is), so make them at least two elements
-        thick; a face exactly on element centres counts on one side only (with a symmetry plane
-        the run mirrors keep_in cells, and voxel_stats names the B#). Remove with
-        remove_entities("B#"). Then show_model so the user sees the new B#."""
-        out = session.add_zone(project_id, kind, center, size, mode, axis, name)
-        return {**out, "ref_model": _dump(out["ref_model"])}
+        cylinder: size = [radius, height], centred on center, along axis ([x,y,z] or "x"/"y"/"z",
+        default "y"); inner_radius makes it a ring (hollow cylinder). RING AROUND A HOLE (bolt,
+        pin): add_zone(target="S8", wall=3) = a keep_in ring of wall thickness 3 around the
+        cylinder facet S8, as long as the facet, leaving the bore empty (no kind/center/size).
+        Use keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material
+        that must exist (a boss, a pad, a ring). keep_in also extends the design domain, so a
+        SOLID keep_in over a hole fills the bore: loads/supports on it lose their nodes (bearing
+        fails) and the hole prints solid; "warnings" names any load/support a zone buries. mode
+        defaults to keep_out (keep_in with target). Zones are voxelized like the design (an
+        element is in when its centre is), so make them at least two elements thick; a face
+        exactly on element centres counts on one side only (with a symmetry plane the run mirrors
+        keep_in cells, and voxel_stats names the B#). Remove with remove_entities("B#"). Then
+        show_model so the user sees the new B#."""
+        out = session.add_zone(
+            project_id, kind, center, size, mode, axis, name, inner_radius, target, wall
+        )
+        return _round({**out, "ref_model": _dump(out["ref_model"])})
 
     @tool()
     def remove_load(project_id: str, load_id: str) -> dict:
