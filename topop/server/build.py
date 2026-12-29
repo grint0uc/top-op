@@ -26,6 +26,7 @@ import numpy as np
 import trimesh
 
 from topop.core import loads, solidcheck, symcheck
+from topop.core.memory import default_memory_cap, describe_cap
 from topop.core.problem import (
     HEX8_OFFSETS,
     Grid,
@@ -252,7 +253,8 @@ def _check_voxel_memory(project: ProjectIn, grid: Grid) -> None:
     nx, ny, nz = grid.shape
     msg = (
         f"grid {nx} x {ny} x {nz} = {n_cells / 1e6:.0f}M cells needs about "
-        f"{need / 1e9:.1f} GB to voxelize, above the {cap / 1e9:.1f} GB memory cap; "
+        f"{need / 1e9:.1f} GB to voxelize, above the {cap / 1e9:.1f} GB memory cap "
+        f"({describe_cap(cap)}); "
         f"lower elements_along_longest ({project.grid.elements_along_longest})"
     )
     raise ProblemInvalid([msg])
@@ -274,7 +276,8 @@ def _check_solve_memory(project: ProjectIn, n_active: int, n_cases: int) -> int:
         fits = max(4, int(0.95 * eal * (lo / n_active) ** (1 / 3)))  # margin: surface effects
         msg = (
             f"{n_active:,} active elements ({n_cases} load case(s)) need about "
-            f"{need / 1e9:.1f} GB, above the {cap / 1e9:.1f} GB memory cap; lower "
+            f"{need / 1e9:.1f} GB, above the {cap / 1e9:.1f} GB memory cap "
+            f"({describe_cap(cap)}); lower "
             f"elements_along_longest ({eal}) to about {fits}"
         )
         raise ProblemInvalid([msg])
@@ -717,6 +720,7 @@ def run_params(spec: ParamsSpec) -> RunParams:
     names = {f.name for f in dataclasses.fields(RunParams)}
     fields = {k: v for k, v in spec.model_dump().items() if k in names}
     fields["symmetry"] = tuple(SymmetryPlane(s.axis, s.position) for s in spec.symmetry)
+    fields.setdefault("memory_cap_bytes", default_memory_cap())
     return RunParams(**fields)
 
 
