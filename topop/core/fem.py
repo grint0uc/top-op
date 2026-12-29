@@ -546,10 +546,15 @@ _SEC_PER_ITER = np.array(
 )
 # Factors on top of the table (one load case, OC, vf 0.3, box-like), fitted to the runs in
 # docs/PERF.md "v0.4: time estimate per set-up". An iteration costs a fixed part (assembly,
-# filter, update: _FIXED_SHARE of the table) plus, per load case, the multigrid CG solve, whose
-# iteration count relative to the table's boxes (~14 per solve) grows with slenderness and low
-# volfrac; or one banded factorization for all cases when that is cheaper (solver "auto").
+# filter, update: _FIXED_SHARE of the table) plus the multigrid CG solve, whose iteration count
+# relative to the table's boxes (~14 per solve) grows with slenderness and low volfrac; or one
+# banded factorization for all cases when that is cheaper (solver "auto").
 _FIXED_SHARE = 0.1
+# Every load case beyond the first adds this share of the first case's CG: the hierarchy is set
+# up once per iteration and later cases warm-start well. 40x30x25 cantilever, 4 cases, 12 its:
+# 41.9 CG its per 4-case solve vs 14.8 for one case; 1.82-1.94 s/it vs 0.72-0.80 on this VM,
+# 0.96 s/it on the nightly runner (the per-case factor 1.0 estimated 2.59 there).
+_CASE_SHARE = 0.5
 _STRESS = 2.2  # adjoint solve + stress evaluation + p-norm bookkeeping
 _MMA = 1.1
 _OVERHANG = 1.3  # AM filter forward + adjoint sweeps, plus more CG iterations (sharper field)
@@ -576,8 +581,8 @@ def estimate_seconds_per_iter(
     """Seconds per SIMP iteration (whole iteration, average over a run) on an idle machine.
 
     Base: piecewise-linear fit of box-like one-case runs on the 4-core CI VM (proxy for an M1,
-    see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (the
-    solve repeats per case), the CG growth of slender and low-volfrac domains (`extent`: the
+    see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (CG
+    repeats per case, at _CASE_SHARE of the first case's cost), the CG growth of slender and low-volfrac domains (`extent`: the
     active bounding box in cells, None = a cube; slenderness = longest side over the geometric
     mean of the other two, so a plate is not charged like a beam), the stress constraint
     (adjoint solve), mma, the overhang filter and Heaviside projection.
@@ -593,7 +598,8 @@ def estimate_seconds_per_iter(
     ext = sorted(max(1, int(e)) for e in extent) if extent is not None else None
     # beam-like slenderness: a plate (two long sides) converges far better than a beam
     aspect = ext[2] / (ext[0] * ext[1]) ** 0.5 if ext else 1.0
-    solve = max(1, int(n_cases)) * _cg_ratio(aspect, volfrac, n)
+    cases = 1.0 + _CASE_SHARE * (max(1, int(n_cases)) - 1)
+    solve = cases * _cg_ratio(aspect, volfrac, n)
     if ext and 3.6 * n < BAND_MAX_DOFS:  # auto may factor thin parts (one band for all cases)
         bw = _BW_PER_CROSS * (ext[0] + 1) * (ext[1] + 1)
         band = (BAND_US_PER_BW * bw - BAND_US_OFFSET) / (GMG_US_PER_IT * _CG_TABLE)

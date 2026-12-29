@@ -313,3 +313,61 @@ def test_singular_stiffness_is_an_error_not_garbage(path, monkeypatch):
     A = Assembler(p)
     U, info = LinearSolver("direct").solve(A.assemble(np.ones(A.n_elements)), A.F_free)
     assert info.residual < 1e-9 and np.isfinite(U).all()
+
+
+# ---- set-up reuse for a second solve on the same matrix (stress adjoint) -----------------------
+
+
+@pytest.mark.parametrize("kind, plan", [("amg", "gmg"), ("auto", "band")])
+def test_same_matrix_solve_reuses_the_setup(kind, plan, monkeypatch):
+    import topop.core.solver as solver_mod
+
+    asm = Assembler(cantilever(20, 10, 8))
+    s = LinearSolver(kind, prolongators=asm.prolongators, ordering=asm.band_ordering)
+    K = asm.assemble(simp_design(asm.n_elements, "simp", np.random.default_rng(2)) + 1e-3)
+    assert s.method(K) == plan
+    rhs = np.random.default_rng(3).standard_normal(asm.F_free.shape)
+    W, _ = LinearSolver("direct").solve(K, rhs)
+    calls = {"update": 0, "dpbtrf": 0}
+    update, dpbtrf = GeometricMG.update, solver_mod.lapack.dpbtrf
+
+    def counted_update(self, A):
+        calls["update"] += 1
+        return update(self, A)
+
+    def counted_dpbtrf(*a, **kw):
+        calls["dpbtrf"] += 1
+        return dpbtrf(*a, **kw)
+
+    monkeypatch.setattr(GeometricMG, "update", counted_update)
+    monkeypatch.setattr(solver_mod.lapack, "dpbtrf", counted_dpbtrf)
+    s.solve(K, asm.F_free)
+    V, info = s.solve(K, rhs, same_matrix=True)
+    assert sum(calls.values()) == 1  # set up once for both solves
+    assert info.residual < 1e-5 and info.setup_time < 0.5 * info.time + 1e-3
+    assert np.allclose(V, W, rtol=1e-4, atol=1e-4 * np.abs(W).max())
+    # the same K object refilled with new values: without the promise the set-up is refreshed
+    K = asm.assemble(simp_design(asm.n_elements, "simp", np.random.default_rng(4)) + 1e-3)
+    s.solve(K, asm.F_free)
+    assert sum(calls.values()) == 2
+
+
+def test_stress_run_sets_the_solver_up_once_per_iteration(monkeypatch):
+    import dataclasses
+
+    from topop.core.benchmarks import cantilever_params
+    from topop.core.optimize import optimize
+
+    n = {"update": 0}
+    update = GeometricMG.update
+
+    def counted(self, A):
+        n["update"] += 1
+        return update(self, A)
+
+    monkeypatch.setattr(GeometricMG, "update", counted)
+    params = dataclasses.replace(cantilever_params(), max_iter=3, stress_limit=1e-6, solver="amg")
+    res = optimize(cantilever(16, 8, 6), params)
+    assert len(res.history) == 3
+    # forward + adjoint per iteration share one hierarchy, plus the final stress solve
+    assert n["update"] == len(res.history) + 1

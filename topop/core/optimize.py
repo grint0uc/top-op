@@ -251,12 +251,21 @@ class SimpModel:
         xt[self.free] = x_free
         return float(self.physical(xt)[self.free].mean())
 
-    def solve(self, K, F: np.ndarray, x0: np.ndarray | None, change: float | None) -> np.ndarray:
-        U, info = self.solver.solve(K, F, x0=x0, rigid_modes=self.rigid, change=change)
+    def solve(
+        self,
+        K,
+        F: np.ndarray,
+        x0: np.ndarray | None,
+        change: float | None,
+        same_matrix: bool = False,
+    ) -> np.ndarray:
+        """`same_matrix`: K is unchanged since the last solve (reuse the solver set-up)."""
+        kw = {"rigid_modes": self.rigid, "change": change}
+        U, info = self.solver.solve(K, F, x0=x0, same_matrix=same_matrix, **kw)
         if x0 is not None and info.residual > max(RETRY_RESIDUAL, 10 * info.rtol):
             # a warm-started multigrid CG can break down on extreme density contrast (the
             # preconditioner loses definiteness); a cold start recovers
-            U, info = self.solver.solve(K, F, x0=None, rigid_modes=self.rigid, change=change)
+            U, info = self.solver.solve(K, F, x0=None, same_matrix=same_matrix, **kw)
         return U
 
     def _to_free(self, g_active: np.ndarray) -> np.ndarray:
@@ -318,7 +327,8 @@ class SimpModel:
         # adjoint: K lam = d pn / d U, d pn / d rho += -lam^T (dK/d rho) u
         rhs = asm.von_mises_gradient(sigma, t * rho_q[None, :])
         rhs = rhs.reshape(asm.F_free.shape)
-        L = self.L = self.solve(K, rhs, self.L, change)
+        # same K as the forward solve of `evaluate`: reuse its multigrid hierarchy / band factor
+        L = self.L = self.solve(K, rhs, self.L, change, same_matrix=True)
         indirect = -dE * asm.element_cross_energies(U, L)
         r.dpn = self._to_free(direct + indirect)
 

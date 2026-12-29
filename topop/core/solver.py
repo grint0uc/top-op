@@ -515,6 +515,7 @@ class _BandCholesky:
         self.src = up
         self.pos = (self.bw + rows[up] - cols[up]) + (self.bw + 1) * cols[up]
         self.ab = None
+        self.factor = None  # dpbtrf output of the last successful `solve`
 
     @staticmethod
     def estimate(K: sp.csr_matrix, perm: np.ndarray | None) -> tuple[int, float, int]:
@@ -529,15 +530,20 @@ class _BandCholesky:
         bw = int(np.abs(cols - rows).max(initial=0))
         return bw, float(n) * bw * bw, 8 * n * (bw + 1)
 
-    def solve(self, K: sp.csr_matrix, F: np.ndarray) -> np.ndarray | None:
-        if self.ab is None:
-            self.ab = np.zeros((self.bw + 1, self.n), order="F")
-        ab = self.ab
-        ab[:] = 0.0
-        ab.reshape(-1, order="F")[self.pos] = K.data[self.src]
-        c, info = lapack.dpbtrf(ab, lower=0, overwrite_ab=1)
-        if info != 0:
-            return None
+    def solve(self, K: sp.csr_matrix, F: np.ndarray, refactor: bool = True) -> np.ndarray | None:
+        """`refactor=False` reuses the factor of the previous solve (same K values)."""
+        if refactor or self.factor is None:
+            self.factor = None
+            if self.ab is None:
+                self.ab = np.zeros((self.bw + 1, self.n), order="F")
+            ab = self.ab
+            ab[:] = 0.0
+            ab.reshape(-1, order="F")[self.pos] = K.data[self.src]
+            c, info = lapack.dpbtrf(ab, lower=0, overwrite_ab=1)
+            if info != 0:
+                return None
+            self.factor = c
+        c = self.factor
         rhs = F if self.perm is None else F[self.perm]
         x, info = lapack.dpbtrs(c, np.asarray(rhs, dtype=np.float64), lower=0)
         if info != 0:
@@ -557,6 +563,9 @@ class LinearSolver:
     `solve(..., change=)` loosens the CG tolerance while the design still moves a lot when
     `adaptive_tol` (the loose rtol) is set: rtol goes geometrically from `tol` at change <= 0.02
     to `adaptive_tol` at change >= 0.1 (change = the optimizer's last max |delta x|).
+    `solve(..., same_matrix=True)` promises K's values did not change since the previous solve
+    (e.g. the stress adjoint): the multigrid hierarchy or band factor is reused, not rebuilt.
+    The assembler refills one K object in place, so this cannot be detected from K itself.
     """
 
     def __init__(
@@ -598,6 +607,8 @@ class LinearSolver:
         self._plan: str | None = None
         self._switch_its: float | None = None  # auto: GMG -> band above this many CG its per solve
         self._gmg_its: list[int] = []
+        self._ready: str | None = None  # method whose set-up (hierarchy / factor) matches last K
+        self._ready_key = None
 
     def select(self, n_free: int) -> Literal["amg", "direct"]:
         kind = self.kind
@@ -679,26 +690,34 @@ class LinearSolver:
         rigid_modes: np.ndarray | None = None,
         *,
         change: float | None = None,
+        same_matrix: bool = False,
     ) -> tuple[np.ndarray, SolveInfo]:
         with _BLAS:
-            return self._solve(K, F, x0, rigid_modes, change)
+            return self._solve(K, F, x0, rigid_modes, change, same_matrix)
 
-    def _solve(self, K, F, x0, rigid_modes, change) -> tuple[np.ndarray, SolveInfo]:
+    def _solve(
+        self, K, F, x0, rigid_modes, change, same_matrix=False
+    ) -> tuple[np.ndarray, SolveInfo]:
         t0 = time.perf_counter()
         F = np.asarray(F)
         Fm = F.reshape(F.shape[0], -1)
         if not (sp.issparse(K) and K.format == "csr"):
             K = sp.csr_matrix(K)
         method = self.method(K)
+        key = (id(K), K.shape, K.nnz)
+        reuse = same_matrix and self._ready == method and self._ready_key == key
+        self._ready = None
         rtol = 0.0
         its = 0
         setup = 0.0
         if method == "band":
             if self._band is None:
                 self._band = _BandCholesky(K, self._band_perm)
-            U = self._band.solve(K, Fm)
+            U = self._band.solve(K, Fm, refactor=not reuse)
             if U is None:  # not positive definite (e.g. an unsupported island): let SuperLU try
                 method = "splu"
+            else:
+                self._ready = "band"
         if method == "splu":
             U = self._direct(K, Fm)
         if method in ("band", "splu"):
@@ -709,11 +728,14 @@ class LinearSolver:
             rtol = self.rtol_for(change)
             X0 = None if x0 is None else np.asarray(x0).reshape(Fm.shape)
             if method == "gmg":
-                U, its, setup, method = self._gmg(K, Fm, X0, rtol)
+                U, its, setup, method = self._gmg(K, Fm, X0, rtol, refresh=not reuse)
+                if method == "gmg":  # the fallbacks leave Gershgorin bounds or no MG result
+                    self._ready = "gmg"
                 self._maybe_switch_to_band(its)
             else:
                 U, its, setup = self._amg(K, Fm, X0, rigid_modes, rtol)
         self.last_method = method
+        self._ready_key = key if self._ready is not None else None
         res = self._residual(K, Fm, U)
         if kind == "direct" and not res <= DIRECT_MAX_RESIDUAL:
             raise np.linalg.LinAlgError(f"{SINGULAR_MESSAGE} (relative residual {res:.1e})")
@@ -727,6 +749,7 @@ class LinearSolver:
         recent = self._gmg_its[-BAND_SWITCH_WINDOW:]
         if len(recent) == BAND_SWITCH_WINDOW and min(recent) > self._switch_its:
             self._plan, self._switch_its, self._mg = "band", None, None  # frees the hierarchy
+            self._ready = None
 
     def _residual(self, K: sp.spmatrix, Fm: np.ndarray, U: np.ndarray) -> float:
         out = 0.0
@@ -799,15 +822,22 @@ class LinearSolver:
         return x, maxiter, "maxiter", rn / bnorm
 
     def _gmg(
-        self, K: sp.spmatrix, F: np.ndarray, X0: np.ndarray | None, rtol: float
+        self,
+        K: sp.spmatrix,
+        F: np.ndarray,
+        X0: np.ndarray | None,
+        rtol: float,
+        refresh: bool = True,
     ) -> tuple[np.ndarray, int, float, str]:
         t0 = time.perf_counter()
         if self._mg is None:
             self._mg = GeometricMG(
                 _resolve(self.prolongators), degree=self.mg_degree, threads=self.threads
             )
+            refresh = True
         mg = self._mg
-        mg.update(K)
+        if refresh or not mg.levels:
+            mg.update(K)
         setup = time.perf_counter() - t0
         blk = mg.levels[0]["A"] if mg.levels else _Blocks(K, self.threads)
         yb = np.empty(K.shape[0], dtype=np.float64)
