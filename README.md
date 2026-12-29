@@ -90,7 +90,7 @@ VS Code (`.vscode/mcp.json`):
 Optional environment variables: `TOPOP_LICENSE_KEY` (a commercial key) and `TOPOP_DATA_DIR` (where
 projects are kept; default `~/.cache/topop`). For STEP import, use
 `"--from", "topop[step] @ git+https://github.com/grint0uc/top-op"` (adds the OpenCascade kernel,
-about 65 MB). Pin a release by appending `@vX.Y.Z` to the git URL.
+about 1 GB installed, mostly OpenCascade and vtk). Pin a release by appending `@vX.Y.Z` to the git URL.
 
 Only the `uvx` command itself has been run while writing this. The client config snippets follow
 each client's documented format and have not been tried in each client.
@@ -182,7 +182,7 @@ uv sync                       # uv sync --extra step for STEP import
 uv run topop mcp              # the MCP server, for: claude mcp add top-op -- uv run --directory "$PWD" topop mcp
 ```
 
-Optional extras: `step` (STEP import through OpenCascade, about 65 MB) and `accel` (Embree ray
+Optional extras: `step` (STEP import through OpenCascade, about 1 GB installed) and `accel` (Embree ray
 casting).
 
 ### Headless CLI
