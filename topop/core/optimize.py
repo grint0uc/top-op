@@ -15,12 +15,14 @@ from functools import partial
 
 import numpy as np
 import scipy.sparse as sp
+from scipy import ndimage
 from scipy.sparse.csgraph import connected_components
 
 from topop.core.fem import Assembler, rigid_body_modes, von_mises
 from topop.core.filters import DensityFilter, heaviside
 from topop.core.mma import MMA
 from topop.core.problem import (
+    Grid,
     IterationInfo,
     Problem,
     ProgressCallback,
@@ -201,6 +203,7 @@ class SimpModel:
             "prolongators": asm.prolongators,
             "ordering": asm.band_ordering,
             "adaptive_tol": ADAPTIVE_TOL,
+            "level0_lmax": asm.level0_lmax,
             **(solver_options or {}),
         }
         self.solver = LinearSolver(params.solver, **opts)
@@ -251,12 +254,21 @@ class SimpModel:
         xt[self.free] = x_free
         return float(self.physical(xt)[self.free].mean())
 
-    def solve(self, K, F: np.ndarray, x0: np.ndarray | None, change: float | None) -> np.ndarray:
-        U, info = self.solver.solve(K, F, x0=x0, rigid_modes=self.rigid, change=change)
+    def solve(
+        self,
+        K,
+        F: np.ndarray,
+        x0: np.ndarray | None,
+        change: float | None,
+        same_matrix: bool = False,
+    ) -> np.ndarray:
+        """`same_matrix`: K is unchanged since the last solve (reuse the solver set-up)."""
+        kw = {"rigid_modes": self.rigid, "change": change}
+        U, info = self.solver.solve(K, F, x0=x0, same_matrix=same_matrix, **kw)
         if x0 is not None and info.residual > max(RETRY_RESIDUAL, 10 * info.rtol):
             # a warm-started multigrid CG can break down on extreme density contrast (the
             # preconditioner loses definiteness); a cold start recovers
-            U, info = self.solver.solve(K, F, x0=None, rigid_modes=self.rigid, change=change)
+            U, info = self.solver.solve(K, F, x0=None, same_matrix=same_matrix, **kw)
         return U
 
     def _to_free(self, g_active: np.ndarray) -> np.ndarray:
@@ -318,7 +330,8 @@ class SimpModel:
         # adjoint: K lam = d pn / d U, d pn / d rho += -lam^T (dK/d rho) u
         rhs = asm.von_mises_gradient(sigma, t * rho_q[None, :])
         rhs = rhs.reshape(asm.F_free.shape)
-        L = self.L = self.solve(K, rhs, self.L, change)
+        # same K as the forward solve of `evaluate`: reuse its multigrid hierarchy / band factor
+        L = self.L = self.solve(K, rhs, self.L, change, same_matrix=True)
         indirect = -dE * asm.element_cross_energies(U, L)
         r.dpn = self._to_free(direct + indirect)
 
@@ -571,6 +584,34 @@ def _plateau(window: list[IterationInfo]) -> bool:
         return False
     slope = float(np.polyfit(np.arange(c.size, dtype=np.float64), c, 1)[0]) if c.size > 1 else 0.0
     return max(0.0, -slope) * PLATEAU_AHEAD < PLATEAU_RTOL * abs(c[-1])
+
+
+def resample_density(
+    rho: np.ndarray,
+    grid: Grid,
+    active: np.ndarray,
+    new_grid: Grid,
+    fill: float,
+) -> np.ndarray:
+    """Trilinear resample of a density on `grid` (0 off `active`) onto `new_grid`'s element
+    centers in world coordinates (a warm start `x0`). Only active old cells contribute (the
+    weights are renormalized, so the part's skin does not fade); `fill` where none is near."""
+    # one ring of empty cells: points up to a cell beyond the outer centers still interpolate
+    act = np.pad(np.asarray(active, dtype=np.float64), 1)
+    vals = np.pad(np.where(active, np.asarray(rho, dtype=np.float64), 0.0), 1)
+    axes = [
+        (new_grid.origin[a] + new_grid.h * (np.arange(new_grid.shape[a]) + 0.5) - grid.origin[a])
+        / grid.h
+        + 0.5
+        for a in range(3)
+    ]
+    coords = np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
+    num = ndimage.map_coordinates(vals, coords, order=1, mode="constant", cval=0.0)
+    den = ndimage.map_coordinates(act, coords, order=1, mode="constant", cval=0.0)
+    out = np.full(den.shape, float(fill))
+    ok = den > 1e-6
+    out[ok] = np.clip(num[ok] / den[ok], 0.0, 1.0)
+    return out.reshape(new_grid.shape)
 
 
 def optimize(

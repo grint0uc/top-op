@@ -51,6 +51,14 @@ def hex8_strain_matrix(xi: np.ndarray) -> np.ndarray:
     return B
 
 
+def jacobi_lmax_bound(nu: float) -> float:
+    """lambda_max(diag(KE)^-1 KE) of one hex8. For K = sum_e E_e KE_e (any E_e >= 0, h, free-DOF
+    submatrix) x^T K x <= this * x^T diag(K) x, so it bounds lambda_max(D^-1 K) from above:
+    2.25 at nu 0, 5.32 at 0.3, 10.0 at 0.45 (attained by solid/void designs)."""
+    KE = hex8_stiffness(nu)
+    return float(np.linalg.eigvalsh(KE / np.sqrt(np.outer(np.diag(KE), np.diag(KE)))).max())
+
+
 def hex8_stiffness(nu: float) -> np.ndarray:
     """(24, 24) stiffness of the unit cube for E=1; a cube of edge h has h * KE."""
     D = elasticity_matrix(nu)
@@ -98,6 +106,7 @@ def rigid_body_modes(coords: np.ndarray) -> np.ndarray:
 
 
 MG_COARSE_DOFS = 1000  # geometric MG coarsens until a level has at most this many unknowns
+LEVEL0_BOUND_MAX_NU = 0.35  # see Assembler.level0_lmax
 
 
 def interpolation_1d(n: int) -> tuple[sp.csr_matrix, int]:
@@ -145,6 +154,11 @@ class Assembler:
         self.h = float(grid.h)
         self.KE = hex8_stiffness(problem.material.nu)
         self.KE_h = self.h * self.KE
+        # finest-level Chebyshev bound for the multigrid smoother instead of a Lanczos estimate,
+        # up to nu LEVEL0_BOUND_MAX_NU: CG +1.3 % at nu 0.3, +3.5 % at 0.35 for 8 fewer SpMVs per
+        # set-up; above, the bound is too loose (+4.3 % CG at 0.45, no net gain)
+        nu = float(problem.material.nu)
+        self.level0_lmax = jacobi_lmax_bound(nu) if nu <= LEVEL0_BOUND_MAX_NU else None
         self.E0 = float(problem.material.E)
         self.S0 = hex8_center_stress_matrix(problem.material.nu, self.h)  # E=1
         self._KS = np.hstack([self.KE_h, self.E0 * self.S0.T])  # energies and stress, one GEMM
@@ -546,10 +560,18 @@ _SEC_PER_ITER = np.array(
 )
 # Factors on top of the table (one load case, OC, vf 0.3, box-like), fitted to the runs in
 # docs/PERF.md "v0.4: time estimate per set-up". An iteration costs a fixed part (assembly,
-# filter, update: _FIXED_SHARE of the table) plus, per load case, the multigrid CG solve, whose
-# iteration count relative to the table's boxes (~14 per solve) grows with slenderness and low
-# volfrac; or one banded factorization for all cases when that is cheaper (solver "auto").
+# filter, update: _FIXED_SHARE of the table) plus the multigrid CG solve, whose iteration count
+# relative to the table's boxes (~14 per solve) grows with slenderness and low volfrac; or one
+# banded factorization for all cases when that is cheaper (solver "auto").
 _FIXED_SHARE = 0.1
+# Every load case beyond the first adds this share of the first case's CG: the hierarchy is set
+# up once per iteration and later cases warm-start well. 40x30x25 cantilever, 4 cases, 12 its:
+# 41.9 CG its per 4-case solve vs 14.8 for one case; 1.82-1.94 s/it vs 0.72-0.80 on this VM,
+# 0.96 s/it on the nightly runner (the per-case factor 1.0 estimated 2.59 there). Re-checked
+# on compact 24k cantilevers (1 vs 4 cases, 10 its, idle VM): 30x29x28 0.64 -> 1.95 s/it (x3.0),
+# 24x40x25 0.54 -> 1.35 (x2.5); the CG count of the 40x30x25 box gives 0.61 per case. 0.6
+# keeps the compact case within 1.2x instead of 1.4x.
+_CASE_SHARE = 0.6
 _STRESS = 2.2  # adjoint solve + stress evaluation + p-norm bookkeeping
 _MMA = 1.1
 _OVERHANG = 1.3  # AM filter forward + adjoint sweeps, plus more CG iterations (sharper field)
@@ -576,11 +598,12 @@ def estimate_seconds_per_iter(
     """Seconds per SIMP iteration (whole iteration, average over a run) on an idle machine.
 
     Base: piecewise-linear fit of box-like one-case runs on the 4-core CI VM (proxy for an M1,
-    see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (the
-    solve repeats per case), the CG growth of slender and low-volfrac domains (`extent`: the
-    active bounding box in cells, None = a cube; slenderness = longest side over the geometric
-    mean of the other two, so a plate is not charged like a beam), the stress constraint
-    (adjoint solve), mma, the overhang filter and Heaviside projection.
+    see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (CG
+    repeats per case, at _CASE_SHARE of the first case's cost), the CG growth of slender and
+    low-volfrac domains (`extent`: the active bounding box in cells, None = a cube; slenderness
+    = longest side over the geometric mean of the other two, so a plate is not charged like a
+    beam), the stress constraint (adjoint solve), mma, the overhang filter and Heaviside
+    projection.
     """
     from topop.core.solver import BAND_MAX_DOFS, BAND_US_OFFSET, BAND_US_PER_BW, GMG_US_PER_IT
 
@@ -593,7 +616,8 @@ def estimate_seconds_per_iter(
     ext = sorted(max(1, int(e)) for e in extent) if extent is not None else None
     # beam-like slenderness: a plate (two long sides) converges far better than a beam
     aspect = ext[2] / (ext[0] * ext[1]) ** 0.5 if ext else 1.0
-    solve = max(1, int(n_cases)) * _cg_ratio(aspect, volfrac, n)
+    cases = 1.0 + _CASE_SHARE * (max(1, int(n_cases)) - 1)
+    solve = cases * _cg_ratio(aspect, volfrac, n)
     if ext and 3.6 * n < BAND_MAX_DOFS:  # auto may factor thin parts (one band for all cases)
         bw = _BW_PER_CROSS * (ext[0] + 1) * (ext[1] + 1)
         band = (BAND_US_PER_BW * bw - BAND_US_OFFSET) / (GMG_US_PER_IT * _CG_TABLE)

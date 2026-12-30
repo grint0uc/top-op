@@ -29,7 +29,8 @@ def test_estimate_counts_cases_stress_overhang_and_shape():
     n = 25_000
     one = estimate_seconds_per_iter(n)
     four = estimate_seconds_per_iter(n, 4)
-    assert 3.0 * one < four < 4.0 * one  # the solve repeats per case, assembly does not
+    # CG repeats per case (later cases warm-start better); assembly and MG set-up do not
+    assert 2.0 * one < four < 3.0 * one
     assert estimate_seconds_per_iter(n, 4, stress=True) > 1.8 * four
     assert estimate_seconds_per_iter(n, 4, mma=True) > four
     assert estimate_seconds_per_iter(n, overhang=True) > 1.2 * one
@@ -114,7 +115,7 @@ def test_voxel_stats_and_run_report_the_estimate_for_the_set_up(tmp_path):
     pid = _project(tmp_path, s, 4, stress_limit=10.0, overhang="+z")
     four = s.voxel_stats(pid)
     assert one.n_active == four.n_active
-    assert four.est_sec_per_iter > 3 * 2 * 1.2 * one.est_sec_per_iter
+    assert four.est_sec_per_iter > 2 * 2 * 1.2 * one.est_sec_per_iter
     assert four.est_total_s is not None and four.est_total_s > 50 * four.est_sec_per_iter
     s.set_params(pid, max_iter=10)
     assert s.voxel_stats(pid).est_total_s < four.est_total_s / 3
