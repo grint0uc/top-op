@@ -252,3 +252,142 @@ def test_mcp_add_zone_ring_and_bearing_error_names_the_zone(tmp_path, examples_d
             await scenario(client)
 
     anyio.run(main)
+
+
+def test_solid_keep_in_over_a_bare_hole_warns_and_the_export_keeps_the_hole(tmp_path, examples_dir):
+    s = Session(tmp_path)
+    pid = _project(s, examples_dir / "bracket.stl", 40)
+    s.add_support(pid, SupportSpec(id="", selection=s.label_selection(pid, "S13")))
+    s.add_load(pid, LoadSpec(id="", selection=s.label_selection(pid, "S9"), force=[0, 0, -1]))
+    assert not any("fills the hole" in w for w in s.voxel_stats(pid).warnings)
+    ring = s.add_zone(pid, None, None, None, target="S11", wall=4)
+    assert "warnings" not in ring  # a ring leaves the bore empty
+    solid = s.add_zone(pid, "cylinder", [20, 8, 5], [7, 10], "keep_in", axis="z", name="boss")
+    assert [w for w in solid["warnings"] if w.startswith("B3 (boss) fills the hole S11 ")]
+    assert any(w.startswith("B3 (boss) fills the hole S11 ") for w in s.voxel_stats(pid).warnings)
+    rid = _solid_run(s, pid)
+    data, warnings, report = s.export_stl_report(rid)
+    assert report["trimmed"] and warnings == [], warnings
+    part = _stl(data)
+    assert not part.contains(_ring_points(20, 8, 2.85)).any()  # the bore is open again
+    assert part.contains(_ring_points(20, 8, 3.3)).all()
+    raw = _stl(s.export_stl_report(rid, trim=False)[0])
+    assert raw.contains(_ring_points(20, 8, 1.5)).all()  # the optimizer had it solid
+
+
+def test_trim_leaves_out_keep_ins_that_only_add_a_voxel_staircase(tmp_path):
+    from trimesh.proximity import signed_distance
+
+    from topop.core.export import density_to_mesh, trim_to_zones
+    from topop.core.problem import Grid
+
+    design = trimesh.creation.cylinder(radius=10, height=20, sections=64)
+    h = 1.3
+    grid = Grid(origin=(-11.7, -11.7, -11.7), h=h, shape=(18, 18, 18))
+    c = np.asarray(grid.origin) + h * (np.indices(grid.shape).reshape(3, -1).T + 0.5)
+    inside = design.contains(c).reshape(grid.shape)
+    region = inside & (c[:, 0].reshape(grid.shape) > 2)  # a "thickened R#" against the skin
+    keep_in = density_to_mesh(region.astype(np.float32), grid, 0.5, 0)
+    full = density_to_mesh(inside.astype(np.float32), grid, 0.5, 0)
+    assert -signed_distance(design, keep_in.vertices).min() > 0.3 * h  # it pokes out
+
+    out, warnings = trim_to_zones(full, design, [("B2", keep_in)], tol=h)
+    assert warnings == []
+    assert -signed_distance(design, out.sample(3000, seed=0)).min() < 1e-5
+    pad = trimesh.creation.box(extents=(4, 4, 4))
+    pad.apply_translation([11, 0, 0])  # a real pad outside the design is still kept
+    both = trimesh.boolean.union([full, pad], engine="manifold")
+    out, warnings = trim_to_zones(both, design, [("B2", keep_in), ("B3", pad)], tol=h)
+    assert warnings == [] and out.bounds[1][0] == pytest.approx(13, abs=1e-6)
+
+
+def test_find_bores_takes_closed_concave_cylinders_only():
+    from topop.core.loads import find_bores
+
+    plate = trimesh.creation.box(extents=(60, 30, 10))
+    hole = trimesh.creation.cylinder(radius=4, height=30, sections=32)
+    hole.apply_translation([-15, 0, 0])
+    boss = trimesh.creation.cylinder(radius=5, height=10, sections=32)
+    boss.apply_translation([15, 0, 10])
+    mesh = trimesh.boolean.union(
+        [trimesh.boolean.difference([plate, hole], engine="manifold"), boss], engine="manifold"
+    )
+    n = np.asarray(mesh.face_normals)
+    ctr = np.asarray(mesh.triangles_center)
+    side = np.abs(n[:, 2]) < 1e-6
+    bore = np.flatnonzero(side & (np.linalg.norm(ctr[:, :2] - [-15, 0], axis=1) < 4.5))
+    outer = np.flatnonzero(
+        side & (np.linalg.norm(ctr[:, :2] - [15, 0], axis=1) < 5.5) & (ctr[:, 2] > 5)
+    )
+    half = bore[ctr[bore, 1] > 0], bore[ctr[bore, 1] <= 0]
+    arc = bore[ctr[bore, 0] > -15]  # half a bore alone is an arc, no bore
+    found = find_bores(mesh, [bore, outer])
+    assert [b.groups for b in found] == [(0,)]
+    b = found[0]
+    np.testing.assert_allclose(b.axis.radius, 4, rtol=0.01)
+    assert b.hi - b.lo == pytest.approx(10, abs=1e-6) and b.outer >= 4 - 1e-9
+    assert b.volume().contains([[-15, 0, 0], [-15, 3.9, 0]]).all()
+    assert [b.groups for b in find_bores(mesh, [*half])] == [(0, 1)]  # a STEP split bore
+    assert find_bores(mesh, [arc]) == []
+
+
+def test_write_outputs_says_an_open_design_was_not_trimmed(tmp_path):
+    box = trimesh.creation.box(extents=(40, 10, 10))
+    box.update_faces(np.arange(len(box.faces)) != 0)
+    box.export(tmp_path / "open.stl")
+    s = Session(tmp_path / "d")
+    pid = _project(s, tmp_path / "open.stl", 16)
+    s.add_support(pid, SupportSpec(id="", selection=parse("box", [[-21, -6, -6], [-19, 6, 6]])))
+    s.add_load(
+        pid, LoadSpec(id="", selection=parse("box", [[19, -6, -6], [21, 6, 6]]), force=[0, 0, -1])
+    )
+    result = s.write_outputs(_solid_run(s, pid), tmp_path / "out")
+    assert not result.get("trimmed")
+    assert any(
+        w.startswith("not trimmed to the design (the design mesh is not watertight)")
+        for w in result["warnings"]
+    )
+
+
+def test_preview_is_trimmed_like_the_export(tmp_path, examples_dir):
+    s = Session(tmp_path)
+    _, rid = _bracket_run(s, examples_dir, 24)
+    png, warnings = s.render_result(rid)
+    assert warnings == [] and png == s.render_result(rid, trim=True)[0]
+    assert png != s.render_result(rid, trim=False)[0]
+
+
+def test_trim_after_a_restart_survives_a_missing_reference_mesh(tmp_path, examples_dir):
+    from topop.server.store import NotFoundError
+
+    s = Session(tmp_path)
+    pid, _ = _bracket_run(s, examples_dir, 24)
+    zone = s.add_zone(pid, "box", [85, 30, 5], [10, 20, 10], "keep_in", name="pad")
+    rid = _solid_run(s, pid)
+    rec = s.store.get_run(rid)
+    rec.built = None  # as after a restart: meshes reload from the store
+    gone = zone["ref_model"].mesh_id
+    real = s.store.get_mesh
+
+    def get_mesh(mesh_id):
+        if mesh_id == gone:
+            raise NotFoundError(mesh_id)
+        return real(mesh_id)
+
+    s.store.get_mesh = get_mesh
+    data, warnings, report = s.export_stl_report(rid)
+    assert report["trimmed"], warnings
+    assert warnings == ["keep-in B2 (pad): its mesh is gone, not used"]
+    assert _stl(data).bounds[1][0] == pytest.approx(80, abs=1e-6)
+
+
+def test_thin_plate_warning_is_not_hidden_by_a_boss(tmp_path):
+    plate = trimesh.creation.box(extents=(120, 40, 4))
+    boss = trimesh.creation.box(extents=(12, 12, 14))
+    boss.apply_translation([40, 0, 9])
+    mesh = trimesh.boolean.union([plate, boss], engine="manifold")
+    mesh.export(tmp_path / "boss.stl")
+    s = Session(tmp_path / "s")
+    pid = _project(s, tmp_path / "boss.stl", 40)
+    assert any(w.startswith("most of the part is at most 2 element layers thick") for w in
+               s.voxel_stats(pid).warnings)  # fmt: skip

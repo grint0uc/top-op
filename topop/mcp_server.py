@@ -777,8 +777,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         cylinder facet S8, as long as the facet, leaving the bore empty (no kind/center/size).
         Use keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material
         that must exist (a boss, a pad, a ring). keep_in also extends the design domain, so a
-        SOLID keep_in over a hole fills the bore: loads/supports on it lose their nodes (bearing
-        fails) and the hole prints solid; "warnings" names any load/support a zone buries. mode
+        SOLID keep_in over a hole fills the bore for the optimizer: loads/supports on it lose
+        their nodes (bearing fails) and the part is optimized as if the hole were solid (the
+        trimmed export reopens it); "warnings" names the load/support or hole a zone buries. mode
         defaults to keep_out (keep_in with target). Zones are voxelized like the design (an
         element is in when its centre is), so make them at least two elements thick; a face
         exactly on element centres counts on one side only (with a symmetry plane the run mirrors
@@ -914,13 +915,13 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def result_preview(
-        run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool = False
+        run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool | None = None
     ) -> list[Image | str]:
         """PNG render of a finished run: the optimized material in ORANGE over the original design
         ghosted in light grey. threshold (0..1) is the density cut (0.5 default; raise it to see
         only the dense core). view: iso, +x, -x, +y, -y, +z, -z. Look from several views to judge
-        the load paths. trim=true shows the result clipped to the design surface, as
-        export_stl(trim=true) would write it."""
+        the load paths. trim is as in export_stl (default: on when the design mesh is watertight),
+        so the render shows the part export_stl writes; trim=false shows the raw voxel surface."""
         png, warnings = session.render_result(run_id, threshold, view, trim)
         caption = (
             f"run {run_id}, view {view}, density threshold {threshold}: orange = optimized material, "
@@ -946,7 +947,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         design mesh plus its keep-in bodies and subtracts the keep-out bodies (booleans in world
         space): the part never pokes outside the CAD surface, keeps its exact faces (flat mounting
         faces, hole walls) wherever material reaches them instead of the stair-stepped voxel skin,
-        and keeps bosses/pads that keep-ins add outside the design. If a mesh is open or a boolean
+        and keeps bosses/pads that keep-ins add outside the design (never filling a hole of the
+        design, and keep-ins within a voxel of the design, e.g. thicken_region bodies, add no
+        voxel steps). If a mesh is open or a boolean
         fails, the untrimmed STL is written (or that zone skipped) and the reason is returned
         under "warnings"; trim=false gives the raw voxel surface (narrower holes).
         path: ABSOLUTE (this server's working directory is not yours), ending in .stl; parent
@@ -954,11 +957,11 @@ def create_server(session: Session | None = None) -> MCPServer:
         a regular .stl file). fill_cavities=true makes sealed internal voids solid before meshing
         (no trapped resin/powder, no inner cavity shells). drop_debris (default true) leaves out
         separate specks under 8 voxels that touch no load, support or keep-in (reported as
-        debris_dropped). Returns path, byte size, triangle
-        count, bodies (separate shells of the STL), cavity_shells, slivers_removed (degenerate
-        shells dropped), filled_cavities, trimmed, and "warnings": why a trim was skipped plus the solid
-        checks at this threshold (separate bodies, floating keep-ins, loads/supports with nodes
-        on no solid element, sealed cavities)."""
+        debris_dropped). Returns path, byte size, triangle count, bodies (separate shells of the
+        STL), cavity_shells, slivers_removed (degenerate shells dropped), filled_cavities,
+        trimmed, and "warnings": why a trim was skipped plus the solid checks at this threshold
+        (separate bodies, floating keep-ins, loads/supports with nodes on no solid element, sealed
+        cavities)."""
         out = _output_path(path, ".stl", overwrite)
         data, warnings, report = session.export_stl_report(
             run_id, threshold, smooth, trim, fill_cavities, drop_debris
@@ -999,8 +1002,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         density + passive mask + von Mises "stress" cell data), density.npz (numpy arrays, with a
         "stress" key) and run.json (project + run record; `topop run run.json` re-runs it
         headlessly). trim (default on for a watertight design) clips result.stl (and the png) to
-        the design surface, see export_stl; fill_cavities=true makes sealed internal voids solid in result.stl and the png
-        (as export_stl does; result.vti / density.npz keep the optimizer's field); drop_debris as
+        the design surface, see export_stl; fill_cavities=true makes sealed internal voids solid
+        in result.stl and the png (as export_stl does; result.vti / density.npz keep the optimizer's field); drop_debris as
         in export_stl. directory: ABSOLUTE (this server's working directory is not yours), created
         if missing; if any of those five files already exists nothing is written unless
         overwrite=true. Returns the written paths and, under "errors", any file that could not be

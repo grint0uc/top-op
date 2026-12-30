@@ -44,15 +44,16 @@ quote the labels back ("S3 and S7, the two bolt holes").
    (clearance for a bolt head, a shaft): `add_zone` makes a box, sphere or cylinder keep-in /
    keep-out zone (a new B#); a loaded mesh can also be a reference part (`add_ref_model`).
    Material around a bolt or pin hole is a ring: `add_zone(target="S8", wall=3)` keeps the bore
-   open. A solid keep-in over a hole fills it (the hole prints solid and loads/supports on it lose
-   their nodes); heed any `add_zone` / `voxel_stats` warning that a B# buries an L#/F#.
+   open. A solid keep-in over a hole fills it for the optimizer (loads/supports on it lose their
+   nodes and the part is designed as if the hole were solid; the export reopens it); heed any
+   `add_zone` / `voxel_stats` warning that a B# buries an L#/F# or fills a hole.
    Offer design rules only when they fit: symmetry, a stress limit, or an overhang angle for 3D
    printing (`set_params`).
 5. **Run.** Start coarse (30-40 elements along the longest side, `set_grid`) to check the setup,
    then refine (60-100) for a real result. Thin plates and small holes need more: when
-   `voxel_stats` warns that the part is only 1-2 element layers thick or a loaded hole is a few
+   `voxel_stats` warns that most of the part is 1-2 element layers thick or a loaded hole is a few
    voxels wide, `set_grid` to the elements_along_longest it suggests (memory permitting).
-   `run`, then `show_model` / `result_preview` to show it.
+   `run`, then `show_model` / `result_preview` (trimmed like the export) to show it.
 6. **Discuss the result by region.** Refer to R# labels: which members carry the load, which look
    thin, where the stress peaks (`result_stress_summary`). Adjust volume fraction, loads or zones
    and re-run on request.
