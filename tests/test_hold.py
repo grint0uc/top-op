@@ -154,11 +154,12 @@ def test_min_feature_edit_is_all_or_nothing(examples_dir, monkeypatch):
 
 
 def test_rmin_below_one_and_a_half_warns():
-    from topop.agent import rmin_warning
+    from topop.server.build import rmin_warning
 
     assert "barely filters" in rmin_warning(1.01)
     assert "no filter" in rmin_warning(1.0)
     assert rmin_warning(1.5) is None and rmin_warning(3.0) is None
+    assert "too large" in rmin_warning(60.0) and "refused" in rmin_warning(60.0)
 
 
 def test_session_material_presets_yield_and_min_feature(examples_dir):
@@ -180,6 +181,8 @@ def test_session_material_presets_yield_and_min_feature(examples_dir):
     # rmin <= 1 is the identity filter
     with pytest.raises(ValueError, match="no filter"):
         s.set_params(pid, rmin=1.0)
+    with pytest.raises(ValueError, match="too large: it is in voxels"):
+        s.set_params(pid, rmin=60.0)
     # min_feature keeps the physical filter radius across resolutions (cantilever: 60 long)
     s.set_grid(pid, elements_along_longest=30)  # h = 2
     assert s.set_params(pid, min_feature=12.0).params.rmin == pytest.approx(3.0)
@@ -197,7 +200,11 @@ def test_case_file_rmin_one_still_runs_but_warns(examples_dir):
     mesh = s.load_mesh(examples_dir / "cantilever.stl")
     body = {"design_mesh": {"mesh_id": mesh.id}, "params": {"rmin": 1.0}}
     pid = s.create_project(ProjectIn.model_validate(body)).id  # an existing case file
-    assert any("rmin=1 is no filter" in w for w in s.voxel_stats(pid).warnings)
+    notes = [w for w in s.voxel_stats(pid).warnings if "rmin" in w]
+    assert len(notes) == 1 and "rmin=1 is no filter" in notes[0]  # one rule, said once
+    from topop.server.build import params_warnings  # run stats (build_problem) take the same
+
+    assert [w for w in params_warnings(s.get_project(pid).params) if "rmin" in w] == notes
     s.set_params(pid, rmin=2.0)
     assert not any("no filter" in w for w in s.voxel_stats(pid).warnings)
 

@@ -260,17 +260,48 @@ def _check_voxel_memory(project: ProjectIn, grid: Grid) -> None:
     raise ProblemInvalid([msg])
 
 
+MIN_RMIN = 1.5  # voxels: below this the filter barely smooths (min_feature never sets less)
 MAX_RMIN = 50.0  # voxels: far beyond any useful filter, and its FFT grows with rmin^3
+
+
+def rmin_refusal(rmin: float) -> str | None:
+    """Why an rmin given by hand (set_params, create_project) is refused: it does not filter at
+    all (<= 1) or is far too large (> MAX_RMIN, likely mesh units); None if acceptable."""
+    if rmin <= 1.0:
+        return (
+            f"rmin={rmin:g} is no filter at all (a 1-voxel cone keeps every cell as it is: "
+            "checkerboard); use 1.5-3"
+        )
+    if rmin > MAX_RMIN:
+        return (
+            f"rmin {rmin:g} is too large: it is in voxels (element widths), not in the "
+            f"mesh's units; typical values are 1.5-3, at most {MAX_RMIN:g}"
+        )
+    return None
+
+
+def rmin_warning(rmin: float) -> str | None:
+    """The one rmin note of voxel stats and run stats (case files may carry any rmin >= 1):
+    barely filtering (< MIN_RMIN), no filter (<= 1), or too large (the run is refused)."""
+    if rmin > MAX_RMIN:
+        return f"{rmin_refusal(rmin)}; a run is refused"
+    if rmin >= MIN_RMIN:
+        return None
+    if rmin > 1.0:
+        return (
+            f"rmin={rmin:g} barely filters (neighbor weight {rmin - 1:.2g} against {rmin:g} in "
+            f"the cell itself): checkerboards are likely; set rmin {MIN_RMIN:g}-3"
+        )
+    return (
+        f"rmin={rmin:g} is no filter (a 1-voxel cone keeps every cell as it is): expect a "
+        "checkerboard whose compliance is not comparable; set rmin 1.5-3"
+    )
 
 
 def _check_rmin(project: ProjectIn) -> None:
     rmin = project.params.rmin
     if rmin > MAX_RMIN:
-        msg = (
-            f"rmin {rmin:g} is too large: it is in voxels (element widths), not in the "
-            f"mesh's units; typical values are 1.5-3, at most {MAX_RMIN:g}"
-        )
-        raise ProblemInvalid([msg])
+        raise ProblemInvalid([rmin_refusal(rmin) or ""])
 
 
 def filter_extra_bytes(project: ProjectIn, shape: tuple[int, int, int]) -> int:
@@ -788,6 +819,8 @@ def params_warnings(spec: ParamsSpec) -> list[str]:
     Not part of the cached domain (`BuiltDomain.warnings`): params do not change the voxels.
     """
     out: list[str] = []
+    if (note := rmin_warning(spec.rmin)) is not None:
+        out.append(note)
     if spec.stress_limit is not None and spec.optimizer == "oc":
         out.append(
             "stress_limit is set: the optimizer is forced to mma (oc has no stress constraint)"

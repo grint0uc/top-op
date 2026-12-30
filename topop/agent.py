@@ -44,6 +44,7 @@ from topop.core.struts import StrutResult
 from topop.core.voxelize import transform_matrix
 from topop.server.build import (
     DESIGN,
+    MIN_RMIN,
     ProblemInvalid,
     build_problem,
     core_load,
@@ -56,7 +57,7 @@ from topop.server.build import (
     project_voxel_stats,
     resolve_project_selections,
     resolve_sel,
-    zone_labels,
+    rmin_refusal,
 )
 from topop.server.jobs import density_frame, iteration_record, run_checks, solid_checks
 from topop.server.routes_runs import DESIGN_RGB, PREVIEW_SMOOTH, RESULT_RGB
@@ -93,7 +94,6 @@ RESULT_STATUS = {
 }
 ProgressFn = Callable[[IterationRecord], None]
 GREY_WARN = 0.15  # grey_fraction above which run numbers are flagged as approximate
-MIN_RMIN = 1.5  # min_feature never sets the filter radius below this (voxels)
 # what write_outputs writes (`topop run --out`, MCP export_files)
 OUTPUT_FILES = ("result.stl", "result.png", "result.vti", "density.npz", "run.json")
 _SELECTION = TypeAdapter(Selection)
@@ -526,11 +526,8 @@ class Session:
         `min_feature` (mesh units, kept next to the project) sets rmin = min_feature / (2 h),
         at least MIN_RMIN, now and after every set_grid; an explicit rmin drops it."""
         rmin = fields.get("rmin")
-        if rmin is not None and rmin <= 1.0:
-            raise ValueError(
-                f"rmin={rmin:g} is no filter at all (a 1-voxel cone keeps every cell as it is: "
-                "checkerboard); use 1.5-3"
-            )
+        if rmin is not None and (why := rmin_refusal(rmin)) is not None:
+            raise ValueError(why)
         if min_feature is not None and rmin is not None:
             raise ValueError("give rmin (voxels) or min_feature (mesh units), not both")
         if min_feature is not None and min_feature <= 0:
@@ -696,7 +693,7 @@ class Session:
         stats["warnings"] += [row["text"] for row in cover]
         stats["warnings"] += self._zone_bore_fills(project, domain, cover)
         stats["warnings"] += resolution_warnings(project, domain)
-        return _with_param_notes(VoxelStats(**stats), project)
+        return VoxelStats(**stats)
 
     def boundaries(self, project_id: str) -> dict:
         """Per load/support: resolved node count and bbox (what the optimizer will actually use);
@@ -810,7 +807,7 @@ class Session:
             else:
                 rho, grid, active, _ = res
                 x0 = resample_density(rho, grid, active, built.grid, float(project.params.volfrac))
-        stats = _with_param_notes(VoxelStats(**built.stats), project)
+        stats = VoxelStats(**built.stats)
         rec = self.store.new_run(project, built, stats)
         if src is not None:
             self._set_warm_origin(rec.info.id, src.info.id)

@@ -40,6 +40,8 @@ from topop.server.build import (
     TYPICAL_STOP_PROJECTION,
     core_load,
     resolve_sel,
+    rmin_refusal,
+    rmin_warning,
     typical_total_seconds,
 )
 from topop.server.schemas import (
@@ -570,16 +572,16 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Create a project around a loaded design mesh. The design volume is voxelized into cubes;
         elements_along_longest sets the resolution (4..600; 30-40 to debug, 60-100 for results; keep
         n_active <= ~150k on 16 GB, see voxel_stats). volfrac = target material fraction of the free
-        volume, penal = SIMP penalty (3), rmin = density-filter radius in VOXELS (> 1; 1.5-3; features
-        thinner than about 2*rmin voxels cannot appear), max_iter. material: a preset (PLA, PETG,
-        ABS, Al6061, steel: E, nu and yield in N, mm, MPa, so the mesh must be in mm and forces
-        in N; confirm the units with the user) or "custom" with E and yield_strength; E / nu
-        (Young's modulus, Poisson ratio) override the preset. Without them E is 1 ("not set"):
+        volume, penal = SIMP penalty (3), rmin = density-filter radius in VOXELS (1 < rmin <= 50;
+        1.5-3; features thinner than about 2*rmin voxels cannot appear), max_iter. material: a
+        preset (PLA, PETG, ABS, Al6061, steel: E, nu and yield in N, mm, MPa, so the mesh must be
+        in mm and forces in N; confirm the units with the user) or "custom" with E and
+        yield_strength; E / nu (Young's modulus, Poisson ratio) override the preset. Without them E is 1 ("not set"):
         stresses are still right (they do not depend on E) but displacements are only relative.
         See set_material. design_transform (optional, 16 floats column-major, default identity)
         moves/rotates/scales the mesh. Returns the project summary; add supports and loads next."""
-        if rmin <= 1.0:
-            raise ValueError("rmin <= 1 is no filter (checkerboard): use 1.5-3")
+        if (why := rmin_refusal(rmin)) is not None:
+            raise ValueError(why)
         # validate the whole material before anything is stored (no orphan project on an error)
         mat_fields: dict[str, float] = {}
         if material is not None:
@@ -664,8 +666,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         min_feature: float | None = None,
     ) -> dict:
         """Change optimizer parameters; omitted ones keep their value. volfrac (0..1) target volume
-        fraction of free elements; penal (1..6) SIMP penalty; rmin (> 1, 1.5-3) filter radius in
-        voxels: the thinnest member is about 2*rmin*h, so at a fixed rmin a finer grid gives
+        fraction of free elements; penal (1..6) SIMP penalty; rmin (1 < rmin <= 50, 1.5-3) filter
+        radius in voxels: the thinnest member is about 2*rmin*h, so at a fixed rmin a finer grid gives
         thinner members and another topology than the coarse preview. min_feature (mesh units,
         0 removes it): minimum member size instead of rmin; sets rmin = min_feature / (2 h)
         (>= 1.5) and keeps it after set_grid, so coarse and fine runs match; an explicit rmin
