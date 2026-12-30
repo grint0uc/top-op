@@ -15,12 +15,14 @@ from functools import partial
 
 import numpy as np
 import scipy.sparse as sp
+from scipy import ndimage
 from scipy.sparse.csgraph import connected_components
 
 from topop.core.fem import Assembler, rigid_body_modes, von_mises
 from topop.core.filters import DensityFilter, heaviside
 from topop.core.mma import MMA
 from topop.core.problem import (
+    Grid,
     IterationInfo,
     Problem,
     ProgressCallback,
@@ -582,6 +584,34 @@ def _plateau(window: list[IterationInfo]) -> bool:
         return False
     slope = float(np.polyfit(np.arange(c.size, dtype=np.float64), c, 1)[0]) if c.size > 1 else 0.0
     return max(0.0, -slope) * PLATEAU_AHEAD < PLATEAU_RTOL * abs(c[-1])
+
+
+def resample_density(
+    rho: np.ndarray,
+    grid: Grid,
+    active: np.ndarray,
+    new_grid: Grid,
+    fill: float,
+) -> np.ndarray:
+    """Trilinear resample of a density on `grid` (0 off `active`) onto `new_grid`'s element
+    centers in world coordinates (a warm start `x0`). Only active old cells contribute (the
+    weights are renormalized, so the part's skin does not fade); `fill` where none is near."""
+    # one ring of empty cells: points up to a cell beyond the outer centers still interpolate
+    act = np.pad(np.asarray(active, dtype=np.float64), 1)
+    vals = np.pad(np.where(active, np.asarray(rho, dtype=np.float64), 0.0), 1)
+    axes = [
+        (new_grid.origin[a] + new_grid.h * (np.arange(new_grid.shape[a]) + 0.5) - grid.origin[a])
+        / grid.h
+        + 0.5
+        for a in range(3)
+    ]
+    coords = np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
+    num = ndimage.map_coordinates(vals, coords, order=1, mode="constant", cval=0.0)
+    den = ndimage.map_coordinates(act, coords, order=1, mode="constant", cval=0.0)
+    out = np.full(den.shape, float(fill))
+    ok = den > 1e-6
+    out[ok] = np.clip(num[ok] / den[ok], 0.0, 1.0)
+    return out.reshape(new_grid.shape)
 
 
 def optimize(

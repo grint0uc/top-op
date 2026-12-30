@@ -32,7 +32,7 @@ from topop.core.export import (
     to_stl_bytes,
     to_vti_bytes,
 )
-from topop.core.optimize import optimize
+from topop.core.optimize import optimize, resample_density
 from topop.core.problem import IterationInfo
 from topop.core.selection import compute_facets, node_xyz, resolved_preview
 from topop.core.step import META_FACE_TO_FACET
@@ -616,11 +616,16 @@ class Session:
         progress: ProgressFn | None = None,
         cancel: threading.Event | None = None,
         max_iter: int | None = None,
+        warm_start: str | None = None,
     ) -> RunInfo:
         """Optimize synchronously; the result is stored (and persisted) like a server run.
 
-        `max_iter` overrides params.max_iter for this run only. ProjectInvalid (a ValueError
-        with `.issues`) if the project is not runnable; MemoryError above the memory cap.
+        `max_iter` overrides params.max_iter for this run only. `warm_start`: None/"off" starts
+        from uniform density; a run id starts from that run's density (resampled onto this
+        grid); "auto" from the newest converged run of this project that differs only in grid
+        resolution or keep-in/keep-out zones (else cold, see `warm_source`). ProjectInvalid (a
+        ValueError with `.issues`) if the project is not runnable; MemoryError above the
+        memory cap.
         """
         project, domain = self._domain(project_id)
         if max_iter is not None:
@@ -632,6 +637,18 @@ class Session:
             built = build_problem(project, domain.meshes_world, domain)
         except ProblemInvalid as exc:
             raise ProjectInvalid(exc.issues) from exc
+        src = None
+        if warm_start == "auto":
+            src = self.warm_source(project)
+        elif warm_start and warm_start != "off":
+            src = self.store.get_run(warm_start)
+        x0 = None
+        if src is not None:
+            res = self.store.run_result(src) if src.info.status in ("done", "cancelled") else None
+            if res is None:
+                raise ValueError(f"run {src.info.id} has no density result to warm-start from")
+            rho, grid, active, _ = res
+            x0 = resample_density(rho, grid, active, built.grid, float(project.params.volfrac))
         rec = self.store.new_run(project, built, VoxelStats(**built.stats))
         with self._run_lock:
             if rec.cancel.is_set():  # cancelled while waiting for the previous run
@@ -658,6 +675,7 @@ class Session:
                     built.problem,
                     built.params,
                     callback,
+                    x0=x0,
                     cancel=lambda: self._cancelled(rec, cancel),
                 )
             except MemoryError as exc:
@@ -671,16 +689,38 @@ class Session:
                 self._finish(rec, "error", f"run aborted ({type(exc).__name__})", outcome="error")
                 raise
             rho = result.rho if result.history else None
+            message = result.message
+            if src is not None:
+                note = f"warm-started from run {src.info.id}"
+                message = f"{message}; {note}" if message else note
             self._finish(
                 rec,
                 RESULT_STATUS.get(result.status, "error"),
-                result.message,
+                message,
                 time.perf_counter() - t0,
                 rho=rho,
                 outcome=result.status,
                 stress=result.stress,
             )
         return rec.snapshot()
+
+    def warm_source(self, project: Project) -> RunRecord | None:
+        """The newest finished, converged run of `project` with the same design mesh, material,
+        optimization params (run-control fields aside), loads and supports, whose grid or
+        keep-in/keep-out zones differ (coarse-to-fine, thicken_region/add_zone). None if there
+        is none: a changed load or support makes the old layout a bad start, and an identical
+        set-up re-runs cold so that it gives the same result."""
+        key = _warm_key(project)
+        for rec in reversed(self.store.list_runs()):
+            if rec.info.project_id != project.id or rec.info.status != "done":
+                continue
+            if rec.info.outcome != "converged" or _warm_key(rec.project) != key:
+                continue
+            same_grid = rec.project.grid == project.grid
+            if same_grid and rec.project.ref_models == project.ref_models:
+                return None
+            return rec
+        return None
 
     @staticmethod
     def _cancelled(rec: RunRecord, extra: threading.Event | None) -> bool:
@@ -1422,6 +1462,25 @@ __all__ = [
     "parse_selection",
     "pretty_json",
 ]
+
+
+# params that change how a run is computed or stopped, not the optimum it heads for
+_RUN_CONTROL = {"max_iter", "tol", "solver", "dtype", "density_every"}
+
+
+def _warm_key(p: Project) -> str:
+    """What must match for a run's density to be a good start for another (`warm_source`)."""
+    items = {"id", "name"}
+    return json.dumps(
+        {
+            "design": p.design_mesh.model_dump() if p.design_mesh is not None else None,
+            "material": p.material.model_dump(),
+            "params": p.params.model_dump(exclude=_RUN_CONTROL),
+            "loads": [ld.model_dump(exclude=items) for ld in p.loads],
+            "supports": [sp.model_dump(exclude=items) for sp in p.supports],
+        },
+        sort_keys=True,
+    )
 
 
 def _finite_vec(v: Sequence[float], n: int, what: str) -> np.ndarray:
