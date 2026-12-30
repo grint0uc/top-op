@@ -1,4 +1,4 @@
-"""MCP server (stdio) over `topop.agent.Session`: drive the whole workflow without the GUI.
+"""MCP server (stdio) over `topop.agent.Session`: the whole workflow as tools.
 
 Every tool returns plain JSON-able dicts (or an `Image`); failures raise `ToolError` so the model
 sees the real message. Tool docstrings are the agent's manual.
@@ -71,7 +71,7 @@ to talk about the part:
            wall thickness, normal), nodes, blobs; keep-in cells belong to their B#, not to an R#
 WORKFLOW
 1. load_mesh (or open_sample / load_case) -> create_project -> show_model(project_id). Always show
-   the model before setting up loads, and again after every change worth seeing.
+   the model before setting up loads; the open viewer then follows your edits by itself.
 2. Ask the user which surfaces carry the loads and which are fixed: they click them in the viewer
    or name them ("S3 is bolted, push down on S7"). Call get_selection to read what they clicked
    (labels plus geometry); never guess a surface the user can point at.
@@ -81,9 +81,10 @@ WORKFLOW
    distribution="area" for a pressure on a face, "bearing" for a pin in a hole. If add_load
    returns an "error", the load cannot be applied: remove it and add it differently.
    Raw selections (normal / plane / box ...) remain for things no surface covers.
-4. voxel_stats (size, est_total_s, warnings) -> run (coarse first: 30-40 elements, or max_iter 4 as
-   a smoke test) -> read the run's message, checks and warnings (separate bodies, floating keep-ins,
-   loads on void, sealed cavities) -> show_model(run_id=...) to show the result and its R# regions.
+4. voxel_stats (size, est_typical_s, warnings) -> run (coarse first: 30-40 elements, or max_iter 4
+   as a smoke test; a finer re-run warm-starts from it) -> read the run's message, checks, warnings
+   (separate bodies, floating keep-ins, loads on void, sealed cavities) and `strength` ->
+   show_model(run_id=...) to show the result and its R# regions.
 5. Discuss the result by R#: lengths, thicknesses, which members join (list_entities kind="regions",
    describe_entity). To keep or reinforce a member: thicken_region(project_id, "R2", extra=...)
    locks it as solid (a new keep_in body B#); mode="keep_out" forbids material there. Then re-run.
@@ -126,7 +127,7 @@ raw file's, which only agree while the design_transform is the identity. Facet i
  sphere   {"kind":"sphere","center":[x,y,z],"radius":r}
  cylinder {"kind":"cylinder","center":[x,y,z],"radius":r,"height":h,"axis":"z"}   axis is x|y|z or a
           vector; the height runs along the axis, centred on `center`
- faces    {"kind":"faces","face_ids":[...]}   raw triangle ids (what the GUI produces); avoid
+ faces    {"kind":"faces","face_ids":[...]}   raw triangle ids; avoid
 mesh_id (faces/facets/normal) defaults to "design", the project's design mesh ("ref:<id>" = a reference model).
 Primitives pick the SURFACE grid nodes inside them ("surface_only": false adds interior nodes).
 Canonical primitive form (what is stored): "transform" = 16 floats COLUMN-MAJOR (three.js
@@ -993,11 +994,13 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Voxelize the project (cached) and report: grid shape nx,ny,nz and voxel size h, n_active
         elements (free / passive solid / passive void), nodes, dofs, estimated memory (bytes),
         est_sec_per_iter, est_total_s (max_iter iterations plus set-up: an upper bound) and
-        est_typical_s (a run that stops on the objective plateau, at about 70 % of max_iter, 85 %
-        with heaviside: quote this one as the expected time), plus warnings (non-watertight mesh, disconnected parts, keep_in/keep_out
+        est_typical_s (a cold run that stops on the objective plateau, at about 70 % of max_iter,
+        85 % with heaviside: quote this one as the expected time; a warm-started re-run usually
+        stops sooner), plus warnings (non-watertight mesh, disconnected parts, keep_in/keep_out
         bodies B# that cover nothing, too many elements, loads/supports that resolve to nothing,
         symmetry planes the loads/supports/keep-ins do not respect, and notes on parameters such
-        as the mma optimizer being forced by a stress_limit or where the overhang base plate is).
+        as an rmin that does not filter or is too large, the mma optimizer being forced by a
+        stress_limit or where the overhang base plate is).
         The time estimate counts the load cases, stress_limit (about x2), mma, overhang,
         heaviside, slender domains and low volfrac, for an otherwise idle 4-core machine: other
         jobs on the machine slow it down proportionally. Halving elements_along_longest cuts the
@@ -1313,10 +1316,11 @@ def create_server(session: Session | None = None) -> MCPServer:
         once per project) and list its numbered entities: surfaces S#, bodies
         B#, loads L#, supports F#, and the result regions R# of the latest finished run (or of
         run_id). The user clicks entities to select them; read that with get_selection. Call it
-        right after create_project, after adding loads/supports, and after a run. project_id
-        defaults to the run's project, else the most recently changed project. select = labels
-        to highlight for the user (e.g. "S3,S7"; replaces the current selection). The text result
-        lists every entity and gives the viewer URL."""
+        once per project and after a run; an open viewer follows later edits (loads, supports,
+        zones) by itself within a few seconds, no reload needed. project_id defaults to the run's
+        project, else the most recently changed project. select = labels to highlight for the
+        user (e.g. "S3,S7"; replaces the current selection). The text result lists every entity
+        and gives the viewer URL."""
         pid = _project_for(project_id, run_id)
         if select:
             ent.write_selection(session.store, pid, select, run_id, source="ai")
@@ -1421,11 +1425,12 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def get_selection(project_id: str | None = None) -> dict:
-        """What the user has selected in the viewer: labels in click order,
-        each with its entity row (geometry, ids), when it was set and by whom (viewer | ai), and
-        `stale` labels that no longer exist (a load was removed, a new run renumbered R#). Call it
-        whenever the user says "this", "these", "the one I clicked". project_id defaults to the
-        most recently changed project."""
+        """What the user has selected in the viewer: `labels` (current labels, click order) with
+        their rows under `entities` (geometry, ids), `updated_at` and `source` (viewer | ai).
+        A pick follows its entity: `renamed` {old: new} when its label shifted after a removal;
+        `stale` lists picks whose entity is gone (left out of `labels`). Call it whenever the user
+        says "this", "these", "the one I clicked". project_id defaults to the most recently
+        changed project."""
         pid = project_id or session.default_project().id
         out = session.selection(pid)
         if not out["labels"]:

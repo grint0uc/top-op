@@ -135,7 +135,7 @@ base plate with four bolt holes and an upright wall with one Ø12 hole).
 >
 > **You:** Keep R1 as it is and run finer, then export it.
 >
-> **Claude** (calls `thicken_region("R1")`, `set_grid`, `run`, `export_stl(trim=true)`): ...
+> **Claude** (calls `thicken_region("R1")`, `set_grid`, `run`, `export_stl`): ...
 
 Other things to say: "fix the four bolt holes instead", "the slot B2 must stay empty", "make it
 mirror-symmetric", "limit von Mises to 150 MPa", "it will be printed upright along +Z", "turn the
@@ -193,8 +193,8 @@ casting).
 uv run topop describe examples/bracket.stl                    # bbox + facet table (planes, cylinders/holes)
 uv run topop describe examples/bracket.stl --png bracket.png  # plus a preview render
 uv run topop run examples/cantilever.json --max-iter 3 --out out/cantilever   # smoke test, ~2 s
-uv run topop run examples/bracket.json --out out/bracket      # 40 iterations, ~17 s on 4 cores
-uv run topop run examples/bracket.json --symmetry y --trim --out out/sym   # mirror-symmetric, clipped to the CAD
+uv run topop run examples/bracket.json --out out/bracket      # 34 iterations, ~10 s on 4 cores
+uv run topop run examples/bracket.json --symmetry y --material PLA --out out/sym   # mirror-symmetric, safety factor
 uv run topop run examples/cantilever.json --stress-limit 0.1 --out out/s   # stress-constrained (MMA)
 uv run topop run bracket --out out/sample                     # a built-in sample (topop samples lists them)
 uv run topop struts out/bracket                               # turn the result into round struts
@@ -206,8 +206,9 @@ A case file is the project JSON with meshes given as file `path`s; see `examples
 re-runs as a case). Exit codes: 0 done, 1 failed, 2 invalid case or arguments, 3 out of memory.
 Overrides: `--max-iter`, `--resolution`, `--threshold`, `--smooth`, `--optimizer oc|mma`,
 `--stress-limit`, `--overhang +z` (write `--overhang=-z` for negative directions),
-`--symmetry AXIS[=POS]` (repeatable), `--trim`, `--quiet`. `topop struts` reads a run directory and
-writes `struts.stl`, `struts.png` and `struts.json` (`--mode layout|skeleton`; `topop struts --help`).
+`--symmetry AXIS[=POS]` (repeatable), `--material PRESET` / `--yield-strength` (strength verdict),
+`--no-trim` (default: clipped to the CAD surface), `--no-drop-debris`, `--fill-cavities`,
+`--quiet`. `topop struts` reads a run directory and writes `struts.stl`, `struts.png` and `struts.json` (`--mode layout|skeleton`; `topop struts --help`).
 Every command has `--help`. Unless a valid licence key is active, `topop run` and `topop serve`
 print one non-commercial notice line on stderr; nothing else changes.
 

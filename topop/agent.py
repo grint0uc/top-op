@@ -1,7 +1,7 @@
 """Headless top-op session: the one API behind `topop run`, `topop describe` and `topop mcp`.
 
 No HTTP. A `Session` wraps the same `Store` as `topop serve` (same `TOPOP_DATA_DIR` default), so
-meshes, projects and finished runs are shared between the GUI and the agent interface.
+meshes, projects and finished runs are shared between the viewer server and the agent interface.
 """
 
 from __future__ import annotations

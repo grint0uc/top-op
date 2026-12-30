@@ -38,8 +38,8 @@ quote the labels back ("S3 and S7, the two bolt holes").
    or correct. Do not guess loads silently.
 3. **Create them.** `add_support` and `add_load`, selecting by surface label (`target="S3,S5"`) or
    facet id (see the tool descriptions for the selection kinds). Check each one resolved to a sensible node count
-   (`voxel_stats`, or the node count in the tool result) and call `show_model` again so the new
-   L#/F# labels appear.
+   (`voxel_stats`, or the node count in the tool result). The open viewer shows the new L#/F#
+   within a few seconds by itself: no reload and no new `show_model` needed.
 4. **Keep-outs and rules.** Ask whether any region must stay solid (mounting faces) or empty
    (clearance for a bolt head, a shaft): `add_zone` makes a box, sphere or cylinder keep-in /
    keep-out zone (a new B#); a loaded mesh can also be a reference part (`add_ref_model`).
@@ -53,10 +53,12 @@ quote the labels back ("S3 and S7, the two bolt holes").
    then refine (60-100) for a real result. Thin plates and small holes need more: when
    `voxel_stats` warns that most of the part is 1-2 element layers thick or a loaded hole is a few
    voxels wide, `set_grid` to the elements_along_longest it suggests (memory permitting).
-   `run`, then `show_model` / `result_preview` (trimmed like the export) to show it.
+   `run`, then `show_model` / `result_preview` (trimmed like the export) to show it. Quote the
+   expected time from est_typical_s; a finer or re-zoned re-run warm-starts from the coarse run.
 6. **Discuss the result by region.** Refer to R# labels: which members carry the load, which look
-   thin, where the stress peaks (`result_stress_summary`). Adjust volume fraction, loads or zones
-   and re-run on request.
+   thin, where the stress peaks (`result_stress_summary`). Whether it holds: with a material
+   (`set_material`, confirm the units) the run's strength block gives a safety factor and a verdict.
+   Adjust volume fraction, loads or zones and re-run on request.
 7. **Export.** `export_stl` or `export_files`; give the user the file path. They trim to the
    CAD surface by default (exact holes and mounting faces, keep-ins kept, keep-outs cleared) when
    the design mesh is watertight; a warning says when they could not.

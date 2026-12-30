@@ -82,15 +82,17 @@ The toolbar buttons are icons; hover over one to see its name.
 | **Ghost** | translucent part: see through it |
 | **Result** | show the optimized result (after a run) |
 | **Density** | show the density as cubes, with a threshold slider in the status bar (after a run) |
-| **Reload** (circular arrow, right) | load the model again, for example after Claude changed it |
+| **Reload** (circular arrow, right) | load the model again (rarely needed: the viewer follows Claude's changes by itself) |
 | **List** (left) | the feature tree on the left: Parts (B1 and its Surfaces), Bodies, Loads, Supports, Regions. Click a group heading to fold it. Tab to an entry and press Enter to select it; the arrow keys move up and down the tree, Left and Right fold and unfold a group |
 
 Tags on the far side of the part are hidden unless selected; load and support tags always show (with a
 dashed leader when behind the part). The viewer fills the browser window in one light theme.
 
 While a run goes, the viewer shows the iteration count and the density forming, with the part
-ghosted. When the run finishes it loads the result and its R# labels. The viewer does not
-notice changes Claude makes later; press reload, or ask Claude to show the model again.
+ghosted. When the run finishes it loads the result and its R# labels. Loads, supports and zones
+that Claude adds or removes appear within a few seconds, without a reload; the camera and the
+Result / Density / Ghost toggles stay as you left them. Your picks follow their entity when the
+labels shift (after L1 is removed, the old L2 is the new L1).
 
 Very large parts are simplified for display ("Display simplified" appears). The
 numbers and the study are not affected.
@@ -110,7 +112,8 @@ The numbers below are what top-op really shows for it.
    Claude calls `open_sample("bracket")` and `show_model`. You see 13 surfaces. S1 is the underside
    of the base plate, S3 the outer face of the wall, S9 the Ø12 hole through the wall and S10-S13
    the four Ø6 bolt holes. The sample is already set up: F1 fixes the two bolt holes next to the
-   wall (S11, S13) in X, Y and Z; L1 pushes 100 N in +X on the pin hole S9. B2 is the keep-out
+   wall (S11, S13) in X, Y and Z; L1 is a pin in the hole S9 that pulls 100 N down (-Z), as a
+   bearing load on the side of the bore it presses on. B2 is the keep-out
    cable slot; B3 (bosses around the two bolt holes) and B4 (an eye around the pin hole) are
    keep-in zones, so they stay solid.
 
@@ -125,9 +128,10 @@ The numbers below are what top-op really shows for it.
 
    > Run it.
 
-   The sample stops after 40 iterations (10-25 s on the shared 4-core machine these docs were
-   written on). In the viewer the density forms live. Compliance falls from about 1.08 million to
-   about 57 600 and flattens, and the volume sits at 30 %.
+   The sample stops after 34 iterations (8-20 s on the shared 4-core machine these docs were
+   written on). In the viewer the density forms live. Compliance falls from about 66 700 to
+   about 6 260 and flattens, and the volume sits at 30 %. Claude also reports how stiff the part
+   cut at density 0.5 is and, once you name a material, whether it holds (a safety factor).
 
 4. **Look at the result.** Claude calls `show_model(run_id=...)`. The result is coloured by region:
    6 members (R1-R6) and 1 node (R7), where they meet at the foot of the wall. Click **Density**
@@ -135,15 +139,17 @@ The numbers below are what top-op really shows for it.
 
    > Which members carry most of the load? Is anything too thin?
 
-   Claude answers from the region list (R1 is 40 long and about 9.5 thick; R2 is as long but
-   narrows to 4 at its thinnest point) and can call `result_stress_summary` for the peak stress.
+   Claude answers from the region list (R1 is 43 long and about 9 thick but narrows to 4 at its
+   thinnest point; R2 is 40 long and 8 at its thinnest) and can call `result_stress_summary` for
+   the peak stress.
 
 5. **Export.**
 
-   > Export it trimmed to the CAD surface with a little smoothing, to /home/me/parts/bracket.stl.
+   > Export it with a little smoothing, to /home/me/parts/bracket.stl.
 
-   Claude calls `export_stl(trim=true, smooth=2)`. Paths must be absolute (the top-op server does
-   not know your current folder).
+   Claude calls `export_stl(smooth=2)`. The export is trimmed to the CAD surface by default, so
+   the bolt and pin holes keep their exact size, the bosses and the eye stay, and the slot stays
+   open. Paths must be absolute (the top-op server does not know your current folder).
 
 The other samples are a **cantilever** (clamped at one end, loaded at the tip) and a **simply
 supported beam** (a fixed end, a roller and a load at mid-span).
@@ -251,7 +257,7 @@ show PNG views (`result_preview`).
 
 ### 7. Export
 
-> Export it to /home/me/parts/mount_opt.stl, trimmed to the CAD surface.
+> Export it to /home/me/parts/mount_opt.stl.
 
 See [Exporting and using the result](#exporting-and-using-the-result).
 
@@ -321,8 +327,11 @@ Ask for:
 
 - **STL**: the result surface. **Smoothing** (0-10 passes) rounds off the voxel steps but shrinks
   thin members. **Fill cavities** makes sealed internal voids solid. The reply counts separate
-  shells. **Trim to CAD** intersects the result with your original part, so mounting faces
-  and hole walls stay exact (it needs a watertight part). Use both for printing.
+  shells. The STL is **trimmed to CAD** by default when your part is watertight: the result is
+  intersected with your original part plus its keep-in zones, minus the keep-out zones, so
+  mounting faces and hole walls stay exact and a keep-in never fills a hole of the part. Ask for
+  an untrimmed export to get the raw voxel surface. Tiny loose specks that carry nothing are left
+  out (ask to keep them).
 - **All files** into a folder: `result.stl`, `result.png`, `result.vti` (density and stress for
   [ParaView](https://www.paraview.org)), `density.npz` (raw arrays for your own scripts) and
   `run.json` (the set-up and run, which `topop run run.json` re-runs).
