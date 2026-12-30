@@ -9,6 +9,7 @@ import functools
 import inspect
 import sys
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +31,13 @@ from topop.agent import (
     parse_selection,
     pretty_json,
 )
-from topop.server.build import core_load, resolve_sel, typical_total_seconds
+from topop.server.build import (
+    TYPICAL_STOP,
+    TYPICAL_STOP_PROJECTION,
+    core_load,
+    resolve_sel,
+    typical_total_seconds,
+)
 from topop.server.schemas import (
     IDENTITY,
     LoadSpec,
@@ -247,6 +254,32 @@ def _stored_outcome(info: RunInfo) -> dict:
         except ValueError:
             pass
     return out
+
+
+def _typical_stop(params: Any) -> float:
+    return TYPICAL_STOP_PROJECTION if params.heaviside else TYPICAL_STOP
+
+
+def progress_message(r: Any, total: int, typical: int, elapsed: float, t_iters: list) -> str:
+    """Text of the per-iteration progress notification: the iterate, then elapsed time, s/it
+    (median of the last 3) and the time left to a typical plateau stop (`typical` iterations)
+    and to max_iter."""
+    msg = f"it {r.it}/{total}: compliance {r.compliance:.4g}, volume {r.volume:.3f}"
+    if r.stress_max is not None:
+        msg += f", stress_max {r.stress_max:.4g}"
+    recent = sorted(t_iters[-3:])
+    spi = recent[len(recent) // 2] if recent else 0.0
+    left = max(0, total - r.it) * spi
+    msg += f"; {_duration(elapsed)} elapsed, {spi:.2g} s/it"
+    if r.it < typical:
+        msg += f", ~{_duration((typical - r.it) * spi)} left (at most {_duration(left)})"
+    else:
+        msg += f", at most {_duration(left)} left"
+    return msg
+
+
+def _duration(s: float) -> str:
+    return f"{s:.0f} s" if s < 120 else f"{s / 60:.1f} min"
 
 
 def summarize_run(session: Session, info: RunInfo) -> dict:
@@ -835,10 +868,19 @@ def create_server(session: Session | None = None) -> MCPServer:
     # ---- running --------------------------------------------------------------------------------
 
     @tool()
-    async def run(project_id: str, max_iter: int | None = None, ctx: Context | None = None) -> dict:
-        """Run the optimization and wait for it (minutes for large grids; progress notifications are
-        sent per iteration). max_iter overrides params.max_iter for this run only (e.g. 4 for a quick
-        smoke test). Returns status (done | cancelled | error), outcome (converged | max_iter) and
+    async def run(
+        project_id: str,
+        max_iter: int | None = None,
+        warm_start: str = "auto",
+        ctx: Context | None = None,
+    ) -> dict:
+        """Run the optimization and wait for it (minutes for large grids; a progress notification per
+        iteration with elapsed time, s/it and the time left). max_iter overrides params.max_iter for
+        this run only (e.g. 4 for a quick smoke test). warm_start: "auto" (default) starts from the
+        density of this project's newest converged run when only the grid or keep-in/keep-out zones
+        changed since (coarse-to-fine, thicken_region/add_zone: fewer iterations), else from
+        uniform density; "off" always starts uniform; a run_id starts from that run's density. The
+        message then says "warm-started from run <id>". Returns status (done | cancelled | error), outcome (converged | max_iter) and
         message (how it stopped: max change below tol, or the objective plateau with the number of
         cells still moving; "projection unfinished" when heaviside had no time to reach beta 64;
         stress and symmetry notes), compliance first/last (should fall and flatten), volume
@@ -859,20 +901,23 @@ def create_server(session: Session | None = None) -> MCPServer:
         Raises with the issue list if the project is not runnable (no loads/supports, a
         selection that resolves to 0 nodes, ...)."""
         cancel = threading.Event()
-        total = max_iter or session.get_project(project_id).params.max_iter
+        params = session.get_project(project_id).params
+        total = max_iter or params.max_iter
+        typical = round(_typical_stop(params) * total)
+        t0 = time.monotonic()
+        t_iters: list[float] = []
 
         def progress(r) -> None:
             if ctx is None:
                 return
-            msg = f"it {r.it}: compliance {r.compliance:.4g}, volume {r.volume:.3f}"
-            if r.stress_max is not None:
-                msg += f", stress_max {r.stress_max:.4g}"
+            t_iters.append(r.t_iter)
+            msg = progress_message(r, total, typical, time.monotonic() - t0, t_iters)
             # best effort: never fail a run because a notification could not be sent
             with contextlib.suppress(Exception):
                 anyio.from_thread.run(ctx.report_progress, r.it, total, msg)
 
         def work() -> RunInfo:
-            return session.run(project_id, progress, cancel, max_iter)
+            return session.run(project_id, progress, cancel, max_iter, warm_start=warm_start)
 
         try:
             info = await anyio.to_thread.run_sync(work, abandon_on_cancel=True)

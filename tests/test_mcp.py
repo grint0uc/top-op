@@ -152,6 +152,9 @@ def test_full_workflow(examples_dir, tmp_path):
 
         async def on_progress(progress, total, message):
             seen.append((progress, total))
+            messages.append(message)
+
+        messages = []
 
         res = await agent.client.call_tool(
             "run", {"project_id": pid, "max_iter": 4}, progress_callback=on_progress
@@ -163,6 +166,8 @@ def test_full_workflow(examples_dir, tmp_path):
         assert run["compliance"]["last"] < run["compliance"]["first"]
         assert run["volume"] == pytest.approx(0.3, abs=1e-3)
         assert seen[-1] == (4, 4)  # one progress notification per iteration
+        assert messages[0].startswith("it 1/4: compliance ") and " elapsed, " in messages[0]
+        assert " s/it" in messages[-1] and messages[-1].endswith("at most 0 s left")
         # max_iter was for this run only
         project_after = await agent("get_project", project_id=pid)
         assert project_after["params"]["max_iter"] == 50
@@ -555,3 +560,19 @@ def test_describe_step_mesh_in_the_project_frame(examples_dir):
             assert w.get("radius") == r.get("radius") and w["normal"] == r["normal"]
 
     drive(scenario)
+
+
+def test_progress_message_reports_elapsed_rate_and_time_left():
+    from types import SimpleNamespace
+
+    from topop.mcp_server import progress_message
+
+    r = SimpleNamespace(it=10, compliance=12.345, volume=0.3, stress_max=None)
+    msg = progress_message(r, 100, 70, 31.0, [0.5, 2.0, 0.4, 0.6, 0.5])
+    # median of the last 3 t_iter (0.4, 0.6, 0.5) = 0.5 s/it: 60 its to a plateau, 90 to max_iter
+    assert msg == (
+        "it 10/100: compliance 12.35, volume 0.300; 31 s elapsed, 0.5 s/it, ~30 s left (at most 45 s)"
+    )
+    r.it, r.stress_max = 80, 3.5
+    msg = progress_message(r, 100, 70, 200.0, [3.0, 3.0, 3.0])
+    assert msg.endswith(", stress_max 3.5; 3.3 min elapsed, 3 s/it, at most 60 s left")
