@@ -1866,7 +1866,8 @@ class Session:
         return out
 
     def selection(self, project_id: str) -> dict:
-        """What the viewer has selected (labels + entity rows; `stale` = labels that vanished)."""
+        """What the viewer has selected: current labels + entity rows; `stale` = picks whose
+        entity is gone, `renamed` = {old: new} for picks whose label shifted after a removal."""
         return ent.selection_details(self.store, project_id)
 
     # ---- case files ---------------------------------------------------------------------------

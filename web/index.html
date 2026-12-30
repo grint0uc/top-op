@@ -50,9 +50,10 @@
         </div>
         <button type="button" id="b-clear" class="link" hidden>Clear</button>
         <span class="grow"></span>
-        <div id="density" class="slider" hidden>
+        <div id="density" class="slider" hidden title="Which density cells are drawn. The result surface and the exported STL use 0.50 (the mark on the track).">
           <label for="thr">Density &ge; <output id="thr-out" for="thr">0.50</output></label>
-          <input type="range" id="thr" min="0.05" max="0.95" step="0.05" value="0.5" />
+          <input type="range" id="thr" min="0.05" max="0.95" step="0.05" value="0.5" list="thr-marks" />
+          <datalist id="thr-marks"><option value="0.5"></option></datalist>
         </div>
         <span id="progress" class="progress" role="status" hidden></span>
         <span id="measure" class="measure"></span>

@@ -1,6 +1,7 @@
 // Unit tests of the label helpers (no browser needed).
 import { expect, test } from '@playwright/test';
 import { b64f32, b64u32, compressLabels, kindOf, num, sortLabels, toggleLabel, vec } from '../src/labels';
+import { DENSITY_RAMP, PALETTE } from '../src/scene/colors';
 
 test('kinds and ordering: S, B, L, F, R, then by number', () => {
   expect(kindOf('S12')).toBe('S');
@@ -41,4 +42,10 @@ test('number formatting for tooltips', () => {
   expect(num(null)).toBe('-');
   expect(vec([0, 0, -1])).toBe('(0, 0, -1)');
   expect(vec([1e-12, 1, 0])).toBe('(0, 1, 0)');
+});
+
+test('density voxels never take the support colour (nor anything near it)', () => {
+  const rgb = (h: number) => [(h >> 16) & 255, (h >> 8) & 255, h & 255];
+  const dist = (a: number, b: number) => Math.hypot(...rgb(a).map((v, k) => v - rgb(b)[k]!));
+  for (const c of DENSITY_RAMP) expect(dist(c, PALETTE.support)).toBeGreaterThan(90);
 });

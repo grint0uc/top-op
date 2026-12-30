@@ -1,7 +1,7 @@
 // The viewer's only channel: the REST API of the server that serves the page at /viewer (`topop serve`, or the
 // in-process server `show_model` starts in the MCP server). Routes: topop/server/routes_entities.py, plus the
 // project and run lists.
-import type { RunProgress, Selection, ViewerState } from './types';
+import type { Revision, RunProgress, Selection, ViewerState } from './types';
 
 export interface ProjectInfo {
   id: string;
@@ -40,6 +40,11 @@ export class Api {
     const q = new URLSearchParams({ max_bytes: String(maxBytes) });
     if (runId) q.set('run_id', runId);
     return this.get<ViewerState>(`/api/projects/${encodeURIComponent(projectId)}/viewer-state?${q}`);
+  }
+
+  /** Cheap: the project's change stamp and the selection's. */
+  revision(projectId: string): Promise<Revision> {
+    return this.get<Revision>(`/api/projects/${encodeURIComponent(projectId)}/revision`);
   }
 
   getSelection(projectId: string): Promise<Selection> {
