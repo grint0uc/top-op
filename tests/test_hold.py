@@ -74,6 +74,22 @@ def test_solid_compliance_is_dropped_when_the_cut_loses_the_load():
     assert r.solid_broken and r.solid_compliance is None and r.compliance > 0
 
 
+def test_solid_cut_of_a_float32_iterative_run_is_never_a_bogus_number(monkeypatch):
+    # 5 iterations: the cut has a floating piece; float32 cannot hold its Emin / E contrast
+    pb = benchmarks.cantilever(12, 6, 2)
+    base = dataclasses.replace(benchmarks.cantilever_params(), max_iter=5)
+    ref = optimize(pb, dataclasses.replace(base, solver="direct"))
+    assert ref.solid_broken and ref.solid_compliance is None
+    r = optimize(pb, dataclasses.replace(base, solver="amg", dtype="float32"))
+    assert r.solid_broken and r.solid_compliance is None  # was 0.56 against a grey 301
+    # above DIRECT_MAX_DOFS the run's own solver must reach its tolerance, else no number
+    monkeypatch.setattr("topop.core.optimize.DIRECT_MAX_DOFS", 0)
+    with pytest.warns(UserWarning):  # the solver's own CG breakdown notes
+        r = optimize(pb, dataclasses.replace(base, solver="amg", dtype="float32"))
+    assert r.solid_unconverged and r.solid_compliance is None and not r.solid_broken
+    assert r.compliance > 0
+
+
 # ---- materials ----------------------------------------------------------------------------------
 
 
@@ -91,6 +107,58 @@ def test_presets_and_verdicts():
     stored = {"name": "PLA", "E": 3500.0, "nu": 0.36, "yield": 50.0}
     assert materials.resolve(stored, 3500.0, 0.36)["yield"] == 50.0
     assert "yield" not in materials.resolve(stored, 3000.0, 0.36)  # E changed since
+    # a custom E / yield is in the user's units: no "N, mm, MPa" label
+    custom = {"name": "custom", "E": 70.0, "nu": 0.3, "yield": 0.3}
+    assert "units" not in materials.resolve(custom, 70.0, 0.3)
+    assert materials.resolve(stored, 3500.0, 0.36)["units"] == "N, mm, MPa"
+    # the printed number never contradicts the verdict's threshold
+    assert "safety factor 1.99 (< 2)" in materials.verdict(1.996, 1.0)[1]
+    assert materials.verdict(2.0, 1.0)[1] == "holds: safety factor 2 against yield"
+    assert "peak stress is 1.01 x yield" in materials.verdict(0.999, 1.0)[1]
+    assert "peak stress is 1.04 x yield" in materials.verdict(0.96, 1.0)[1]
+
+
+def test_default_E_passed_explicitly_stays_not_set(examples_dir):
+    s = Session()
+    mesh = s.load_mesh(examples_dir / "cantilever.stl")
+    pid = s.create_project(ProjectIn.model_validate({"design_mesh": {"mesh_id": mesh.id}})).id
+    s.set_material(pid, E=1.0, nu=0.3)
+    assert s.material(pid)["name"] == "not set"
+    s.set_material(pid, nu=0.33)
+    assert s.material(pid) == {"name": "not set", "E": 1.0, "nu": 0.33}
+    s.set_material(pid, yield_strength=20.0)  # a yield means the user chose E = 1 units
+    assert s.material(pid) == {"name": "custom", "E": 1.0, "nu": 0.33, "yield": 20.0}
+    s.set_material(pid, E=1.0)
+    assert s.material(pid)["name"] == "custom"
+
+
+def test_min_feature_edit_is_all_or_nothing(examples_dir, monkeypatch):
+    s = Session()
+    mesh = s.load_mesh(examples_dir / "cantilever.stl")
+    pid = s.create_project(ProjectIn.model_validate({"design_mesh": {"mesh_id": mesh.id}})).id
+    s.set_grid(pid, elements_along_longest=30)
+    s.set_params(pid, min_feature=12.0)
+    before = s.get_project(pid)
+
+    def boom(project_id):
+        raise MemoryError("voxelization")
+
+    monkeypatch.setattr(s, "_domain", boom)
+    with pytest.raises(MemoryError):
+        s.set_grid(pid, elements_along_longest=60)
+    with pytest.raises(MemoryError):
+        s.set_params(pid, min_feature=4.0)
+    after = s.get_project(pid)
+    assert after.grid == before.grid and after.params == before.params
+    assert s.min_feature(pid) == 12.0
+
+
+def test_rmin_below_one_and_a_half_warns():
+    from topop.agent import rmin_warning
+
+    assert "barely filters" in rmin_warning(1.01)
+    assert "no filter" in rmin_warning(1.0)
+    assert rmin_warning(1.5) is None and rmin_warning(3.0) is None
 
 
 def test_session_material_presets_yield_and_min_feature(examples_dir):
@@ -183,6 +251,7 @@ def test_mcp_run_reports_strength_solid_compliance_and_displacement(examples_dir
         assert st["verdict"].split(":")[0] in ("holds", "marginal", "does NOT hold")
         assert st["max_displacement"] > 0
         assert 0 < out["compliance"]["solid"] < out["compliance"]["last"]
+        assert out["compliance"]["grey"] > out["compliance"]["solid"]
         assert out["grey_fraction"] > 0.15
         assert any("compare runs by compliance.solid" in w for w in out["warnings"])
         assert out["grid"]["min_member"] == pytest.approx(2 * 2.0 * out["grid"]["h"], rel=1e-4)
@@ -240,15 +309,32 @@ def test_mcp_material_and_rmin_validation(examples_dir):
             E=1000.0,
             yield_strength=30.0,
         )
-        assert made["material"] == {
-            "name": "custom", "E": 1000.0, "nu": 0.3, "yield": 30.0, "units": "N, mm, MPa"
-        }  # fmt: skip
+        assert made["material"] == {"name": "custom", "E": 1000.0, "nu": 0.3, "yield": 30.0}
         pid = made["project_id"]
+        # a bad material is refused before anything is stored: no orphan projects
+        n = len((await agent("list_projects"))["projects"])
+        assert "nu" in await agent.fails(
+            "create_project", name="x", design_mesh_id=mesh["id"], nu=0.7
+        )
+        assert "yield_strength" in await agent.fails(
+            "create_project", name="x", design_mesh_id=mesh["id"], yield_strength=-5.0
+        )
+        assert len((await agent("list_projects"))["projects"]) == n
+        # the old defaults passed explicitly are still no material
+        dflt = await agent("create_project", name="d", design_mesh_id=mesh["id"], E=1.0, nu=0.3)
+        assert dflt["material"]["name"] == "not set" and "units" not in dflt["material"]
         assert "no filter" in await agent.fails("set_params", project_id=pid, rmin=0.9)
+        assert "barely filters" in (await agent("set_params", project_id=pid, rmin=1.2))["warning"]
         p = await agent("set_params", project_id=pid, min_feature=8.0)
-        assert p["min_feature"] == 8.0 and p["params"]["rmin"] > 1.5
+        assert p["min_feature"] == 8.0 and p["params"]["rmin"] > 1.5 and "warning" not in p
+        # the per-project state shows where an agent looks, and set_grid says what it rescaled
+        got = await agent("get_project", project_id=pid)
+        assert got["material"]["yield"] == 30.0 and got["min_feature"] == 8.0
+        g = await agent("set_grid", project_id=pid, elements_along_longest=40)
+        assert g["min_feature"] == 8.0 and g["rmin"] == pytest.approx(8.0 / (2 * 60 / 40), rel=1e-4)
         p = await agent("set_params", project_id=pid, min_feature=0)
         assert "min_feature" not in p
+        assert "min_feature" not in await agent("get_project", project_id=pid)
         m = await agent("set_material", project_id=pid, material="Al6061")
         assert m["material"]["E"] == 68900.0 and m["material"]["yield"] == 276.0
 
@@ -278,3 +364,39 @@ def test_mcp_warns_when_a_stress_limit_is_missed(examples_dir):
         assert out["strength"]["verdict"].startswith("unreliable")
 
     drive(scenario)
+
+
+class _Summary:
+    def __init__(self, **ss):
+        self.ss = {"max": 30.0, "location": [1.0, 2.0, 3.0], "material": {"name": "not set"}, **ss}
+
+    def stress_summary(self, run_id):
+        return self.ss
+
+
+def _miss(**ss) -> str:
+    from topop.mcp_server import _strength
+
+    out = {"constraint": 0.5}
+    info = type("Info", (), {"id": "r1"})()
+    _strength(_Summary(stress_limit=10.0, max_over_limit=3.0, **ss), info, out)
+    (msg,) = [w for w in out["warnings"] if "NOT met" in w]
+    return msg
+
+
+def test_stress_limit_miss_says_only_what_it_knows():
+    bc = {"at_bc": True, "max_excluding_bc": 8.0, "max_excluding_bc_over_limit": 0.8}
+    support = _miss(**bc, at_bc_kind="support")
+    assert "next to a support" in support and "singularity that no volfrac removes" in support
+    assert "a larger support patch" in support and "bearing" not in support
+    load = _miss(**bc, at_bc_kind="load")
+    assert "distribution='bearing'" in load
+    # the part misses the limit away from the boundary too: not "only a singularity"
+    both = _miss(**{**bc, "max_excluding_bc_over_limit": 2.84}, at_bc_kind="support")
+    assert "no volfrac removes" not in both and "misses the limit too" in both
+    assert "raise volfrac" in both and "bearing" not in both
+    free = _miss(at_bc=False, max_excluding_bc=30.0, max_excluding_bc_over_limit=3.0)
+    assert "in the free design" in free
+    unknown = _miss()  # the run's meshes are gone: no claim about where the peak sits
+    assert "free design" not in unknown and "load or support" not in unknown
+    assert "raise volfrac or the limit" in unknown

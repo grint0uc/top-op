@@ -31,6 +31,7 @@ from topop.agent import (
     explain_validation_error,
     parse_selection,
     pretty_json,
+    rmin_warning,
 )
 from topop.core.optimize import STRESS_FEAS_TOL
 from topop.server.build import core_load, resolve_sel, typical_total_seconds
@@ -168,9 +169,18 @@ def _output_path(path: str, suffix: str, overwrite: bool) -> Path:
     return p
 
 
-def _brief(p: Project) -> dict:
+def _extras(session: Session, p: Project) -> dict:
+    """Per-project state outside ProjectIn: the material with name / yield, min_feature."""
+    out: dict[str, Any] = {"material": session.material(p.id)}
+    feature = session.min_feature(p.id)
+    if feature is not None:
+        out["min_feature"] = feature
+    return out
+
+
+def _brief(p: Project, session: Session | None = None) -> dict:
     """Project summary without the (possibly long) selections."""
-    return {
+    out = {
         "project_id": p.id,
         "name": p.name,
         "design_mesh": _dump(p.design_mesh) if p.design_mesh else None,
@@ -188,6 +198,7 @@ def _brief(p: Project) -> dict:
             {"id": x.id, "name": x.name, "fix": x.fix, "kind": x.selection.kind} for x in p.supports
         ],
     }
+    return {**out, **_extras(session, p)} if session is not None else out
 
 
 def _render(result: Any) -> Any:
@@ -323,6 +334,9 @@ def _part_numbers(out: dict, mech: dict) -> None:
     """solid_compliance / grey_fraction of the thresholded part (RunInfo.checks["mechanics"])."""
     if "grey_fraction" in mech:
         out["grey_fraction"] = mech["grey_fraction"]
+    if "compliance" in out and "compliance" in mech:
+        # the returned design (history[-1] is the design at the start of the last iteration)
+        out["compliance"]["grey"] = mech["compliance"]
     if "solid_compliance" in mech and "compliance" in out:
         out["compliance"]["solid"] = mech["solid_compliance"]
         if "solid_case_compliance" in mech and "case_compliance" in out:
@@ -335,11 +349,19 @@ def _part_numbers(out: dict, mech: dict) -> None:
             "the part cut at density 0.5 loses a load path (a load or support on void, or a "
             "member below 0.5): its compliance is unbounded; see checks and result_preview",
         )
+    elif mech.get("solid_unconverged"):
+        if "compliance" in out:
+            out["compliance"]["solid"] = None
+        _warn(
+            out,
+            "the solve of the part cut at density 0.5 did not converge, so compliance.solid is "
+            "unknown; compare by compliance.grey, or re-run with dtype='float64' / solver='direct'",
+        )
     if mech.get("grey_fraction", 0.0) > GREY_WARN:
         _warn(
             out,
             f"{100 * mech['grey_fraction']:.0f} % of the free cells are grey (0.1-0.9): "
-            "compliance.last is the grey SIMP value, compare runs by compliance.solid; "
+            "compliance.grey is the SIMP value, compare runs by compliance.solid; "
             "heaviside=true gives a crisper part",
         )
 
@@ -369,19 +391,36 @@ def _strength(session: Session, info: RunInfo, out: dict) -> None:
         f"stress limit NOT met (constraint {g:.3g} > {STRESS_FEAS_TOL:g}): max {ss['max']:.4g} = "
         f"{ss['max_over_limit']:.2f} x the limit {limit:g} at {[round(v, 3) for v in ss['location']]}"
     )
-    if ss.get("at_bc") and "max_excluding_bc_over_limit" in ss:
+    rest = ss.get("max_excluding_bc_over_limit")
+    if ss.get("at_bc") and rest is not None:
+        kind = ss.get("at_bc_kind", "load or support")
+        spread = {
+            "load": "spread the load (larger patch, distribution='bearing')",
+            "support": "a larger support patch",
+        }.get(kind, "a larger load/support patch (distribution='bearing' for a load)")
+        msg += f", next to a {kind}: a boundary-condition singularity"
+        if rest <= 1.0:
+            msg += (
+                f" that no volfrac removes; away from it the part meets the limit "
+                f"(max_excluding_bc {rest:.2f} x the limit). Judge max_excluding_bc or try {spread}"
+            )
+        else:
+            msg += (
+                f", but away from it the part misses the limit too (max_excluding_bc {rest:.2f} "
+                f"x the limit). The volume is capped at volfrac, so more iterations rarely help: "
+                f"raise volfrac or the limit; {spread} only lowers the peak at the boundary"
+            )
+    elif "at_bc" in ss:
         msg += (
-            ", next to a load or support: a boundary singularity that no volfrac removes; judge "
-            f"max_excluding_bc ({ss['max_excluding_bc_over_limit']:.2f} x the limit) or spread "
-            "that load/support (larger patch, distribution='bearing')"
+            " in the free design. The volume is capped at volfrac, so more iterations rarely "
+            "help: raise volfrac or the limit"
         )
-    else:
-        msg += " in the free design"
-    msg += (
-        ". The volume is capped at volfrac, so more iterations rarely help: raise volfrac or the "
-        "limit"
-    )
-    _warn(out, msg)
+    else:  # the run's meshes are gone: where the peak is relative to loads/supports is unknown
+        msg += (
+            ". The volume is capped at volfrac, so more iterations rarely help: raise volfrac or "
+            "the limit"
+        )
+    _warn(out, msg + ".")
 
 
 def _warn(out: dict, msg: str) -> None:
@@ -504,8 +543,17 @@ def create_server(session: Session | None = None) -> MCPServer:
         moves/rotates/scales the mesh. Returns the project summary; add supports and loads next."""
         if rmin <= 1.0:
             raise ValueError("rmin <= 1 is no filter (checkerboard): use 1.5-3")
-        if material is not None and materials.preset(material)[1] is None and E is None:
-            raise ValueError('material="custom" needs E (and yield_strength)')
+        # validate the whole material before anything is stored (no orphan project on an error)
+        mat_fields: dict[str, float] = {}
+        if material is not None:
+            values = materials.preset(material)[1]
+            if values is None and E is None:
+                raise ValueError('material="custom" needs E (and yield_strength)')
+            if values is not None:
+                mat_fields = {"E": values["E"], "nu": values["nu"]}
+        mat_fields.update({k: v for k, v in (("E", E), ("nu", nu)) if v is not None})
+        if yield_strength is not None and yield_strength <= 0:
+            raise ValueError("yield_strength must be > 0")
         spec = ProjectIn.model_validate(
             {
                 "name": name,
@@ -513,6 +561,7 @@ def create_server(session: Session | None = None) -> MCPServer:
                     mesh_id=design_mesh_id, transform=design_transform or list(IDENTITY)
                 ),
                 "grid": {"elements_along_longest": elements_along_longest},
+                "material": mat_fields,
                 "params": {
                     "volfrac": volfrac,
                     "penal": penal,
@@ -526,13 +575,19 @@ def create_server(session: Session | None = None) -> MCPServer:
             project = session.set_material(
                 project.id, material=material, yield_strength=yield_strength, E=E, nu=nu
             )
-        return {**_brief(project), "material": session.material(project.id)}
+        out = _brief(project, session)
+        note = rmin_warning(project.params.rmin)
+        if note:
+            out["warning"] = note
+        return out
 
     @tool()
     def get_project(project_id: str) -> dict:
-        """The full project document: design mesh, reference models, grid, material, params and every
+        """The full project document: design mesh, reference models, grid, material (with its
+        preset name and yield, see set_material), params, min_feature when set, and every
         load/support with its selection JSON."""
-        return _dump(session.get_project(project_id))
+        p = session.get_project(project_id)
+        return {**_dump(p), **_extras(session, p)}
 
     @tool()
     def list_projects() -> dict:
@@ -652,6 +707,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         feature = session.min_feature(p.id)
         if feature is not None:
             out["min_feature"] = feature
+        note = rmin_warning(p.params.rmin)
+        if note:
+            out["warning"] = note
         return _round(out)
 
     @tool()
@@ -662,11 +720,17 @@ def create_server(session: Session | None = None) -> MCPServer:
         bbox side (h = side / that), padding = empty voxels around the model (default 1). Selections
         that use `within` boxes must be re-checked afterwards (h changed): see voxel_stats.
         Cost grows with the cube of the resolution; check n_active, est_bytes and est_sec_per_iter
-        in voxel_stats (<= ~150k active elements on 16 GB)."""
+        in voxel_stats (<= ~150k active elements on 16 GB). With a min_feature set (set_params)
+        rmin is rescaled to the new voxel size; the result then also gives min_feature and rmin."""
         p = session.set_grid(
             project_id, elements_along_longest=elements_along_longest, padding=padding
         )
-        return {"project_id": p.id, "grid": _dump(p.grid)}
+        out = {"project_id": p.id, "grid": _dump(p.grid)}
+        feature = session.min_feature(p.id)
+        if feature is not None:
+            out["min_feature"] = feature
+            out["rmin"] = p.params.rmin
+        return _round(out)
 
     @tool()
     def set_material(
@@ -907,7 +971,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Remove a load by id or by label ("load1" or "L1"; see get_project / list_entities).
         The loads after it renumber (L3 becomes L2)."""
         return _brief(
-            session.remove_load(project_id, session.item_id(project_id, "loads", load_id))
+            session.remove_load(project_id, session.item_id(project_id, "loads", load_id)), session
         )
 
     @tool()
@@ -915,13 +979,13 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Remove a support by id or by label ("support1" or "F1"). The supports after it
         renumber."""
         sid = session.item_id(project_id, "supports", support_id)
-        return _brief(session.remove_support(project_id, sid))
+        return _brief(session.remove_support(project_id, sid), session)
 
     @tool()
     def remove_ref_model(project_id: str, ref_id: str) -> dict:
         """Remove a reference model by id or by body label ("ref1" or "B2"; B1 is the design)."""
         rid = session.item_id(project_id, "ref_models", ref_id)
-        return _brief(session.remove_ref_model(project_id, rid))
+        return _brief(session.remove_ref_model(project_id, rid), session)
 
     @tool()
     def remove_entities(project_id: str, labels: str) -> dict:
@@ -930,7 +994,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         list_entities or show_model before using labels again. Returns what was removed and the
         project summary."""
         out = session.remove_labels(project_id, labels)
-        return {"removed": out["removed"], "project": _brief(out["project"])}
+        return {"removed": out["removed"], "project": _brief(out["project"], session)}
 
     # ---- checking -------------------------------------------------------------------------------
 
@@ -975,8 +1039,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         cells still moving; "projection unfinished" when heaviside had no time to reach beta 64;
         stress and symmetry notes), compliance first/last (should fall and flatten), volume
         (should sit at volfrac), change (largest density change of the last iteration; below tol,
-        or above it after a plateau stop), compliance.solid (the part cut at density 0.5, as
-        exported; null when that cut loses a load path) and grey_fraction (free cells at 0.1-0.9):
+        or above it after a plateau stop), compliance.grey (the SIMP value of the returned design)
+        and compliance.solid (the part cut at density 0.5, as exported; null when that cut loses
+        a load path or its solve did not converge) and grey_fraction (free cells at 0.1-0.9):
         compare runs by compliance.solid, the grey SIMP value misranks them; stress_max (max von
         Mises of the last evaluated design; force/length^2, MPa for N and mm, independent of E) and
         constraint (the stress constraint value when a stress_limit is set: <= 0 satisfied, null
@@ -1214,7 +1279,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Load a case file (a ProjectIn JSON, or a run.json) as a new project. Mesh `path`s
         (absolute, or relative to the case file) are uploaded; selection shorthands are accepted. Returns the
         project summary."""
-        return _brief(session.load_case(path))
+        return _brief(session.load_case(path), session)
 
     # ---- numbered entities and the viewer -------------------------------------------------------
 
@@ -1424,7 +1489,7 @@ def create_server(session: Session | None = None) -> MCPServer:
 
         for s in SAMPLES:
             if s.id == sample_id:
-                return _brief(_open(session.store, s))
+                return _brief(_open(session.store, s), session)
         known = ", ".join(s.id for s in SAMPLES)
         raise ValueError(f"sample {sample_id!r} not found (available: {known})")
 

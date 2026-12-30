@@ -6,6 +6,7 @@ typical room-temperature figures; printed polymers are weaker across layers than
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 UNITS = "N, mm, MPa"
@@ -40,10 +41,22 @@ def resolve(stored: dict | None, E: float, nu: float) -> dict[str, Any]:
         out = {"name": stored.get("name", CUSTOM), "E": E, "nu": nu}
         if stored.get("yield") is not None:
             out["yield"] = float(stored["yield"])
-        if out["name"] != CUSTOM or "yield" in out:
-            out["units"] = stored.get("units", UNITS)
+        if out["name"] in PRESETS:  # a custom E / yield is in whatever units the user chose
+            out["units"] = UNITS
         return out
     return {"name": NOT_SET if E == DEFAULT_E else CUSTOM, "E": E, "nu": nu}
+
+
+def _sig3(x: float, below: float | None = None, above: float | None = None) -> str:
+    """x to 3 significant digits, kept strictly below `below` / above `above` so a verdict never
+    contradicts its threshold (1.996 is "1.99 (< 2)", not "2 (< 2)")."""
+    scale = 10.0 ** (2 - math.floor(math.log10(x)))
+    v = round(x * scale) / scale
+    if below is not None and v >= below:
+        v = math.floor(x * scale) / scale
+    if above is not None and v <= above:
+        v = math.ceil(x * scale) / scale
+    return f"{v:.3g}"
 
 
 def verdict(yield_strength: float, stress: float) -> tuple[float | None, str]:
@@ -52,13 +65,13 @@ def verdict(yield_strength: float, stress: float) -> tuple[float | None, str]:
         return None, "no stress in the part: check the loads"
     sf = yield_strength / stress
     if sf >= SAFE_FACTOR:
-        return sf, f"holds: safety factor {sf:.2g} against yield"
+        return sf, f"holds: safety factor {_sig3(sf)} against yield"
     if sf >= 1.0:
         return sf, (
-            f"marginal: safety factor {sf:.2g} (< {SAFE_FACTOR:g}); add material (volfrac), "
+            f"marginal: safety factor {_sig3(sf, below=SAFE_FACTOR)} (< {SAFE_FACTOR:g}); add material (volfrac), "
             "a stress_limit or a stronger material"
         )
     return sf, (
-        f"does NOT hold: peak stress is {1 / sf:.2g} x yield; raise volfrac, set a stress_limit "
+        f"does NOT hold: peak stress is {_sig3(1 / sf, above=1.0)} x yield; raise volfrac, set a stress_limit "
         "below yield or pick a stronger material"
     )

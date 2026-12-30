@@ -72,9 +72,11 @@ restart costs 3 % compliance at vf 0.5. Before this change (200 its): 1.152 and 
   stressed above it, volume exact (`constraint` > 0, `max_iter`). l_bracket(40) vf 0.3: the unconstrained
   inner flange already carries 1.3x the limit along the whole arm; the limit is met at ~0.33 volume.
   More iterations do not help: the volume is a hard cap, so raise volfrac or the limit. The MCP run
-  summary warns ("stress limit NOT met") when the final constraint is above 0.01, with the peak's
-  location and, when the peak touches a load or support (a boundary singularity no volfrac
-  removes), its value without those cells.
+  summary (not the `topop run` CLI output) warns ("stress limit NOT met") when the final
+  constraint is above 0.01, with the peak's location. When the peak touches a load or support
+  (`at_bc_kind`), it also gives the max without those cells: at or below the limit the miss is
+  only the boundary singularity (no volfrac removes it: a larger patch, for a load
+  distribution='bearing'); above it the part misses the limit as well.
 - One-iteration lag: `IterationInfo.stress_max` / `constraint` belong to the design evaluated at the
   start of that iteration; `Result.stress` is recomputed for the returned (updated) design.
 - `c_k sigma_PN` estimates the max (the final max can differ from `constraint` by a few percent).

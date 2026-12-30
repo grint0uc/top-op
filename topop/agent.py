@@ -11,7 +11,8 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -538,7 +539,7 @@ class Session:
         def fn(body: ProjectIn) -> None:
             body.params = self._merge(body.params, ParamsSpec, fields, "params", clear)
 
-        with self._lock:
+        with self._lock, self._all_or_nothing(project_id):
             project = self._edit(project_id, fn)[0]
             if drop_feature:
                 self._update_extras(project_id, min_feature=None)
@@ -553,11 +554,25 @@ class Session:
         def fn(body: ProjectIn) -> None:
             body.grid = self._merge(body.grid, GridSpec, fields, "grid")
 
-        with self._lock:
+        with self._lock, self._all_or_nothing(project_id):
             project = self._edit(project_id, fn)[0]
             if self._extras(project_id).get("min_feature") is not None:
                 project = self._apply_min_feature(project_id)
         return project
+
+    @contextmanager
+    def _all_or_nothing(self, project_id: str) -> Iterator[None]:
+        """Restore the project and its extras when the block fails half-way (e.g. the
+        voxelization behind min_feature raises after the grid was already saved)."""
+        before = self.store.get_project(project_id)
+        extras = self._extras(project_id)
+        try:
+            yield
+        except BaseException:
+            body = ProjectIn.model_validate(before.model_dump(exclude=_ENVELOPE))
+            self.store.update_project(project_id, body)
+            self._write_extras(project_id, extras)
+            raise
 
     def min_feature(self, project_id: str) -> float | None:
         """The physical minimum member size set with set_params(min_feature=...), else None."""
@@ -607,7 +622,9 @@ class Session:
                 body.material = self._merge(body.material, MaterialSpec, given, "material")
 
             project = self._edit(project_id, fn)[0]
-            if name == mat.NOT_SET and (given or ys is not None):
+            # E left at the default 1 without a yield is still no material (e.g. the defaults
+            # E=1, nu=0.3 passed explicitly): keep "not set" so displacements read as relative
+            if name == mat.NOT_SET and (project.material.E != mat.DEFAULT_E or ys is not None):
                 name = mat.CUSTOM
             stored = {"name": name, "E": project.material.E, "nu": project.material.nu}
             if ys is not None:
@@ -642,7 +659,9 @@ class Session:
 
     def _update_extras(self, project_id: str, **values: Any) -> None:
         data = {**self._extras(project_id), **values}
-        data = {k: v for k, v in data.items() if v is not None}
+        self._write_extras(project_id, {k: v for k, v in data.items() if v is not None})
+
+    def _write_extras(self, project_id: str, data: dict) -> None:
         path = self._extras_path(project_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -1122,7 +1141,8 @@ class Session:
         """Von Mises of the final design: max, mean over solid cells (rho >= 0.5) and where the max is.
 
         `location` is the center of the element holding the maximum, in world coordinates.
-        `at_bc`: that element touches a load or support node (a boundary-condition singularity);
+        `at_bc`: that element touches a load or support node (a boundary-condition singularity;
+        `at_bc_kind` load | support | load and support);
         `max_excluding_bc` / `location_excluding_bc` / `cell_excluding_bc` are the same without
         those elements. `rho_at_max` is the density there; `max_solid` / `location_solid` /
         `cell_solid` (and `max_solid_excluding_bc` / `location_solid_excluding_bc`) take the max
@@ -1161,8 +1181,13 @@ class Session:
             _, loaded = solidcheck.loaded_nodes(
                 {i: n for i, n in enumerate(bcs.loads)}, dict(enumerate(bcs.forces or []))
             )
-            at_bc = solidcheck.bc_element_mask([*loaded.values(), *bcs.supports], stress.shape)
+            at_load = solidcheck.bc_element_mask([*loaded.values()], stress.shape)
+            at_support = solidcheck.bc_element_mask([*bcs.supports], stress.shape)
+            at_bc = at_load | at_support
             out["at_bc"] = bool(at_bc[cell])
+            if at_bc[cell]:
+                kinds = [k for k, m in (("load", at_load), ("support", at_support)) if m[cell]]
+                out["at_bc_kind"] = " and ".join(kinds)
             rest = np.where(at_bc, 0.0, stress)
             c2 = np.unravel_index(int(np.argmax(rest)), rest.shape)
             out["max_excluding_bc"] = float(rest[c2])
@@ -1590,9 +1615,15 @@ __all__ = [
 
 
 def rmin_warning(rmin: float) -> str | None:
-    """Warning for a filter radius that does not filter (case files may still carry one)."""
-    if rmin > 1.0:
+    """Warning for a filter radius that does not (or barely) filter (case files may still carry
+    one; set_params refuses rmin <= 1)."""
+    if rmin >= MIN_RMIN:
         return None
+    if rmin > 1.0:
+        return (
+            f"rmin={rmin:g} barely filters (neighbor weight {rmin - 1:.2g} against {rmin:g} in "
+            f"the cell itself): checkerboards are likely; set rmin {MIN_RMIN:g}-3"
+        )
     return (
         f"rmin={rmin:g} is no filter (a 1-voxel cone keeps every cell as it is): expect a "
         "checkerboard whose compliance is not comparable; set rmin 1.5-3"
@@ -1613,6 +1644,7 @@ _MECHANICS = (
     "solid_case_compliance",
     "solid_max_displacement",
     "solid_broken",
+    "solid_unconverged",
     "grey_fraction",
 )
 

@@ -28,7 +28,7 @@ from topop.core.problem import (
     RunParams,
     SymmetryPlane,
 )
-from topop.core.solver import LinearSolver
+from topop.core.solver import DIRECT_MAX_DOFS, LinearSolver
 
 log = logging.getLogger(__name__)
 
@@ -169,7 +169,8 @@ class OptimizeResult(Result):
     Displacements are nodal |u| maxima over load cases. `solid_*` describe the design cut at
     SOLID_THRESHOLD (full E, Emin elsewhere; cells under loaded nodes kept), i.e. the exported
     part; `solid_broken` = that cut lost a load path (compliance > SOLID_BROKEN_RATIO x the grey
-    one; solid_* are then None).
+    one; solid_* are then None); `solid_unconverged` = its iterative solve did not converge
+    (solid_* None as well).
     """
 
     compliance: float | None = None  # penalised (grey) compliance of the returned design
@@ -178,6 +179,7 @@ class OptimizeResult(Result):
     solid_case_compliance: tuple[float, ...] | None = None
     solid_max_displacement: float | None = None
     solid_broken: bool = False
+    solid_unconverged: bool = False  # the iterative solve of the cut missed its tolerance
     grey_fraction: float | None = None
 
 
@@ -378,18 +380,42 @@ class SimpModel:
         xe[loaded[self.asm.edof].any(axis=1)] = 1.0
         K = self.asm.assemble(self.Emin + xe * (self.E0 - self.Emin))
         try:
-            U = self.solve(K, F, None, None)
+            U = self._solid_solve(K, F)
         except np.linalg.LinAlgError:  # a floating piece: as good as no load path
             out["solid_broken"] = True
             return out
+        if U is None:
+            out["solid_unconverged"] = True
+            return out
         cc = np.atleast_1d(np.sum(F * U, axis=0))
-        if not np.isfinite(cc).all() or cc.sum() > SOLID_BROKEN_RATIO * c_grey:
+        # F.U <= 0 cannot come from an SPD K: a numerically singular one (float32 cannot hold the
+        # Emin / E contrast of a floating piece)
+        bad = not np.isfinite(cc).all() or (cc <= 0).any()
+        if bad or cc.sum() > SOLID_BROKEN_RATIO * c_grey:
             out["solid_broken"] = True
             return out
         out["solid_compliance"] = float(cc.sum())
         out["solid_case_compliance"] = tuple(float(v) for v in cc)
         out["solid_max_displacement"] = self.max_displacement(U)
         return out
+
+    def _solid_solve(self, K, F: np.ndarray) -> np.ndarray | None:
+        """U of the solid cut; None when the iterative solve misses its tolerance.
+
+        The cut is far worse conditioned than the grey field (Emin next to full E, floating
+        pieces), so a small system goes to a direct solve (which raises LinAlgError on a
+        singular one); above DIRECT_MAX_DOFS the run's solver must reach its residual."""
+        if self.asm.n_free <= DIRECT_MAX_DOFS:
+            solver = LinearSolver("direct", ordering=self.asm.band_ordering)
+            return solver.solve(K, F)[0]
+        U, info = self.solver.solve(K, F, x0=None, rigid_modes=self.rigid)
+        if not info.residual <= max(RETRY_RESIDUAL, 10 * info.rtol):
+            log.warning(
+                "solid-cut solve did not converge (relative residual %.1e): no solid compliance",
+                info.residual,
+            )
+            return None
+        return U
 
 
 class Symmetry:
