@@ -421,6 +421,31 @@ def test_a_selection_without_keys_still_resolves_by_label(tmp_path, examples_dir
     assert out["labels"] == ["S6", "L1"] and out["stale"] == ["L9"]
 
 
+def test_a_pick_stays_on_its_load_when_load_ids_are_shared(tmp_path, examples_dir):
+    # ids are not enforced unique: a hand-written case or a REST PUT can repeat (or blank) them
+    session = Session(tmp_path)
+    info = session.load_mesh(examples_dir / "cantilever.stl")
+    sel = {"kind": "plane", "point": [60, 0, 0], "normal": [1, 0, 0]}
+    loads = [
+        LoadSpec.model_validate({"id": "", "name": n, "selection": sel, "force": f})
+        for n, f in (("A", [0, 0, -1]), ("B", [0, -1, 0]))
+    ]
+    body = ProjectIn(
+        name="dup",
+        design_mesh=MeshRef(mesh_id=info.id),
+        grid={"elements_along_longest": 16},
+        loads=loads,
+    )
+    pid = session.create_project(body).id
+    assert [ld.id for ld in session.get_project(pid).loads] == ["", ""]
+    for label, name in (("L1", "A"), ("L2", "B")):
+        ent.write_selection(session.store, pid, label, source="viewer")
+        out = session.selection(pid)
+        assert out["labels"] == [label] and out["renamed"] == {} and out["stale"] == []
+        assert [e["name"] for e in out["entities"]] == [name]
+        assert ent.viewer_state(session.store, pid)["selection"]["labels"] == [label]
+
+
 # ---- viewer payloads ------------------------------------------------------------------------------
 
 
@@ -454,6 +479,18 @@ def test_viewer_state_respects_the_size_cap(solved):
     if small["result"] is not None:
         assert small["result"]["n_triangles"] < full["result"]["n_triangles"]
     assert len(json.dumps(small)) == small["budget"]["bytes"]
+
+
+def test_viewer_state_drops_region_centre_lines_when_over_budget(solved):
+    session, pid, _ = solved
+    full = ent.viewer_state(session.store, pid)
+    assert all("polyline" in r for r in full["entities"]["regions"])
+    tiny = ent.viewer_state(session.store, pid, max_bytes=ent.MIN_MAX_BYTES)
+    assert "region centre lines left out (over budget)" in tiny["budget"]["notes"]
+    regions = tiny["entities"]["regions"]
+    assert [r["label"] for r in regions] == [r["label"] for r in full["entities"]["regions"]]
+    assert not any("polyline" in r for r in regions)  # still pickable, just not drawn as lines
+    assert tiny["budget"]["bytes"] <= ent.MIN_MAX_BYTES
 
 
 def test_decimate_keeps_face_attributes_aligned():
@@ -646,19 +683,51 @@ def test_a_noisy_mesh_fits_the_viewer_budget(tmp_path):
     session = Session(tmp_path / "data")
     pid = _project(session, path)
     model = session.entities(pid)
-    assert len(model.surfaces) > ent.VIEW_SURFACES
-    assert any("noisy" in w for w in model.warnings)  # Claude is told to select by box/plane
+    assert len(model.surfaces) > ent.VIEW_SURFACES_NOISY
+    assert model.noisy and any("noisy" in w for w in model.warnings)  # select by box/plane
     state = ent.viewer_state(session.store, pid, max_bytes=400_000)
     assert state["budget"]["bytes"] <= 400_000
-    assert len(state["entities"]["surfaces"]) == ent.VIEW_SURFACES
+    assert len(state["entities"]["surfaces"]) == ent.VIEW_SURFACES_NOISY
     assert state["entities"]["counts"]["surfaces"] == len(model.surfaces)
     (design,) = state["meshes"]
     assert design["n_triangles"] > 1_000  # simplified, not collapsed
     surf = _decode(design["surface_of_triangle"], "<u4")
-    assert surf.max() <= ent.VIEW_SURFACES
+    assert surf.max() <= ent.VIEW_SURFACES_NOISY
     notes = " ".join(state["budget"]["notes"])
-    assert "small surfaces not drawn" in notes and "drawn simplified" in notes
-    assert ent.write_selection(session.store, pid, f"S{ent.VIEW_SURFACES + 5}")["labels"]
+    assert "small surfaces not drawn" in notes and "noisy" in notes and "drawn simplified" in notes
+    assert ent.write_selection(session.store, pid, f"S{ent.VIEW_SURFACES_NOISY + 5}")["labels"]
+
+
+def test_a_clean_part_with_many_holes_keeps_every_surface_pickable(tmp_path):
+    import trimesh
+
+    # a CAD-like plate with 18 x 18 bolt holes: 330 surfaces, the 324 smallest are hole walls
+    plate = trimesh.creation.box([200, 200, 10])
+    xs = np.linspace(-92, 92, 18)
+    holes = [
+        trimesh.creation.cylinder(radius=2.0, height=30, sections=24).apply_translation([x, y, 0])
+        for x in xs
+        for y in xs
+    ]
+    mesh = trimesh.boolean.difference([plate, trimesh.util.concatenate(holes)], engine="manifold")
+    path = tmp_path / "plate.stl"
+    mesh.export(path)
+    session = Session(tmp_path / "data")
+    pid = _project(session, path)
+    model = session.entities(pid, regions=False)
+    n = len(model.surfaces)
+    assert n > ent.VIEW_SURFACES_NOISY and not model.noisy and not model.warnings
+    state = ent.viewer_state(session.store, pid)
+    assert len(state["entities"]["surfaces"]) == n
+    assert not any("small surfaces not drawn" in x for x in state["budget"]["notes"])
+    (design,) = state["meshes"]
+    surf = _decode(design["surface_of_triangle"], "<u4")
+    assert set(surf.tolist()) == set(range(1, n + 1))  # every hole wall picks as its S#
+    # a small budget still keeps the payload in bounds: the smallest S# go first, and say why
+    small = ent.viewer_state(session.store, pid, max_bytes=60_000)
+    shown = len(small["entities"]["surfaces"])
+    assert shown < n and small["budget"]["bytes"] <= 60_000
+    assert any("payload budget" in x for x in small["budget"]["notes"])
 
 
 def test_rest_revision_changes_with_the_project(api, tmp_path, examples_dir):

@@ -315,7 +315,7 @@ test('loads and supports added while the page is open appear without a reload; t
   expect(await page.evaluate(() => window.__topopViewer!.loads)).toBe(loads + 1);
 });
 
-test('an AI pick of an entity the page does not know yet reloads first, then shows it', async ({ page, request }) => {
+test('add_load then show_model(select=) in the same watch tick: the page reloads, then shows the pick', async ({ page, request }) => {
   const p = await openExample(request, 'cantilever');
   await page.goto(`/viewer?project=${p.id}`);
   await waitReady(page);
@@ -326,6 +326,39 @@ test('an AI pick of an entity the page does not know yet reloads first, then sho
   const file = join(process.env.TOPOP_E2E_DATA_DIR!, 'selections', `${p.id}.json`);
   writeFileSync(file, JSON.stringify({ labels: ['L2'], keys: { L2: 'L:load-ai' }, run_id: null, updated_at: new Date().toISOString(), source: 'ai' }));
   await expect(page.locator('#chips .chip')).toHaveText(['L2×'], { timeout: 8_000 });
+});
+
+test('an AI pick of a load added during a live run keeps the forming density; the load shows when the run ends', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  const p = await openExample(request, 'cantilever');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  // a run that cannot converge within the test: it is cancelled below
+  const long = { ...p, grid: { ...p.grid, elements_along_longest: 32 }, params: { ...p.params, max_iter: 2000, tol: 1e-12 } };
+  expect((await request.put(`/api/projects/${p.id}`, { data: long })).ok()).toBeTruthy();
+  const res = await request.post('/api/runs', { data: { project_id: p.id } });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  const run = ((await res.json()) as { id: string }).id;
+  const density = page.getByRole('button', { name: 'Density' });
+  await expect(density).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.densityCells()), { timeout: 30_000 }).toBeGreaterThan(0);
+  const loads = await page.evaluate(() => window.__topopViewer!.loads);
+  // add_load + show_model(select="L2") from `topop mcp` while the run goes on: the page does not know L2 yet
+  const cur = (await (await request.get(`/api/projects/${p.id}`)).json()) as { loads: { id: string }[] };
+  const body = { ...cur, loads: [...cur.loads, { ...cur.loads[0]!, id: 'load-live', name: 'live' }] };
+  expect((await request.put(`/api/projects/${p.id}`, { data: body })).ok()).toBeTruthy();
+  const file = join(process.env.TOPOP_E2E_DATA_DIR!, 'selections', `${p.id}.json`);
+  writeFileSync(file, JSON.stringify({ labels: ['L2'], keys: { L2: 'L:load-live' }, run_id: null, updated_at: new Date().toISOString(), source: 'ai' }));
+  await page.waitForTimeout(3 * 2500); // a few watch ticks
+  const status = ((await (await request.get(`/api/runs/${run}`)).json()) as { status: string }).status;
+  expect(status).toBe('running'); // the run outlived the ticks, so the page had to hold back
+  expect(await page.evaluate(() => window.__topopViewer!.loads)).toBe(loads); // no reload mid-run
+  await expect(density).toHaveAttribute('aria-pressed', 'true');
+  expect(await page.evaluate(() => window.__topopViewer!.densityCells())).toBeGreaterThan(0);
+  await expect(page.locator('#progress')).toContainText('Optimizing');
+  // the run ends: the page catches up with the edit and draws the pick
+  expect((await request.post(`/api/runs/${run}/cancel`)).ok()).toBeTruthy();
+  await expect(page.locator('#chips .chip')).toHaveText(['L2×'], { timeout: 15_000 });
 });
 
 test('a pick whose entity was removed is not shown on another one', async ({ page, request }) => {
@@ -418,6 +451,16 @@ test('density view: replaces the result (one threshold on screen) and never uses
   await expect(density).toHaveAttribute('aria-pressed', 'true');
   await expect(result).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#density')).toHaveAttribute('title', /export.*0\.50/);
+  // an edit made elsewhere (add_load from `topop mcp`) redraws the part but keeps the density view and its voxels
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.densityCells())).toBeGreaterThan(0);
+  const loads = await page.evaluate(() => window.__topopViewer!.loads);
+  const cur = (await (await request.get(`/api/projects/${p.id}`)).json()) as { loads: { id: string }[] };
+  const body = { ...cur, loads: [...cur.loads, { ...cur.loads[0]!, id: 'load-more', name: 'more' }] };
+  expect((await request.put(`/api/projects/${p.id}`, { data: body })).ok()).toBeTruthy();
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.loads), { timeout: 8_000 }).toBe(loads + 1);
+  await expect(density).toHaveAttribute('aria-pressed', 'true');
+  await expect(result).toHaveAttribute('aria-pressed', 'false');
+  expect(await page.evaluate(() => window.__topopViewer!.densityCells())).toBeGreaterThan(0);
   await result.click();
   await expect(density).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#density')).toBeHidden();

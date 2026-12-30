@@ -74,6 +74,8 @@ export class ViewerApp {
   /** Id of the project's newest run at the last watch tick (undefined before the first). */
   private newestSeen: string | null | undefined = undefined;
   private lastSelStamp: string | null = null;
+  /** The last project revision the watch reloaded for: a viewer-state that keeps failing is not re-fetched every tick. */
+  private triedRevision: string | null = null;
   private loading: Promise<void> | null = null;
   private readonly budget = BUDGET;
   private readonly debug: ViewerDebug;
@@ -196,7 +198,10 @@ export class ViewerApp {
   }
 
   private applyState(st: ViewerState): void {
-    const first = !this.state;
+    const prev = this.state;
+    const first = !prev;
+    // an edit made elsewhere (a load, a zone) on the run shown: Result / Density / Ghost stay as the user left them
+    const sameView = !!prev && prev.run_id === st.run_id && !!prev.result === !!st.result;
     this.state = st;
     this.debug.state = st;
     this.debug.loads++;
@@ -210,15 +215,19 @@ export class ViewerApp {
     const hasResult = !!st.result;
     const resultBtn = $('t-result');
     resultBtn.hidden = !hasResult;
-    this.press(resultBtn, hasResult);
-    this.scene.setLayer('result', hasResult);
     $('t-density').hidden = !st.run_id;
-    this.press($('t-density'), false);
-    this.scene.setLayer('density', false);
-    this.scene.clearDensity();
-    $('density').hidden = true;
-    // with a result on screen, see through the design part
-    this.setGhost(hasResult);
+    if (sameView) {
+      this.scene.setLayer('result', resultBtn.matches('[aria-pressed="true"]'));
+    } else {
+      this.press(resultBtn, hasResult);
+      this.scene.setLayer('result', hasResult);
+      this.press($('t-density'), false);
+      this.scene.setLayer('density', false);
+      this.scene.clearDensity();
+      $('density').hidden = true;
+      // with a result on screen, see through the design part
+      this.setGhost(hasResult);
+    }
     this.buildTree();
     this.lastSelStamp = st.selection.updated_at;
     this.applySelection(this.known(st.selection));
@@ -306,7 +315,10 @@ export class ViewerApp {
           const rev = await this.api.revision(m.project_id);
           // the project changed (a load, support, zone or mesh): redraw it, the camera stays (during a live run the
           // reload at its end picks the change up)
-          if (this.state && !this.liveRun && rev.revision !== this.state.revision) await this.reload();
+          if (this.state && !this.liveRun && rev.revision !== this.state.revision && rev.revision !== this.triedRevision) {
+            this.triedRevision = rev.revision;
+            await this.reload();
+          }
           if (!this.liveRun) {
             const r = await this.api.latestRun(m.project_id);
             const first = this.newestSeen === undefined;
@@ -324,8 +336,9 @@ export class ViewerApp {
             const s = await this.api.getSelection(m.project_id);
             this.lastSelStamp = s.updated_at;
             if (s.source === 'ai') {
-              // labels this page does not know yet (show_model select= on a newer project): reload first
-              if (s.labels.some((l) => !this.rows.has(l))) await this.reload();
+              // labels this page does not know yet (show_model select= on a newer project): reload first; during a live
+              // run the reload at its end draws them (a reload now would replace the forming density)
+              if (!this.liveRun && s.labels.some((l) => !this.rows.has(l))) await this.reload();
               this.applySelection(this.known(s));
             }
           }

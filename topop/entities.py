@@ -21,7 +21,7 @@ import json
 import re
 import threading
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,7 +56,11 @@ MIN_MAX_BYTES = 10_000
 MAX_MAX_BYTES = 8_000_000
 DEFAULT_PREVIEW_CELLS = 200_000
 NOISY_FACETS = 500  # above this many facets (and > 0.2 per triangle) the mesh is called noisy
-VIEW_SURFACES = 300  # S# the viewer payload draws (the largest; every label still resolves)
+# S# the viewer payload draws (the largest; every label still resolves): a noisy mesh gets the
+# first VIEW_SURFACES_NOISY, a clean one (a CAD part with many holes) up to VIEW_SURFACES and
+# what fits in a third of the payload budget
+VIEW_SURFACES_NOISY = 300
+VIEW_SURFACES = 2000
 POLYLINE_POINTS = 24  # region polylines are thinned to at most this many points
 RESULT_SMOOTH = 3  # Laplacian passes on the result iso-surface (as the PNG preview)
 _REGION_CACHE: OrderedDict[tuple[str, str, float], list[Region]] = OrderedDict()
@@ -294,6 +298,7 @@ class EntityModel:
     region_objs: list[Region] = field(default_factory=list)
     run_grid: Grid | None = None
     live_run_id: str | None = None  # the run_id asked for, still queued/running (no regions yet)
+    noisy: bool = False  # the design mesh looks scanned / noisy (thousands of tiny facets)
 
     def rows(self, kind: str | None = None) -> list[dict]:
         if kind is None:
@@ -507,6 +512,7 @@ def _add_surfaces(
     model.surfaces = _surface_rows(facets, labels)
     model.triangle_facet = labels
     if len(facets) > NOISY_FACETS and len(facets) > 0.2 * max(len(labels), 1):
+        model.noisy = True
         model.warnings.append(
             f"the design mesh looks noisy or scanned ({len(facets)} surfaces on {len(labels)} "
             "triangles): most S# are tiny patches; select loads/supports by box, plane or normal"
@@ -771,13 +777,23 @@ def resolve_selection(sel: dict, model: EntityModel) -> tuple[list[dict], list[s
     key names no entity any more is stale; one whose entity now has another label (an earlier
     L# was removed) is renamed {old: new}. Selections stored without keys go by label."""
     index = model._by_label()
-    by_key = {entity_key(model, row): row for row in index.values()}
+    keyed = [(entity_key(model, row), row) for row in index.values()]
+    count = Counter(k for k, _ in keyed)
+    # ids are not enforced unique (hand-written cases, REST PUTs): a key two entities share
+    # names neither, so such picks go by label, as long as that label still has the key
+    by_key = {k: row for k, row in keyed if count[k] == 1}
     rows: list[dict] = []
     stale: list[str] = []
     renamed: dict[str, str] = {}
     for label in sel["labels"]:
         key = sel["keys"].get(label)
-        row = index.get(label) if key is None else by_key.get(key)
+        if key is None:
+            row = index.get(label)
+        elif count[key] > 1:
+            row = index.get(label)
+            row = row if row is not None and entity_key(model, row) == key else None
+        else:
+            row = by_key.get(key)
         if row is None:
             stale.append(label)
             continue
@@ -914,6 +930,18 @@ def _result_part(
     return _Part("result", "result", mesh.vertices, mesh.faces, attr, "region_of_triangle")
 
 
+def _shown_surfaces(model: EntityModel, max_bytes: int) -> int:
+    """How many S# (the largest first) the viewer payload draws."""
+    n = min(len(model.surfaces), VIEW_SURFACES_NOISY if model.noisy else VIEW_SURFACES)
+    room = max_bytes // 3
+    size = 0
+    for i, row in enumerate(model.surfaces[:n]):
+        size += len(json.dumps(row)) + 2
+        if size > room:
+            return i
+    return n
+
+
 def viewer_state(
     store: Store,
     project_id: str,
@@ -944,11 +972,16 @@ def viewer_state(
     # a scanned / noisy mesh has thousands of tiny facets: the viewer gets the largest ones (S1..
     # are area-sorted); the rest stay valid labels, drawn and picked as plain B1
     n_surf = len(model.surfaces)
-    shown = min(n_surf, VIEW_SURFACES)
+    shown = _shown_surfaces(model, max_bytes)
     if shown < n_surf:
+        why = (
+            "the mesh is noisy or finely faceted"
+            if model.noisy
+            else "too many to draw within the payload budget"
+        )
         notes.append(
             f"{n_surf - shown} small surfaces not drawn as S# (S{shown + 1}-S{n_surf}): "
-            "the mesh is noisy or finely faceted; select by box, plane or normal instead"
+            f"{why}; select by box, plane or normal instead"
         )
     if DESIGN in meshes:
         world = meshes[DESIGN]
