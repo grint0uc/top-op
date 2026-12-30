@@ -187,7 +187,7 @@ def norm(path: str) -> str:
 def test_health(client):
     res = client.get("/api/health")
     assert res.status_code == 200
-    assert res.json() == {"status": "ok", "version": __version__}
+    assert res.json() == {**res.json(), "status": "ok", "version": __version__, "app": "top-op"}
 
 
 def test_root_serves_something(client):

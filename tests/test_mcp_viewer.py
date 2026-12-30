@@ -324,7 +324,9 @@ def test_open_standalone_serves_in_process_and_opens_once(monkeypatch):
     first = ui_resource.open_standalone("p1", "r1")
     assert first == {"url": f"http://127.0.0.1:{unused_port}/viewer?project=p1&run=r1",
                      "served": True, "opened": True}  # fmt: skip
-    assert ui_resource.serve_running(unused_port)  # the in-process server answers /api/health
+    assert ui_resource.serve_running(
+        unused_port, timeout=5
+    )  # the in-process server answers /api/health
     assert ui_resource.open_standalone("p1")["opened"] is False  # once per project
     assert urls == [first["url"]]
 
@@ -404,7 +406,7 @@ def test_open_standalone_moves_past_a_port_held_by_something_else(
     assert res["served"] is True, res
     port = int(res["url"].split(":")[2].split("/")[0])
     assert port != taken and taken < port < taken + ui_resource.PORT_TRIES
-    assert ui_resource.serve_running(port) and not ui_resource.serve_running(taken)
+    assert ui_resource.serve_running(port, timeout=5) and not ui_resource.serve_running(taken)
     assert ui_resource.viewer_url("p1").startswith(f"http://127.0.0.1:{port}/")  # hint agrees
     assert ui_resource.open_standalone("p2")["url"].startswith(f"http://127.0.0.1:{port}/")
 

@@ -186,8 +186,8 @@ def _ensure_server() -> tuple[int | None, str | None]:
         except ImportError as exc:
             sock.close()
             return None, str(exc)
-        for _ in range(100):  # up to ~10 s for uvicorn to start
-            if serve_running(port):
+        for _ in range(100):  # up to ~10 s for uvicorn to start (more on a busy machine)
+            if serve_running(port, timeout=1.0):
                 _bound_port = port
                 return port, None
             time.sleep(0.1)
