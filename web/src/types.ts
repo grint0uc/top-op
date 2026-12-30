@@ -105,7 +105,17 @@ export interface Selection {
   run_id: string | null;
   updated_at: string | null;
   source: 'viewer' | 'ai' | null;
+  /** picks whose entity is gone (left out of `labels`) */
   stale?: string[];
+  /** picks whose label shifted after a removal: old -> new (`labels` has the new ones) */
+  renamed?: Record<string, string>;
+}
+
+/** GET /api/projects/{id}/revision: what the viewer polls to notice edits made elsewhere. */
+export interface Revision {
+  project_id: string;
+  revision: string;
+  selection_updated_at: string | null;
 }
 
 export interface MeshPart {
@@ -124,6 +134,8 @@ export interface MeshPart {
 export interface ViewerState {
   version: number;
   project_id: string;
+  /** the project's updated_at when this was built (GET /revision changes when the project does) */
+  revision?: string;
   run_id: string | null;
   /** the run_id asked for when it is still queued/running (no result regions yet) */
   live_run_id?: string | null;

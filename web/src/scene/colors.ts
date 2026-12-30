@@ -57,8 +57,9 @@ export function mix(a: THREE.Color, hex: number, t: number): THREE.Color {
   return a.lerp(tmp.set(hex), t);
 }
 
-// density preview: pale blue (void) -> dark blue (solid)
-const RAMP = [new THREE.Color(0xe3f0fc), new THREE.Color(0x1d3a8a)];
+// density preview: pale grey-blue (void) -> mid grey (solid); never the support's dark blue
+export const DENSITY_RAMP = [0xe6ecf2, 0x6e7781] as const;
+const RAMP = DENSITY_RAMP.map((h) => new THREE.Color(h));
 
 export function densityColor(t: number, out = new THREE.Color()): THREE.Color {
   return out.copy(RAMP[0]!).lerp(RAMP[1]!, Math.min(1, Math.max(0, t)));

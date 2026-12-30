@@ -280,3 +280,145 @@ test('a support on two bolt holes draws a fixture on each hole, not one between 
   // the load on the single pin bore keeps a single arrow
   expect(await page.evaluate(() => window.__topopViewer!.glyphs('L1').length)).toBe(1);
 });
+
+test('loads and supports added while the page is open appear without a reload; the camera stays', async ({ page, request }) => {
+  const p = await openExample(request, 'cantilever');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  const list = page.getByRole('navigation', { name: 'Numbered entities' });
+  await expect(list.getByRole('button', { name: /^L1 / })).toBeVisible();
+  const camera = () => page.evaluate(() => window.__topopViewer!.camera());
+  const iso = await camera();
+  await page.locator('[data-view="top"]').click();
+  const settled = async () => {
+    const a = await camera();
+    await page.waitForTimeout(300);
+    return JSON.stringify(a) !== JSON.stringify(iso) && JSON.stringify(a) === JSON.stringify(await camera());
+  };
+  await expect.poll(settled).toBe(true); // the view animation has ended
+  const before = await camera();
+  const loads = await page.evaluate(() => window.__topopViewer!.loads);
+  // what add_load / add_support do from `topop mcp`: a new project revision
+  const cur = (await (await request.get(`/api/projects/${p.id}`)).json()) as { loads: { id: string }[]; supports: { id: string }[] };
+  const body = {
+    ...cur,
+    loads: [...cur.loads, { ...cur.loads[0]!, id: 'load-extra', name: 'extra' }],
+    supports: [...cur.supports, { ...cur.supports[0]!, id: 'support-extra', name: 'extra' }],
+  };
+  expect((await request.put(`/api/projects/${p.id}`, { data: body })).ok()).toBeTruthy();
+  await expect(list.getByRole('button', { name: /^L2 / })).toBeVisible({ timeout: 6_000 });
+  await expect(list.getByRole('button', { name: /^F2 / })).toBeVisible();
+  expect(await page.evaluate(() => window.__topopViewer!.loads)).toBe(loads + 1);
+  expect(await camera()).toEqual(before); // same view
+  // no change: no reload on later ticks
+  await page.waitForTimeout(3000);
+  expect(await page.evaluate(() => window.__topopViewer!.loads)).toBe(loads + 1);
+});
+
+test('an AI pick of an entity the page does not know yet reloads first, then shows it', async ({ page, request }) => {
+  const p = await openExample(request, 'cantilever');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  const cur = (await (await request.get(`/api/projects/${p.id}`)).json()) as { loads: { id: string }[] };
+  const body = { ...cur, loads: [...cur.loads, { ...cur.loads[0]!, id: 'load-ai', name: 'ai' }] };
+  // show_model(select="L2") right after add_load: the project and the selection change in the same tick
+  expect((await request.put(`/api/projects/${p.id}`, { data: body })).ok()).toBeTruthy();
+  const file = join(process.env.TOPOP_E2E_DATA_DIR!, 'selections', `${p.id}.json`);
+  writeFileSync(file, JSON.stringify({ labels: ['L2'], keys: { L2: 'L:load-ai' }, run_id: null, updated_at: new Date().toISOString(), source: 'ai' }));
+  await expect(page.locator('#chips .chip')).toHaveText(['L2×'], { timeout: 8_000 });
+});
+
+test('a pick whose entity was removed is not shown on another one', async ({ page, request }) => {
+  const p = await openExample(request, 'cantilever');
+  const cur = (await (await request.get(`/api/projects/${p.id}`)).json()) as { loads: { id: string }[] };
+  const two = { ...cur, loads: [...cur.loads, { ...cur.loads[0]!, id: 'load-b', name: 'b' }] };
+  expect((await request.put(`/api/projects/${p.id}`, { data: two })).ok()).toBeTruthy();
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  await page.getByRole('navigation', { name: 'Numbered entities' }).getByRole('button', { name: /^L1 / }).click();
+  await expect.poll(() => serverSelection(request, p.id)).toEqual(['L1']);
+  // L1 removed elsewhere: "b" becomes L1, but the pick was the other load
+  const now = (await (await request.get(`/api/projects/${p.id}`)).json()) as { loads: { id: string }[] };
+  expect((await request.put(`/api/projects/${p.id}`, { data: { ...now, loads: now.loads.slice(1) } })).ok()).toBeTruthy();
+  await expect(page.locator('#chips .chip')).toHaveCount(0, { timeout: 8_000 });
+  const sel = (await (await request.get(`/api/projects/${p.id}/selection`)).json()) as { labels: string[]; stale: string[] };
+  expect(sel).toMatchObject({ labels: [], stale: ['L1'] });
+});
+
+test('an unknown ?run= shows the part with a notice and follows the latest run', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}&run=nope`);
+  await waitReady(page);
+  await expect(page.locator('#notice')).toContainText('Run nope not found: showing the part');
+  expect(await page.evaluate(() => window.__topopViewer!.state!.meshes.length)).toBeGreaterThan(0);
+  expect(page.url()).not.toContain('run=');
+  await expect(page.getByRole('navigation', { name: 'Numbered entities' }).getByRole('button', { name: /^L1 / })).toBeVisible();
+});
+
+test('clicking a drawn glyph or zone picks it, not the wall behind', async ({ page, request }) => {
+  const p = await openExample(request, 'bracket');
+  await page.goto(`/viewer?project=${p.id}`);
+  await waitReady(page);
+  await page.getByRole('button', { name: 'Labels' }).click(); // nothing over the canvas
+  // a few pixels round the middle of each glyph (the arrow shaft, the fixture triangle)
+  const around = async (label: string) =>
+    page.evaluate((l) => {
+      const v = window.__topopViewer!;
+      const e = v.state!.entities;
+      const [lo, hi] = v.state!.bbox!;
+      const diag = Math.hypot(...[0, 1, 2].map((k) => hi[k]! - lo[k]!));
+      const load = e.loads.find((x) => x.label === l);
+      const sup = e.supports.find((x) => x.label === l);
+      // half way up the glyph: back along the force from an arrow's tip, out along the normal from a fixture's point
+      const dir = load ? load.direction.map((c) => -c * diag * 0.06) : (sup!.normal ?? [0, 0, 1]).map((c) => c * diag * 0.02); // the viewer's default
+      const out: string[] = [];
+      for (const g of v.glyphs(l)) {
+        const c = v.toClient(g.world.map((w, k) => w + dir[k]!) as [number, number, number]);
+        for (const dx of [-2, 0, 2]) for (const dy of [-2, 0, 2]) out.push(v.pick(c.x + dx, c.y + dy) ?? '');
+      }
+      return out;
+    }, label);
+  for (const l of ['L1', 'F1']) {
+    const hits = await around(l);
+    expect(hits.filter((h) => h === l).length, `${l}: ${hits.join(' ')}`).toBeGreaterThan(hits.length / 2);
+  }
+  // the keep-out slot B2 runs through the plate: where it sticks out it is drawn in front of the plate, and wins
+  const b2 = await page.evaluate(() => {
+    const v = window.__topopViewer!;
+    const [lo, hi] = v.state!.entities.bodies.find((x) => x.label === 'B2')!.bbox!;
+    const pts = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => v.toClient([(i & 1 ? hi : lo)[0]!, (i & 2 ? hi : lo)[1]!, (i & 4 ? hi : lo)[2]!]));
+    const [x0, x1] = [Math.min(...pts.map((p) => p.x)), Math.max(...pts.map((p) => p.x))];
+    const [y0, y1] = [Math.min(...pts.map((p) => p.y)), Math.max(...pts.map((p) => p.y))];
+    const hits: { x: number; y: number }[] = [];
+    for (let i = 0; i <= 16; i++)
+      for (let j = 0; j <= 16; j++) {
+        const x = x0 + ((x1 - x0) * i) / 16;
+        const y = y0 + ((y1 - y0) * j) / 16;
+        if (v.pick(x, y) === 'B2') hits.push({ x, y });
+      }
+    return hits;
+  });
+  expect(b2.length).toBeGreaterThan(5);
+  const at = b2[Math.floor(b2.length / 2)]!;
+  await page.mouse.click(at.x, at.y);
+  await expect(page.locator('#chips .chip')).toHaveText(['B2×']);
+});
+
+test('density view: replaces the result (one threshold on screen) and never uses the support colour', async ({ page, request }) => {
+  const p = await openExample(request, 'cantilever');
+  const run = await startSmallRun(request, p, 8);
+  await waitRunDone(request, run);
+  await page.goto(`/viewer?project=${p.id}&run=${run}`);
+  await waitReady(page);
+  await expect.poll(() => page.evaluate(() => window.__topopViewer!.state?.result != null)).toBe(true);
+  const result = page.getByRole('button', { name: 'Result' });
+  const density = page.getByRole('button', { name: 'Density' });
+  await expect(result).toHaveAttribute('aria-pressed', 'true');
+  await density.click();
+  await expect(density).toHaveAttribute('aria-pressed', 'true');
+  await expect(result).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#density')).toHaveAttribute('title', /export.*0\.50/);
+  await result.click();
+  await expect(density).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#density')).toBeHidden();
+});

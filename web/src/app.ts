@@ -1,10 +1,11 @@
 // The viewer controller: loads the viewer payload over the REST API, owns the selection (shared with the AI through
 // PUT /api/projects/{id}/selection; the AI reads it with get_selection), the hover state, the feature tree, the
 // selection field in the status bar and the live-run polling.
+import * as THREE from 'three';
 import { compressLabels, KIND_NAMES, kindOf, num, sortLabels, toggleLabel } from './labels';
 import type { Api } from './rest';
 import { Scene3D, type StandardView } from './scene/Scene3D';
-import { ACTIVE_RUN, type BodyRow, type Kind, type ModelRef, type RunProgress, type SurfaceRow, type ViewerState } from './types';
+import { ACTIVE_RUN, type BodyRow, type Kind, type ModelRef, type RunProgress, type Selection, type SurfaceRow, type ViewerState } from './types';
 import { icon, mountIcons } from './ui/icons';
 import { cols, describe, iconFor, indexEntities, type Row } from './ui/info';
 import { LabelLayer } from './ui/LabelLayer';
@@ -15,6 +16,9 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 /** Payload budgets (everything comes straight from localhost). */
 const BUDGET = { state: 3_000_000, cells: 60_000 };
 const POLL_MS = 900;
+const WATCH_MS = 2500;
+/** viewer-state errors of a ?run= that is not this project's (any more) */
+const RUN_GONE = /^run \S+ (not found|belongs to)/;
 const NOUN: Record<Kind, [string, string]> = {
   S: ['surface', 'surfaces'],
   B: ['body', 'bodies'],
@@ -34,6 +38,10 @@ export interface ViewerDebug {
   glyphs: (label: string) => { world: [number, number, number]; x: number; y: number }[];
   /** the entity under a client-space point */
   pick: (x: number, y: number) => string | null;
+  /** client-space point of a world point */
+  toClient: (world: [number, number, number]) => { x: number; y: number };
+  /** camera position and orbit target */
+  camera: () => number[];
   renderCount: () => number;
   densityCells: () => number;
   loads: number;
@@ -103,6 +111,12 @@ export class ViewerApp {
         });
       },
       pick: (x, y) => this.scene.pick(x, y),
+      camera: () => [...this.scene.camera.position.toArray(), ...this.scene.controls.target.toArray()],
+      toClient: (w) => {
+        const p = this.scene.project(new THREE.Vector3(...w));
+        const r = this.scene.canvas.getBoundingClientRect();
+        return { x: r.left + p.x, y: r.top + p.y };
+      },
       renderCount: () => this.scene.renderCount,
       densityCells: () => this.scene.densityCount(),
       loads: 0,
@@ -154,8 +168,22 @@ export class ViewerApp {
         let progress: RunProgress | null = null;
         if (runId) progress = await this.api.runProgress(runId, this.budget.cells).catch(() => null);
         const live = !!progress && ACTIVE_RUN.has(progress.status);
-        const st = await this.api.viewerState(m.project_id, live ? null : runId, this.budget.state);
+        let st: ViewerState;
+        let missing = '';
+        try {
+          st = await this.api.viewerState(m.project_id, live ? null : runId, this.budget.state);
+        } catch (e) {
+          // a stale ?run= link (run gone, other data dir): show the part and follow the latest run instead
+          if (!runId || !RUN_GONE.test(errText(e))) throw e;
+          missing = errText(e);
+          st = await this.api.viewerState(m.project_id, null, this.budget.state);
+          this.pinnedRun = false;
+          this.newestSeen = undefined;
+          this.model = { ...m, run_id: null };
+          this.setRunParam(st.run_id);
+        }
         this.applyState(st);
+        if (missing) this.notice(`${cap(missing)}: showing the part.`, 'info', 8000);
         if (live && runId) this.followRun(runId, progress!);
       } catch (e) {
         this.notice(`Model not loaded: ${errText(e)}`, this.state ? 'info' : 'empty');
@@ -193,10 +221,10 @@ export class ViewerApp {
     this.setGhost(hasResult);
     this.buildTree();
     this.lastSelStamp = st.selection.updated_at;
-    this.applySelection(st.selection.labels.filter((l) => this.rows.has(l)));
-    const notes = st.budget.notes.filter((n) => !n.startsWith('bodies decimated'));
+    this.applySelection(this.known(st.selection));
+    const notes = st.budget.notes;
     if (st.meshes.length === 0) this.notice('No design part.', 'empty');
-    else if (notes.length) this.notice(`Display simplified: ${notes.join('; ')}`, 'info', 6000);
+    else if (notes.length) this.notice(`Display simplified: ${notes.join('; ')}`, 'info', 12000);
     else this.clearNotice();
     $('app').dataset.state = 'ready';
     if (first) this.scene.setView('iso', false);
@@ -259,12 +287,26 @@ export class ViewerApp {
     else if (frac !== undefined) fill.style.width = `${Math.round(Math.min(1, Math.max(0, frac)) * 1000) / 10}%`;
   }
 
-  /** Follow runs the AI starts and selections it sets (`topop serve` and `topop mcp` may share the data dir). */
+  /** Selection labels this page can draw: picks whose entity is gone are dropped (the server says which). */
+  private known(s: Selection): string[] {
+    const stale = new Set(s.stale ?? []);
+    return s.labels.filter((l) => !stale.has(l) && this.rows.has(l));
+  }
+
+  /** Follow edits, runs and selections made elsewhere (by the AI through `topop mcp`, which may share the data
+   *  dir with `topop serve`): loads, supports and zones added after the page opened appear within a tick. */
   private watch(): void {
+    let timer = 0;
+    let busy = false;
     const tick = async () => {
       const m = this.model;
-      if (m && document.visibilityState === 'visible') {
+      if (m && !busy && document.visibilityState === 'visible') {
+        busy = true;
         try {
+          const rev = await this.api.revision(m.project_id);
+          // the project changed (a load, support, zone or mesh): redraw it, the camera stays (during a live run the
+          // reload at its end picks the change up)
+          if (this.state && !this.liveRun && rev.revision !== this.state.revision) await this.reload();
           if (!this.liveRun) {
             const r = await this.api.latestRun(m.project_id);
             const first = this.newestSeen === undefined;
@@ -278,25 +320,39 @@ export class ViewerApp {
               if (live || r.status === 'done') this.setRunParam(r.id);
             }
           }
-          const s = await this.api.getSelection(m.project_id);
-          if (s.updated_at && s.updated_at !== this.lastSelStamp) {
+          if (rev.selection_updated_at && rev.selection_updated_at !== this.lastSelStamp) {
+            const s = await this.api.getSelection(m.project_id);
             this.lastSelStamp = s.updated_at;
-            if (s.source === 'ai') this.applySelection(s.labels.filter((l) => this.rows.has(l)));
+            if (s.source === 'ai') {
+              // labels this page does not know yet (show_model select= on a newer project): reload first
+              if (s.labels.some((l) => !this.rows.has(l))) await this.reload();
+              this.applySelection(this.known(s));
+            }
           }
         } catch {
           // server restarting: try again next tick
+        } finally {
+          busy = false;
         }
       }
-      window.setTimeout(() => void tick(), 2500);
+      clearTimeout(timer);
+      timer = window.setTimeout(() => void tick(), WATCH_MS);
     };
-    window.setTimeout(() => void tick(), 2500);
+    timer = window.setTimeout(() => void tick(), WATCH_MS);
+    // back to a hidden tab: catch up at once
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      clearTimeout(timer);
+      timer = window.setTimeout(() => void tick(), 50);
+    });
   }
 
-  /** Keep ?run= in the address bar in step with the run shown. */
-  private setRunParam(runId: string): void {
+  /** Keep ?run= in the address bar in step with the run shown (null: no run, drop it). */
+  private setRunParam(runId: string | null): void {
     const url = new URL(location.href);
     if (url.searchParams.get('run') === runId || !url.searchParams.has('project')) return;
-    url.searchParams.set('run', runId);
+    if (runId) url.searchParams.set('run', runId);
+    else url.searchParams.delete('run');
     history.replaceState(history.state, '', url);
   }
 
@@ -411,7 +467,9 @@ export class ViewerApp {
           const ev = pending!;
           pending = null;
           const r = $('view').getBoundingClientRect();
-          this.hover(this.scene.pick(ev.clientX, ev.clientY), { x: ev.clientX - r.left, y: ev.clientY - r.top });
+          const label = this.scene.pick(ev.clientX, ev.clientY);
+          canvas.style.cursor = label ? 'pointer' : '';
+          this.hover(label, { x: ev.clientX - r.left, y: ev.clientY - r.top });
         });
       }
       pending = e;
@@ -441,7 +499,11 @@ export class ViewerApp {
       const on = !(e.currentTarget as HTMLElement).matches('[aria-pressed="true"]');
       this.press(e.currentTarget as HTMLElement, on);
       this.scene.setLayer('result', on);
-      if (on) this.setGhost(true);
+      if (on) {
+        this.setGhost(true);
+        // the 0.50 surface and the voxels of another threshold are never drawn inside each other
+        if ($('t-density').matches('[aria-pressed="true"]')) void this.setDensityOn(false, false);
+      }
     });
     $('t-density').addEventListener('click', (e) => void this.setDensityOn(!(e.currentTarget as HTMLElement).matches('[aria-pressed="true"]'), true));
     const thr = $<HTMLInputElement>('thr');
@@ -473,6 +535,12 @@ export class ViewerApp {
     this.press($('t-density'), on);
     $('density').hidden = !on;
     this.scene.setLayer('density', on);
+    if (on && $('t-result').matches('[aria-pressed="true"]')) {
+      // the voxels replace the result surface, so the slider changes everything drawn
+      this.press($('t-result'), false);
+      this.scene.setLayer('result', false);
+      this.setGhost(true);
+    }
     const run = this.state?.run_id;
     if (on && fetch && run && !this.liveRun) {
       try {
@@ -700,6 +768,8 @@ export class ViewerApp {
   }
 
 }
+
+const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);

@@ -20,11 +20,11 @@ function chromiumPath(): string | undefined {
   return ['chrome-linux', 'chrome-linux64'].map((d) => join(root, dir, d, 'chrome')).find((exe) => existsSync(exe));
 }
 
-// One project against the real server: `uv run topop serve` on :8765 with a fresh data dir per run (never
+// One project against the real server: `uv run topop serve` on :8765 (TOPOP_E2E_PORT) with a fresh data dir per run (never
 // ~/.cache/topop). It serves the BUILT single-file viewer (topop/server/viewer/index.html, `make build`):
 //   viewer.spec.ts  the viewer at /viewer?project=<id>, talking to the REST API
 //   labels.spec.ts  unit tests of the label helpers (no browser)
-export const API_PORT = 8765;
+export const API_PORT = Number(process.env.TOPOP_E2E_PORT ?? 8765); // another port when :8765 is taken
 const reuse = process.env.PW_REUSE_SERVER === '1';
 
 // The config is loaded again in every worker: only the main process creates the data dir; global-teardown removes it.

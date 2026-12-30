@@ -37,6 +37,8 @@ const DOT = 4;
 const MARGIN = 2;
 /** R tags shown without being picked or hovered (R1 is the longest member) */
 const MAX_REGION_TAGS = 5;
+/** S tags shown without being picked or hovered: the largest (a scanned mesh has hundreds of tiny ones) */
+const MAX_SURFACE_TAGS = 30;
 /** NE, NW, SE, SW */
 const DIRS: readonly [number, number][] = [
   [1, -1],
@@ -152,10 +154,11 @@ export class LabelLayer {
     const placed: Box[] = [];
     const next = new Set<string>();
     let regions = 0;
+    let surfaces = 0;
     const inView = (b: Box) => b[0] >= MARGIN && b[1] >= MARGIN && b[2] <= w - MARGIN && b[3] <= h - MARGIN;
     for (const c of cands) {
       const s = this.slots.get(c.label)!;
-      if (!c.forced && kindOf(c.label) === 'R' && regions >= MAX_REGION_TAGS) {
+      if (!c.forced && ((kindOf(c.label) === 'R' && regions >= MAX_REGION_TAGS) || (kindOf(c.label) === 'S' && surfaces >= MAX_SURFACE_TAGS))) {
         this.hide(s);
         continue;
       }
@@ -199,6 +202,7 @@ export class LabelLayer {
       placed.push(box, dot);
       next.add(c.label);
       if (kindOf(c.label) === 'R') regions++;
+      else if (kindOf(c.label) === 'S' && !c.forced) surfaces++;
       const [sx, sy] = DIRS[dir]!;
       s.el.style.display = '';
       s.el.style.transform = `translate(${Math.round(x0)}px, ${Math.round(y0)}px)`;

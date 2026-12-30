@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { type APIRequestContext, expect, type Page } from '@playwright/test';
 
-export const API = 'http://127.0.0.1:8765';
+export const API = `http://127.0.0.1:${process.env.TOPOP_E2E_PORT ?? 8765}`;
 export const VIEWER_HTML = join(import.meta.dirname, '..', '..', 'topop', 'server', 'viewer', 'index.html');
 
 export interface ProjectLite {

@@ -37,10 +37,19 @@ const ANCHOR_CANDIDATES = 8;
 
 interface PickTarget {
   object: THREE.Object3D;
-  /** translucent things only win when nothing opaque is under the cursor */
-  translucent: boolean;
+  /** marker: a load / support glyph (drawn on top); zone: a B# body; solid / clear: the part, the result */
+  slot: 'marker' | 'zone' | 'solid' | 'clear';
   label: (faceIndex: number | undefined) => string | null;
+  /** markers: how far behind a surface they still win (world units) */
+  reach?: number;
 }
+
+/** How far behind the surface in front a glyph still takes the click (fraction of the model diagonal): its x-ray
+ *  copy is what the user sees there, e.g. a fixture inside a bolt bore, an arrow pulling inside a pin eye. Farther
+ *  back (a glyph on the far side of the part) the surface wins. */
+const MARKER_REACH = { L: 0.25, F: 0.08 };
+/** A zone hugging the part (a keep-in ring round a boss, a cap on a face) wins within this of the part's hit. */
+const ZONE_REACH = 0.005;
 
 const HATCH_VERT = /* glsl */ `
   #include <common>
@@ -916,33 +925,35 @@ export class Scene3D {
   // ------------------------------------------------------------------ picking
   private pickTargets(): PickTarget[] {
     const out: PickTarget[] = [];
-    for (const [, m] of this.markers) out.push({ object: m.group, translucent: false, label: () => (m.group.userData.label as string) ?? null });
+    for (const [, m] of this.markers) {
+      out.push({ object: m.group, slot: 'marker', reach: this.diag * MARKER_REACH[m.kind], label: () => (m.group.userData.label as string) ?? null });
+    }
     const r = this.result;
-    if (r) out.push({ object: r.mesh, translucent: false, label: (f) => (f !== undefined && r.region[f] ? `R${r.region[f]}` : null) });
+    if (r) out.push({ object: r.mesh, slot: 'solid', label: (f) => (f !== undefined && r.region[f] ? `R${r.region[f]}` : null) });
     const d = this.design;
-    if (d) out.push({ object: d.mesh, translucent: this.designMode === 'ghost', label: (f) => (f !== undefined && d.surf[f] ? `S${d.surf[f]}` : 'B1') });
-    for (const [id, b] of this.bodies) out.push({ object: b.mesh, translucent: true, label: () => id });
+    if (d) out.push({ object: d.mesh, slot: this.designMode === 'ghost' ? 'clear' : 'solid', label: (f) => (f !== undefined && d.surf[f] ? `S${d.surf[f]}` : 'B1') });
+    for (const [id, b] of this.bodies) out.push({ object: b.mesh, slot: 'zone', label: () => id });
     return out.filter((t) => visibleInTree(t.object));
   }
 
-  /** The entity under a client-space point: markers and opaque geometry first, then translucent zones. */
+  /** The entity under a client-space point, as drawn: a glyph (on top) unless a surface is well in front of it; a
+   *  zone when it is in front of (or hugs) the surface under it; then the solid part / result; then the ghost. */
   pick(clientX: number, clientY: number): string | null {
     const rect = this.canvas.getBoundingClientRect();
     const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
-    let opaque: { d: number; label: string | null } | null = null;
-    let clear: { d: number; label: string | null } | null = null;
+    const near: Partial<Record<PickTarget['slot'], { d: number; label: string | null; reach: number }>> = {};
     for (const t of this.pickTargets()) {
       const hit = this.raycaster.intersectObject(t.object, true)[0];
       if (!hit) continue;
-      const label = t.label(hit.faceIndex ?? undefined);
-      const slot = t.translucent ? clear : opaque;
-      if (!slot || hit.distance < slot.d) {
-        if (t.translucent) clear = { d: hit.distance, label };
-        else opaque = { d: hit.distance, label };
-      }
+      const cur = near[t.slot];
+      if (!cur || hit.distance < cur.d) near[t.slot] = { d: hit.distance, label: t.label(hit.faceIndex ?? undefined), reach: t.reach ?? 0 };
     }
-    return (opaque ?? clear)?.label ?? null;
+    const { marker, zone, solid, clear } = near;
+    if (marker && (!solid || marker.d <= solid.d + marker.reach)) return marker.label;
+    const front = solid ?? clear;
+    if (zone && (!front || zone.d <= front.d + this.diag * ZONE_REACH)) return zone.label;
+    return (solid ?? zone ?? clear)?.label ?? null;
   }
 
   // ------------------------------------------------------------------ labels support
