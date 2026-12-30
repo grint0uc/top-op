@@ -278,8 +278,8 @@ def test_broken_warm_started_solve_is_retried_from_zero():
     model = SimpModel(p, small_params())
     real, calls = model.solver.solve, []
 
-    def flaky(K, F, x0=None, rigid_modes=None, *, change=None):
-        U, info = real(K, F, x0=x0, rigid_modes=rigid_modes, change=change)
+    def flaky(K, F, x0=None, rigid_modes=None, *, change=None, same_matrix=False):
+        U, info = real(K, F, x0=x0, rigid_modes=rigid_modes, change=change, same_matrix=same_matrix)
         calls.append(x0 is not None)
         if x0 is not None:  # what a CG breakdown looks like: a large residual
             return U + 1.0, dataclasses.replace(info, residual=0.5)
