@@ -41,7 +41,7 @@ from topop.core.problem import IterationInfo
 from topop.core.selection import compute_facets, facet_faces, node_xyz, resolved_preview
 from topop.core.step import META_FACE_TO_FACET
 from topop.core.struts import StrutResult
-from topop.core.voxelize import transform_matrix
+from topop.core.voxelize import mesh_path_problem, transform_matrix
 from topop.server.build import (
     DESIGN,
     MIN_RMIN,
@@ -246,8 +246,8 @@ class Session:
 
     def load_mesh(self, path: str | os.PathLike) -> MeshInfo:
         p = Path(path).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"mesh file not found: {p}")
+        if (msg := mesh_path_problem(p)) is not None:
+            raise FileNotFoundError(msg)
         info = self.store.add_mesh(p.read_bytes(), p.name, source=str(p.resolve()))
         self._paths[info.id] = str(p.resolve())
         return info

@@ -79,7 +79,10 @@ def mesh_path_problem(path: Path) -> str | None:
     what = "is a folder, not a mesh file" if path.is_dir() else "not found"
     msg = f"mesh file {what}: {path.absolute()}"
     if not path.is_absolute():
-        msg += " (relative paths start in the server's working folder: use an absolute path)"
+        msg += (
+            f" (a relative path starts in this process's working folder, {Path.cwd()}: "
+            "use an absolute path)"
+        )
     return msg
 
 

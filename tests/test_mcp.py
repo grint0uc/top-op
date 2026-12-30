@@ -263,6 +263,12 @@ def test_selection_shorthand_and_ref_models(examples_dir):
 def test_errors_are_readable(examples_dir):
     async def scenario(agent: Agent):
         assert "not found" in await agent.fails("load_mesh", path="/no/such/file.stl")
+        relative = await agent.fails("load_mesh", path="examples/nothere.stl")
+        assert "not found" in relative and str(Path.cwd() / "examples" / "nothere.stl") in relative
+        assert "use an absolute path" in relative
+        folder = await agent.fails("load_mesh", path=str(examples_dir))
+        assert f"is a folder, not a mesh file: {examples_dir}" in folder
+        assert "absolute path" not in folder
         assert "not found" in await agent.fails("describe_mesh", mesh_id="deadbeefdeadbeef")
         assert "not found" in await agent.fails("get_project", project_id="nope")
         mesh = await agent("load_mesh", path=str(examples_dir / "cantilever.stl"))
