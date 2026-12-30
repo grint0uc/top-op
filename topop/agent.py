@@ -12,7 +12,8 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from scipy import ndimage
 
 from topop import entities as ent
 from topop import licensing
+from topop import materials as mat
 from topop.core import solidcheck
 from topop.core.export import (
     density_to_mesh,
@@ -87,6 +89,8 @@ RESULT_STATUS = {
     "error": "error",
 }
 ProgressFn = Callable[[IterationRecord], None]
+GREY_WARN = 0.15  # grey_fraction above which run numbers are flagged as approximate
+MIN_RMIN = 1.5  # min_feature never sets the filter radius below this (voxels)
 # what write_outputs writes (`topop run --out`, MCP export_files)
 OUTPUT_FILES = ("result.stl", "result.png", "result.vti", "density.npz", "run.json")
 _SELECTION = TypeAdapter(Selection)
@@ -506,26 +510,164 @@ class Session:
         given = {k: v for k, v in fields.items() if v is not None}
         return spec_cls.model_validate({**current.model_dump(), **given, **dict.fromkeys(clear)})
 
-    def set_params(self, project_id: str, clear: Sequence[str] = (), **fields: Any) -> Project:
+    def set_params(
+        self,
+        project_id: str,
+        clear: Sequence[str] = (),
+        min_feature: float | None = None,
+        **fields: Any,
+    ) -> Project:
         """Merge the given `ParamsSpec` fields (None = leave unchanged). `clear` names optional
-        fields (`stress_limit`, `overhang`) to reset to None."""
+        fields (`stress_limit`, `overhang`, `min_feature`) to reset to None.
+
+        `min_feature` (mesh units, kept next to the project) sets rmin = min_feature / (2 h),
+        at least MIN_RMIN, now and after every set_grid; an explicit rmin drops it."""
+        rmin = fields.get("rmin")
+        if rmin is not None and rmin <= 1.0:
+            raise ValueError(
+                f"rmin={rmin:g} is no filter at all (a 1-voxel cone keeps every cell as it is: "
+                "checkerboard); use 1.5-3"
+            )
+        if min_feature is not None and rmin is not None:
+            raise ValueError("give rmin (voxels) or min_feature (mesh units), not both")
+        if min_feature is not None and min_feature <= 0:
+            raise ValueError("min_feature must be > 0 (pass clear=['min_feature'] to drop it)")
+        clear = list(clear)
+        drop_feature = "min_feature" in clear or rmin is not None
+        if "min_feature" in clear:
+            clear.remove("min_feature")
 
         def fn(body: ProjectIn) -> None:
             body.params = self._merge(body.params, ParamsSpec, fields, "params", clear)
 
-        return self._edit(project_id, fn)[0]
+        with self._lock, self._all_or_nothing(project_id):
+            project = self._edit(project_id, fn)[0]
+            if drop_feature:
+                self._update_extras(project_id, min_feature=None)
+            if min_feature is not None:
+                self._update_extras(project_id, min_feature=float(min_feature))
+                project = self._apply_min_feature(project_id)
+        return project
 
     def set_grid(self, project_id: str, **fields: Any) -> Project:
+        """Merge `GridSpec` fields; a stored min_feature rescales rmin to the new voxel size."""
+
         def fn(body: ProjectIn) -> None:
             body.grid = self._merge(body.grid, GridSpec, fields, "grid")
 
-        return self._edit(project_id, fn)[0]
+        with self._lock, self._all_or_nothing(project_id):
+            project = self._edit(project_id, fn)[0]
+            if self._extras(project_id).get("min_feature") is not None:
+                project = self._apply_min_feature(project_id)
+        return project
 
-    def set_material(self, project_id: str, **fields: Any) -> Project:
+    @contextmanager
+    def _all_or_nothing(self, project_id: str) -> Iterator[None]:
+        """Restore the project and its extras when the block fails half-way (e.g. the
+        voxelization behind min_feature raises after the grid was already saved)."""
+        before = self.store.get_project(project_id)
+        extras = self._extras(project_id)
+        try:
+            yield
+        except BaseException:
+            body = ProjectIn.model_validate(before.model_dump(exclude=_ENVELOPE))
+            self.store.update_project(project_id, body)
+            self._write_extras(project_id, extras)
+            raise
+
+    def min_feature(self, project_id: str) -> float | None:
+        """The physical minimum member size set with set_params(min_feature=...), else None."""
+        return self._extras(project_id).get("min_feature")
+
+    def _apply_min_feature(self, project_id: str) -> Project:
+        feature = self._extras(project_id)["min_feature"]
+        h = float(self._domain(project_id)[1].grid.h)
+        rmin = max(MIN_RMIN, feature / (2.0 * h))
+
         def fn(body: ProjectIn) -> None:
-            body.material = self._merge(body.material, MaterialSpec, fields, "material")
+            body.params = self._merge(body.params, ParamsSpec, {"rmin": rmin}, "params")
 
         return self._edit(project_id, fn)[0]
+
+    def set_material(
+        self,
+        project_id: str,
+        material: str | None = None,
+        yield_strength: float | None = None,
+        **fields: Any,
+    ) -> Project:
+        """Merge `MaterialSpec` fields (E, nu). `material` = a `materials.PRESETS` name (E, nu
+        and yield in N/mm/MPa; explicit E/nu win) or "custom"; `yield_strength` sets the yield
+        (same units as E). Name and yield are kept next to the project (`material`)."""
+        if yield_strength is not None and yield_strength <= 0:
+            raise ValueError("yield_strength must be > 0")
+        with self._lock:
+            project = self.store.get_project(project_id)
+            info = self.material(project_id)
+            name = info["name"]
+            ys = info.get("yield")
+            given = {k: v for k, v in fields.items() if v is not None}
+            if material is not None:
+                name, values = mat.preset(material)
+                if values is not None:
+                    given = {"E": values["E"], "nu": values["nu"], **given}
+                    ys = values["yield"]
+                elif "E" not in given and project.material.E == mat.DEFAULT_E:
+                    raise ValueError('material="custom" needs E (and yield_strength)')
+            elif given and name != mat.NOT_SET:
+                name = mat.CUSTOM  # E or nu changed by hand: no longer the preset
+            if yield_strength is not None:
+                ys = float(yield_strength)
+
+            def fn(body: ProjectIn) -> None:
+                body.material = self._merge(body.material, MaterialSpec, given, "material")
+
+            project = self._edit(project_id, fn)[0]
+            # E left at the default 1 without a yield is still no material (e.g. the defaults
+            # E=1, nu=0.3 passed explicitly): keep "not set" so displacements read as relative
+            if name == mat.NOT_SET and (project.material.E != mat.DEFAULT_E or ys is not None):
+                name = mat.CUSTOM
+            stored = {"name": name, "E": project.material.E, "nu": project.material.nu}
+            if ys is not None:
+                stored["yield"] = ys
+            if name in mat.PRESETS:
+                stored["units"] = mat.UNITS
+            self._update_extras(project_id, material=stored)
+        return project
+
+    def material(self, project_id: str) -> dict:
+        """Material of the project: name (a preset, "custom" or "not set" while E is the default
+        1), E, nu, and yield / units when known."""
+        m = self.store.get_project(project_id).material
+        return mat.resolve(self._extras(project_id).get("material"), m.E, m.nu)
+
+    def run_material(self, run_id: str) -> dict:
+        """`material` as it was for a run (the stored yield only while E and nu still match)."""
+        project = self.store.get_run(run_id).project
+        m = project.material
+        return mat.resolve(self._extras(project.id).get("material"), m.E, m.nu)
+
+    # per-project values that ProjectIn has no field for (material name/yield, min_feature)
+    def _extras_path(self, project_id: str) -> Path:
+        return self.store.root / "project_extras" / f"{project_id}.json"
+
+    def _extras(self, project_id: str) -> dict:
+        try:
+            data = json.loads(self._extras_path(project_id).read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _update_extras(self, project_id: str, **values: Any) -> None:
+        data = {**self._extras(project_id), **values}
+        self._write_extras(project_id, {k: v for k, v in data.items() if v is not None})
+
+    def _write_extras(self, project_id: str, data: dict) -> None:
+        path = self._extras_path(project_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
 
     # ---- voxelization and selections ------------------------------------------------------------
 
@@ -539,7 +681,7 @@ class Session:
     def voxel_stats(self, project_id: str) -> VoxelStats:
         """Grid statistics; warnings include loads/supports that resolve to nothing."""
         project, domain = self._domain(project_id)
-        return VoxelStats(**project_voxel_stats(project, domain))
+        return _with_param_notes(VoxelStats(**project_voxel_stats(project, domain)), project)
 
     def boundaries(self, project_id: str) -> dict:
         """Per load/support: resolved node count and bbox (what the optimizer will actually use);
@@ -653,7 +795,8 @@ class Session:
             else:
                 rho, grid, active, _ = res
                 x0 = resample_density(rho, grid, active, built.grid, float(project.params.volfrac))
-        rec = self.store.new_run(project, built, VoxelStats(**built.stats))
+        stats = _with_param_notes(VoxelStats(**built.stats), project)
+        rec = self.store.new_run(project, built, stats)
         if src is not None:
             self._set_warm_origin(rec.info.id, src.info.id)
         with self._run_lock:
@@ -707,6 +850,7 @@ class Session:
                 rho=rho,
                 outcome=result.status,
                 stress=result.stress,
+                mechanics=mechanics(result) if rho is not None else None,
             )
         return rec.snapshot()
 
@@ -762,8 +906,11 @@ class Session:
         rho: np.ndarray | None = None,
         outcome: str = "cancelled",
         stress: np.ndarray | None = None,
+        mechanics: dict | None = None,
     ) -> None:
         checks = run_checks(rec, rho)
+        if mechanics:  # stored with the run record (RunInfo has no field for it)
+            checks = {**(checks or {}), "mechanics": mechanics}
         with rec.lock:
             final = rec.final = rec.info.model_copy(deep=True)
             final.status = status
@@ -796,6 +943,10 @@ class Session:
 
     def list_runs(self) -> list[RunInfo]:
         return [r.snapshot() for r in self.store.list_runs()]
+
+    def run_project(self, run_id: str) -> Project:
+        """The project as it was when the run started."""
+        return self.store.get_run(run_id).project
 
     def run_cases(self, run_id: str) -> list[int]:
         """Project load-case numbers of a run, in the order of its per-case lists
@@ -1057,7 +1208,8 @@ class Session:
         """Von Mises of the final design: max, mean over solid cells (rho >= 0.5) and where the max is.
 
         `location` is the center of the element holding the maximum, in world coordinates.
-        `at_bc`: that element touches a load or support node (a boundary-condition singularity);
+        `at_bc`: that element touches a load or support node (a boundary-condition singularity;
+        `at_bc_kind` load | support | load and support);
         `max_excluding_bc` / `location_excluding_bc` / `cell_excluding_bc` are the same without
         those elements. `rho_at_max` is the density there; `max_solid` / `location_solid` /
         `cell_solid` (and `max_solid_excluding_bc` / `location_solid_excluding_bc`) take the max
@@ -1096,8 +1248,13 @@ class Session:
             _, loaded = solidcheck.loaded_nodes(
                 {i: n for i, n in enumerate(bcs.loads)}, dict(enumerate(bcs.forces or []))
             )
-            at_bc = solidcheck.bc_element_mask([*loaded.values(), *bcs.supports], stress.shape)
+            at_load = solidcheck.bc_element_mask([*loaded.values()], stress.shape)
+            at_support = solidcheck.bc_element_mask([*bcs.supports], stress.shape)
+            at_bc = at_load | at_support
             out["at_bc"] = bool(at_bc[cell])
+            if at_bc[cell]:
+                kinds = [k for k, m in (("load", at_load), ("support", at_support)) if m[cell]]
+                out["at_bc_kind"] = " and ".join(kinds)
             rest = np.where(at_bc, 0.0, stress)
             c2 = np.unravel_index(int(np.argmax(rest)), rest.shape)
             out["max_excluding_bc"] = float(rest[c2])
@@ -1121,6 +1278,39 @@ class Session:
             out["max_over_limit"] = out["max"] / limit
             if "max_excluding_bc" in out:
                 out["max_excluding_bc_over_limit"] = out["max_excluding_bc"] / limit
+        out.update(self._strength(run_id, out))
+        return out
+
+    def _strength(self, run_id: str, summary: dict) -> dict:
+        """material, max displacements and, with a known yield, safety_factor = yield /
+        max_excluding_bc (max without it) and a one-line verdict."""
+        rec = self.store.get_run(run_id)
+        m = (rec.snapshot().checks or {}).get("mechanics") or {}
+        material = self.run_material(run_id)
+        out: dict[str, Any] = {"material": material}
+        for key in ("max_displacement", "solid_max_displacement"):
+            if key in m:
+                out[key] = m[key]
+        if material["name"] == mat.NOT_SET and "max_displacement" in out:
+            out["displacement_note"] = "E is not set (1): displacements are only relative"
+        if "yield" in material:
+            peak = summary.get("max_excluding_bc", summary["max"])
+            out["safety_factor"], out["verdict"] = mat.verdict(material["yield"], peak)
+            if m.get("solid_broken"):
+                out["verdict"] = (
+                    "unreliable: the part cut at density 0.5 loses a load path, so these "
+                    f"stresses are not the exported part's ({out['verdict']})"
+                )
+            elif m.get("grey_fraction", 0.0) > GREY_WARN:
+                out["verdict"] += (
+                    f"; approximate: {100 * m['grey_fraction']:.0f} % grey cells "
+                    "(heaviside=true for a crisp part)"
+                )
+        else:
+            out["verdict"] = (
+                "unknown: no yield strength; set_material(project_id, yield_strength=...) "
+                "applies to this run, a preset (material=...) changes E and needs a re-run"
+            )
         return out
 
     # ---- struts -------------------------------------------------------------------------------
@@ -1514,6 +1704,51 @@ def _zones_key(p: Project) -> list[dict]:
     """Keep-in/keep-out zones and reference models as far as they shape the problem (not their
     id, name or viewer visibility)."""
     return [m.model_dump(exclude={"id", "name", "visible"}) for m in p.ref_models]
+
+
+def rmin_warning(rmin: float) -> str | None:
+    """Warning for a filter radius that does not (or barely) filter (case files may still carry
+    one; set_params refuses rmin <= 1)."""
+    if rmin >= MIN_RMIN:
+        return None
+    if rmin > 1.0:
+        return (
+            f"rmin={rmin:g} barely filters (neighbor weight {rmin - 1:.2g} against {rmin:g} in "
+            f"the cell itself): checkerboards are likely; set rmin {MIN_RMIN:g}-3"
+        )
+    return (
+        f"rmin={rmin:g} is no filter (a 1-voxel cone keeps every cell as it is): expect a "
+        "checkerboard whose compliance is not comparable; set rmin 1.5-3"
+    )
+
+
+def _with_param_notes(stats: VoxelStats, project: ProjectIn) -> VoxelStats:
+    note = rmin_warning(project.params.rmin)
+    if note and note not in stats.warnings:
+        stats.warnings = [*stats.warnings, note]
+    return stats
+
+
+_MECHANICS = (
+    "compliance",
+    "max_displacement",
+    "solid_compliance",
+    "solid_case_compliance",
+    "solid_max_displacement",
+    "solid_broken",
+    "solid_unconverged",
+    "grey_fraction",
+)
+
+
+def mechanics(result: Any) -> dict:
+    """`OptimizeResult` end-of-run numbers (RunInfo.checks["mechanics"]); {} if it has none."""
+    out = {}
+    for key in _MECHANICS:
+        v = getattr(result, key, None)
+        if v is not None and v is not False:
+            out[key] = list(v) if isinstance(v, tuple) else v
+    return out
 
 
 def _finite_vec(v: Sequence[float], n: int, what: str) -> np.ndarray:
