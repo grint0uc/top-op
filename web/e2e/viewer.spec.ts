@@ -334,7 +334,8 @@ test('an AI pick of a load added during a live run keeps the forming density; th
   await page.goto(`/viewer?project=${p.id}`);
   await waitReady(page);
   // a run that cannot converge within the test: it is cancelled below
-  const long = { ...p, grid: { ...p.grid, elements_along_longest: 32 }, params: { ...p.params, max_iter: 2000, tol: 1e-12 } };
+  // (grid 48 + heaviside: the plateau stop comes after 100+ s, not ~15 s as at grid 32 without projection)
+  const long = { ...p, grid: { ...p.grid, elements_along_longest: 48 }, params: { ...p.params, max_iter: 2000, tol: 1e-12, heaviside: true } };
   expect((await request.put(`/api/projects/${p.id}`, { data: long })).ok()).toBeTruthy();
   const res = await request.post('/api/runs', { data: { project_id: p.id } });
   expect(res.ok(), await res.text()).toBeTruthy();

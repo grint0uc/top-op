@@ -31,7 +31,9 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def tip_cantilever():
-    pb = benchmarks.cantilever(30, 10, 2)
+    # 4 layers: with 2, a symmetric pair of cells ends at rho 0.4995 / 0.5005, and the 0.5 cut
+    # (5.6x stiffer or softer) then depends on the CPU's rounding
+    pb = benchmarks.cantilever(30, 10, 4)
     pb.passive[-2:, :2, :] = 1  # material under the tip load at any threshold
     return pb
 
@@ -49,6 +51,8 @@ def test_solid_compliance_matches_a_crisp_run_and_undercuts_a_grey_one():
     assert grey.compliance == pytest.approx(grey.history[-1].compliance, rel=0.01)
     crisp = optimize(pb, dataclasses.replace(base, max_iter=100, heaviside=True))
     assert crisp.grey_fraction < 0.15
+    free = pb.passive == 0
+    assert np.abs(np.asarray(crisp.rho)[free] - 0.5).min() > 0.05  # no cell on the cut's edge
     assert crisp.solid_compliance == pytest.approx(crisp.compliance, rel=0.1)
     assert crisp.solid_case_compliance == pytest.approx((crisp.solid_compliance,))
     assert not crisp.solid_broken
