@@ -9,8 +9,10 @@ times sqrt(density), so void cells read 0 and solid cells their real stress (`Re
 `g = c_k sigma_PN / stress_limit - 1 <= 0` (`IterationInfo.constraint`), with adjoint sensitivities
 through the filter / overhang / projection chain. A stress limit forces MMA (rows: volume, stress).
 
-**What to set.** `stress_limit` in the units of E (stress = E x strain: E in MPa gives MPa, whatever
-the length unit), chosen relative to the max stress of an unconstrained run. `stress_pnorm` is
+**What to set.** `stress_limit` in force/length^2 of the model's units (MPa for N and mm). With
+prescribed forces the stress does not depend on E (E only scales strains, displacements and
+compliance), so E = 1 still gives the right stress. Choose it relative to the max stress of an
+unconstrained run, or below the material's yield (`set_material`). `stress_pnorm` is
 optional: the FINAL exponent of the p continuation (default 64), which starts at min(8,
 `stress_pnorm`). `move` only caps the step: while the stress row is on the move is at most 0.1, and
 0.05 once the constraint is near-active; a row far from active is dropped and uses the full `move`
@@ -69,6 +71,10 @@ restart costs 3 % compliance at vf 0.5. Before this change (200 its): 1.152 and 
 - Feasibility is not guaranteed: if the volume cannot carry the load at the limit, the run ends fully
   stressed above it, volume exact (`constraint` > 0, `max_iter`). l_bracket(40) vf 0.3: the unconstrained
   inner flange already carries 1.3x the limit along the whole arm; the limit is met at ~0.33 volume.
+  More iterations do not help: the volume is a hard cap, so raise volfrac or the limit. The MCP run
+  summary warns ("stress limit NOT met") when the final constraint is above 0.01, with the peak's
+  location and, when the peak touches a load or support (a boundary singularity no volfrac
+  removes), its value without those cells.
 - One-iteration lag: `IterationInfo.stress_max` / `constraint` belong to the design evaluated at the
   start of that iteration; `Result.stress` is recomputed for the returned (updated) design.
 - `c_k sigma_PN` estimates the max (the final max can differ from `constraint` by a few percent).

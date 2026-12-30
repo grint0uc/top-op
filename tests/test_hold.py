@@ -1,0 +1,270 @@
+"""Will it hold: material presets, displacement, safety factor, the thresholded part's compliance,
+stress-limit misses and filter-radius guards."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import anyio
+import numpy as np
+import pytest
+from mcp import Client
+
+from topop import materials
+from topop.agent import Session
+from topop.core import benchmarks
+from topop.core.optimize import optimize
+from topop.mcp_server import create_server
+from topop.server.schemas import ProjectIn
+
+SUPPORT = {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}
+TIP = {"kind": "normal", "direction": [0, 0, 1], "within": [[48, -4, 16], [64, 24, 24]]}
+
+
+@pytest.fixture(autouse=True)
+def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    d = tmp_path / "data"
+    monkeypatch.setenv("TOPOP_DATA_DIR", str(d))
+    return d
+
+
+def tip_cantilever():
+    pb = benchmarks.cantilever(30, 10, 2)
+    pb.passive[-2:, :2, :] = 1  # material under the tip load at any threshold
+    return pb
+
+
+# ---- core: end-of-run numbers -------------------------------------------------------------------
+
+
+def test_solid_compliance_matches_a_crisp_run_and_undercuts_a_grey_one():
+    pb = tip_cantilever()
+    base = benchmarks.cantilever_params()
+    grey = optimize(pb, dataclasses.replace(base, max_iter=60))
+    assert grey.grey_fraction > 0.3
+    # the penalised grey field reads far less stiff than the part that is exported
+    assert grey.solid_compliance < 0.7 * grey.compliance
+    assert grey.compliance == pytest.approx(grey.history[-1].compliance, rel=0.01)
+    crisp = optimize(pb, dataclasses.replace(base, max_iter=100, heaviside=True))
+    assert crisp.grey_fraction < 0.15
+    assert crisp.solid_compliance == pytest.approx(crisp.compliance, rel=0.1)
+    assert crisp.solid_case_compliance == pytest.approx((crisp.solid_compliance,))
+    assert not crisp.solid_broken
+
+
+def test_max_displacement_scales_with_one_over_E_and_bounds_the_mean_tip_deflection():
+    pb = benchmarks.tip_loaded_beam(16, 4, 4)
+    params = dataclasses.replace(benchmarks.cantilever_params(), max_iter=1, volfrac=0.9)
+    r1 = optimize(pb, params)
+    pb.material = dataclasses.replace(pb.material, E=2000.0)
+    r2 = optimize(pb, params)
+    # |F| = 1 spread evenly over the tip: compliance = mean tip deflection <= max |u|
+    assert r1.compliance <= r1.max_displacement < 1.5 * r1.compliance
+    assert r2.max_displacement == pytest.approx(r1.max_displacement / 2000.0, rel=1e-3)
+    assert r2.solid_max_displacement == pytest.approx(r1.solid_max_displacement / 2000, rel=1e-3)
+    assert np.allclose(r1.stress, r2.stress, rtol=1e-3, atol=1e-9)  # stress does not see E
+
+
+def test_solid_compliance_is_dropped_when_the_cut_loses_the_load():
+    pb = benchmarks.cantilever(30, 10, 2)  # the tip edge load ends up on void at 0.5
+    params = dataclasses.replace(benchmarks.cantilever_params(), max_iter=80, heaviside=True)
+    r = optimize(pb, params)
+    assert r.solid_broken and r.solid_compliance is None and r.compliance > 0
+
+
+# ---- materials ----------------------------------------------------------------------------------
+
+
+def test_presets_and_verdicts():
+    assert materials.preset("petg") == ("PETG", materials.PRESETS["PETG"])
+    assert materials.preset("Custom") == ("custom", None)
+    with pytest.raises(ValueError, match="valid"):
+        materials.preset("unobtainium")
+    sf, text = materials.verdict(50.0, 10.0)
+    assert sf == 5.0 and text.startswith("holds")
+    assert materials.verdict(50.0, 40.0)[1].startswith("marginal")
+    assert "does NOT hold" in materials.verdict(50.0, 100.0)[1]
+    assert materials.resolve(None, 1.0, 0.3)["name"] == "not set"
+    assert materials.resolve(None, 2000.0, 0.3)["name"] == "custom"
+    stored = {"name": "PLA", "E": 3500.0, "nu": 0.36, "yield": 50.0}
+    assert materials.resolve(stored, 3500.0, 0.36)["yield"] == 50.0
+    assert "yield" not in materials.resolve(stored, 3000.0, 0.36)  # E changed since
+
+
+def test_session_material_presets_yield_and_min_feature(examples_dir):
+    s = Session()
+    mesh = s.load_mesh(examples_dir / "cantilever.stl")
+    pid = s.create_project(ProjectIn.model_validate({"design_mesh": {"mesh_id": mesh.id}})).id
+    assert s.material(pid)["name"] == "not set"
+    p = s.set_material(pid, material="PETG")
+    assert (p.material.E, p.material.nu) == (2100.0, 0.38)
+    assert s.material(pid) == {
+        "name": "PETG", "E": 2100.0, "nu": 0.38, "yield": 45.0, "units": "N, mm, MPa"
+    }  # fmt: skip
+    s.set_material(pid, yield_strength=40.0)
+    assert s.material(pid)["yield"] == 40.0 and s.material(pid)["name"] == "PETG"
+    s.set_material(pid, E=2000.0)
+    assert s.material(pid)["name"] == "custom" and s.material(pid)["yield"] == 40.0
+    with pytest.raises(ValueError, match="valid"):
+        s.set_material(pid, material="wood")
+    # rmin <= 1 is the identity filter
+    with pytest.raises(ValueError, match="no filter"):
+        s.set_params(pid, rmin=1.0)
+    # min_feature keeps the physical filter radius across resolutions (cantilever: 60 long)
+    s.set_grid(pid, elements_along_longest=30)  # h = 2
+    assert s.set_params(pid, min_feature=12.0).params.rmin == pytest.approx(3.0)
+    assert s.set_grid(pid, elements_along_longest=60).params.rmin == pytest.approx(6.0)
+    assert s.set_grid(pid, elements_along_longest=10).params.rmin == pytest.approx(1.5)  # floor
+    assert s.set_params(pid, rmin=2.5).params.rmin == 2.5  # an explicit rmin drops min_feature
+    assert s.min_feature(pid) is None
+    assert s.set_grid(pid, elements_along_longest=30).params.rmin == 2.5
+    with pytest.raises(ValueError, match="not both"):
+        s.set_params(pid, rmin=2.0, min_feature=4.0)
+
+
+# ---- MCP ----------------------------------------------------------------------------------------
+
+
+class Agent:
+    def __init__(self, client: Client):
+        self.client = client
+
+    async def __call__(self, tool: str, /, **args) -> dict:
+        res = await self.client.call_tool(tool, args)
+        assert not res.is_error, f"{tool} failed: {res.content[0].text}"
+        return json.loads(res.content[0].text)
+
+    async def fails(self, tool: str, /, **args) -> str:
+        res = await self.client.call_tool(tool, args)
+        assert res.is_error, f"{tool} should have failed"
+        return res.content[0].text
+
+
+def drive(scenario):
+    async def main():
+        async with Client(create_server()) as client:
+            return await scenario(Agent(client))
+
+    return anyio.run(main)
+
+
+async def cantilever(agent: Agent, examples_dir: Path, **project) -> str:
+    mesh = await agent("load_mesh", path=str(examples_dir / "cantilever.stl"))
+    made = await agent(
+        "create_project",
+        name="cantilever",
+        design_mesh_id=mesh["id"],
+        **{"elements_along_longest": 16, "max_iter": 50, **project},
+    )
+    await agent("add_support", project_id=made["project_id"], selection=SUPPORT)
+    await agent("add_load", project_id=made["project_id"], selection=TIP, force=[0, 0, -100])
+    return made["project_id"]
+
+
+def test_mcp_run_reports_strength_solid_compliance_and_displacement(examples_dir):
+    async def scenario(agent: Agent):
+        pid = await cantilever(agent, examples_dir, material="PLA")
+        out = await agent("run", project_id=pid, max_iter=30)
+        st = out["strength"]
+        assert st["material"] == "PLA" and st["yield"] == 50.0
+        assert st["safety_factor"] == pytest.approx(50.0 / st["peak_stress"], rel=1e-4)
+        assert st["verdict"].split(":")[0] in ("holds", "marginal", "does NOT hold")
+        assert st["max_displacement"] > 0
+        assert 0 < out["compliance"]["solid"] < out["compliance"]["last"]
+        assert out["grey_fraction"] > 0.15
+        assert any("compare runs by compliance.solid" in w for w in out["warnings"])
+        assert out["grid"]["min_member"] == pytest.approx(2 * 2.0 * out["grid"]["h"], rel=1e-4)
+        ss = await agent("result_stress_summary", run_id=out["run_id"])
+        assert ss["material"]["name"] == "PLA" and ss["verdict"] == st["verdict"]
+        assert ss["safety_factor"] == pytest.approx(50.0 / ss["max_excluding_bc"], rel=1e-4)
+        assert ss["solid_max_displacement"] > 0
+
+        # stress does not depend on E: the same run with steel's E has the same peak, less sag
+        await agent("set_material", project_id=pid, material="steel", nu=0.36)
+        steel = (await agent("run", project_id=pid, max_iter=30))["strength"]
+        assert steel["peak_stress"] == pytest.approx(st["peak_stress"], rel=1e-3)
+        assert steel["max_displacement"] == pytest.approx(
+            st["max_displacement"] * 3500 / 210000, rel=0.05
+        )
+        assert steel["safety_factor"] > st["safety_factor"]
+
+        # no material: no verdict, a hint; displacements flagged as relative
+        bare = await cantilever(agent, examples_dir)
+        made = await agent("get_project", project_id=bare)
+        assert made["material"]["E"] == 1.0
+        bare_run = await agent("run", project_id=bare, max_iter=4)
+        b = bare_run["strength"]
+        assert b["material"] == "not set" and "safety_factor" not in b
+        assert b["verdict"].startswith("unknown") and "relative" in b["displacement_note"]
+        # a yield alone applies to the finished run (stress is independent of E)
+        await agent("set_material", project_id=bare, yield_strength=1000.0)
+        again = (await agent("get_run", run_id=bare_run["run_id"]))["strength"]
+        assert again["material"] == "custom" and again["safety_factor"] == pytest.approx(
+            1000.0 / b["peak_stress"], rel=1e-4
+        )
+
+    drive(scenario)
+
+
+def test_mcp_material_and_rmin_validation(examples_dir):
+    async def scenario(agent: Agent):
+        mesh = await agent("load_mesh", path=str(examples_dir / "cantilever.stl"))
+        bad = await agent.fails(
+            "create_project", name="x", design_mesh_id=mesh["id"], material="balsa"
+        )
+        assert "valid" in bad
+        custom = await agent.fails(
+            "create_project", name="x", design_mesh_id=mesh["id"], material="custom"
+        )
+        assert "needs E" in custom
+        assert "no filter" in await agent.fails(
+            "create_project", name="x", design_mesh_id=mesh["id"], rmin=1.0
+        )
+        made = await agent(
+            "create_project",
+            name="x",
+            design_mesh_id=mesh["id"],
+            material="custom",
+            E=1000.0,
+            yield_strength=30.0,
+        )
+        assert made["material"] == {
+            "name": "custom", "E": 1000.0, "nu": 0.3, "yield": 30.0, "units": "N, mm, MPa"
+        }  # fmt: skip
+        pid = made["project_id"]
+        assert "no filter" in await agent.fails("set_params", project_id=pid, rmin=0.9)
+        p = await agent("set_params", project_id=pid, min_feature=8.0)
+        assert p["min_feature"] == 8.0 and p["params"]["rmin"] > 1.5
+        p = await agent("set_params", project_id=pid, min_feature=0)
+        assert "min_feature" not in p
+        m = await agent("set_material", project_id=pid, material="Al6061")
+        assert m["material"]["E"] == 68900.0 and m["material"]["yield"] == 276.0
+
+    drive(scenario)
+
+
+def test_mcp_warns_when_a_stress_limit_is_missed(examples_dir):
+    async def scenario(agent: Agent):
+        pid = await cantilever(agent, examples_dir)
+        free = await agent("run", project_id=pid, max_iter=6)
+        assert not any("NOT met" in w for w in free["warnings"])
+        limit = 0.2 * free["stress_max"]  # far below what the volume can carry
+        await agent("set_params", project_id=pid, stress_limit=limit)
+        out = await agent("run", project_id=pid, max_iter=12)
+        assert out["constraint"] > 0.01
+        miss = [w for w in out["warnings"] if "stress limit NOT met" in w]
+        assert len(miss) == 1
+        assert "raise volfrac or the limit" in miss[0]
+        assert "more iterations rarely help" in miss[0]
+
+        # a verdict on a part whose 0.5 cut drops the load is flagged, not quoted as "holds"
+        pid = await cantilever(agent, examples_dir, material="PETG")
+        await agent("set_params", project_id=pid, stress_limit=3.0)
+        out = await agent("run", project_id=pid, max_iter=20)
+        assert out["compliance"]["solid"] is None
+        assert any("loses a load path" in w for w in out["warnings"])
+        assert out["strength"]["verdict"].startswith("unreliable")
+
+    drive(scenario)
