@@ -352,9 +352,18 @@ def test_iteration_record_and_summary_carry_per_case_values():
     assert rec.case_compliance == [2.0, 3.0] and rec.case_stress_max == [1.5, 2.0]
     assert iteration_record(IterationInfo(1, 1.0, 0.3, 0.1, 0.0)).case_compliance is None
     run = RunInfo(id="x", project_id="p", status="done", created_at="t", history=[rec])
-    stub = type(
-        "S", (), {"run_outcome": staticmethod(lambda rid: {}), "run_cases": lambda self, r: [0, 1]}
-    )()  # needs run_outcome and run_cases only
+
+    class S:  # summarize_run needs run_outcome, run_cases and stress_summary only
+        def run_outcome(self, rid):
+            return {}
+
+        def run_cases(self, rid):
+            return [0, 1]
+
+        def stress_summary(self, rid):
+            raise ValueError("no stress field")
+
+    stub = S()
     out = summarize_run(stub, run)
     assert out["case_compliance"] == [2.0, 3.0] and out["case_stress_max"] == [1.5, 2.0]
 

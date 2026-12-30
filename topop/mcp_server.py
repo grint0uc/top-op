@@ -285,9 +285,9 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
             out["case_stress_max"] = hist[-1].case_stress_max
         if "case_compliance" in out or "case_stress_max" in out:
             out["cases"] = session.run_cases(info.id)  # project case number of each entry
-    params = session.run_project(info.id).params
     if info.stats:
         s = info.stats
+        params = session.run_project(info.id).params
         out["grid"] = {
             "shape": [s.nx, s.ny, s.nz],
             "h": s.h,
@@ -295,12 +295,6 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
             "min_member": 2 * params.rmin * s.h,  # about the thinnest feature the filter allows
         }
         out["warnings"] = s.warnings
-    if params.rmin <= 1.0:
-        _warn(
-            out,
-            f"rmin={params.rmin:g} is no filter (checkerboard result, its compliance is not "
-            "comparable): set rmin 1.5-3",
-        )
     c = info.checks or {}
     if "n_bodies" in c:  # the part thresholded at 0.5: separate bodies, cavities, bare loads
         cav = c.get("cavities") or {}

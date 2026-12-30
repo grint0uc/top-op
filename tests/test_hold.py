@@ -124,6 +124,16 @@ def test_session_material_presets_yield_and_min_feature(examples_dir):
         s.set_params(pid, rmin=2.0, min_feature=4.0)
 
 
+def test_case_file_rmin_one_still_runs_but_warns(examples_dir):
+    s = Session()
+    mesh = s.load_mesh(examples_dir / "cantilever.stl")
+    body = {"design_mesh": {"mesh_id": mesh.id}, "params": {"rmin": 1.0}}
+    pid = s.create_project(ProjectIn.model_validate(body)).id  # an existing case file
+    assert any("rmin=1 is no filter" in w for w in s.voxel_stats(pid).warnings)
+    s.set_params(pid, rmin=2.0)
+    assert not any("no filter" in w for w in s.voxel_stats(pid).warnings)
+
+
 # ---- MCP ----------------------------------------------------------------------------------------
 
 

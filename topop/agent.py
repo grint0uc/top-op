@@ -661,7 +661,7 @@ class Session:
     def voxel_stats(self, project_id: str) -> VoxelStats:
         """Grid statistics; warnings include loads/supports that resolve to nothing."""
         project, domain = self._domain(project_id)
-        return VoxelStats(**project_voxel_stats(project, domain))
+        return _with_param_notes(VoxelStats(**project_voxel_stats(project, domain)), project)
 
     def boundaries(self, project_id: str) -> dict:
         """Per load/support: resolved node count and bbox (what the optimizer will actually use);
@@ -755,7 +755,8 @@ class Session:
             built = build_problem(project, domain.meshes_world, domain)
         except ProblemInvalid as exc:
             raise ProjectInvalid(exc.issues) from exc
-        rec = self.store.new_run(project, built, VoxelStats(**built.stats))
+        stats = _with_param_notes(VoxelStats(**built.stats), project)
+        rec = self.store.new_run(project, built, stats)
         with self._run_lock:
             if rec.cancel.is_set():  # cancelled while waiting for the previous run
                 self._finish(rec, "cancelled", "cancelled while queued")
@@ -1586,6 +1587,23 @@ __all__ = [
     "parse_selection",
     "pretty_json",
 ]
+
+
+def rmin_warning(rmin: float) -> str | None:
+    """Warning for a filter radius that does not filter (case files may still carry one)."""
+    if rmin > 1.0:
+        return None
+    return (
+        f"rmin={rmin:g} is no filter (a 1-voxel cone keeps every cell as it is): expect a "
+        "checkerboard whose compliance is not comparable; set rmin 1.5-3"
+    )
+
+
+def _with_param_notes(stats: VoxelStats, project: ProjectIn) -> VoxelStats:
+    note = rmin_warning(project.params.rmin)
+    if note and note not in stats.warnings:
+        stats.warnings = [*stats.warnings, note]
+    return stats
 
 
 _MECHANICS = (
