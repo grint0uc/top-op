@@ -6,6 +6,7 @@ import struct
 from typing import Annotated
 
 import numpy as np
+import trimesh
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
@@ -39,10 +40,14 @@ PREVIEW_SMOOTH = 3
 WARNINGS_HEADER = "X-Topop-Warnings"
 TRIM_HEADER_DOC = {
     WARNINGS_HEADER: {
-        "description": "Why `trim=true` left the result untrimmed (joined with '; '); absent if fine",
+        "description": "Why the result was not trimmed (joined with '; '); absent if fine",
         "schema": {"type": "string"},
     }
 }
+TRIM_DOC = (
+    "Intersect with the design mesh plus keep-ins, minus keep-outs (the design's holes stay "
+    "open). Default: when the design mesh is watertight, as the MCP export and `topop run` do"
+)
 
 StoreDep = Annotated[Store, Depends(get_store)]
 RunsDep = Annotated[RunManager, Depends(get_runs)]
@@ -69,6 +74,15 @@ async def _result(
     if res is None:
         raise HTTPException(409, f"run {run_id} has no density result")
     return rec, res
+
+
+def _trimmed(
+    store: Store, rec: RunRecord, mesh: trimesh.Trimesh, h: float, trim: bool | None
+) -> tuple[trimesh.Trimesh, list[str]]:
+    auto: list[str] = []
+    if trim is None:
+        trim, auto = store.auto_trim(rec)
+    return store.trim_result(rec, mesh, h) if trim else (mesh, auto)
 
 
 def _attachment(data: bytes, media_type: str, filename: str) -> Response:
@@ -198,20 +212,20 @@ async def cancel_run(id: str, runs: RunsDep) -> RunInfo:
     "/runs/{id}/result.stl",
     response_class=Response,
     responses=_binary("model/stl", "Isosurface of the density field", TRIM_HEADER_DOC),
-    summary="Export the result as STL (trim=true: intersected with the design mesh)",
+    summary="Export the result as STL, trimmed to the design surface (as the MCP export)",
 )
 async def result_stl(
     id: str,
     store: StoreDep,
     threshold: float = Query(0.5, ge=0, le=1),
     smooth: int = Query(3, ge=0, le=50),
-    trim: bool = Query(False),
+    trim: bool | None = Query(None, description=TRIM_DOC),
 ) -> Response:
     rec, (rho, grid, _, _) = await _result(store, id)
 
     def work() -> tuple[bytes, list[str]]:
         mesh = density_to_mesh(rho, grid, threshold, smooth)
-        mesh, warnings = store.trim_result(rec, mesh) if trim else (mesh, [])
+        mesh, warnings = _trimmed(store, rec, mesh, grid.h, trim)
         return to_stl_bytes(mesh, licensing.stl_header()), warnings
 
     try:
@@ -308,14 +322,14 @@ async def run_preview(
     store: StoreDep,
     threshold: float = Query(0.5, ge=0, le=1),
     view: str = Query("iso"),
-    trim: bool = Query(False),
+    trim: bool | None = Query(None, description=TRIM_DOC),
 ) -> Response:
     rec, (rho, grid, _, _) = await _result(store, id)
 
     def work() -> tuple[bytes, list[str]]:
         design = store.design_world(rec)
         result = density_to_mesh(rho, grid, threshold, PREVIEW_SMOOTH)
-        result, warnings = store.trim_result(rec, result) if trim else (result, [])
+        result, warnings = _trimmed(store, rec, result, grid.h, trim)
         layers = [(design, DESIGN_RGB, 0.15), (result, RESULT_RGB, 1.0)]
         return render_png([layer for layer in layers if layer[0] is not None], view), warnings
 

@@ -34,10 +34,9 @@ from topop.core.export import (
     to_npz_bytes,
     to_stl_bytes,
     to_vti_bytes,
-    trim_to_zones,
 )
-from topop.core.loads import Bore, find_bores, hole_axes
-from topop.core.optimize import optimize, resample_density
+from topop.core.loads import hole_axes
+from topop.core.optimize import STRESS_FEAS_TOL, optimize, resample_density
 from topop.core.problem import IterationInfo
 from topop.core.selection import compute_facets, facet_faces, node_xyz, resolved_preview
 from topop.core.step import META_FACE_TO_FACET
@@ -1012,8 +1011,9 @@ class Session:
         fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
         """(binary STL, warnings). `trim` intersects the surface with the design mesh (plus
-        keep-ins, minus keep-outs: `_trim`); None = when the design mesh is watertight. If that is
-        impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning.
+        keep-ins, minus keep-outs: `Store.trim_result`); None = when the design mesh is watertight.
+        If that is impossible (open mesh, failed boolean) the untrimmed surface is returned plus a
+        warning.
         The 80-byte header carries the licence notice (`licensing.stl_header`)."""
         data, warnings, _ = self.export_stl_report(run_id, threshold, smooth, trim, fill_cavities)
         return data, warnings
@@ -1037,7 +1037,7 @@ class Session:
         report: dict[str, Any] = {}
         auto: list[str] = []
         if trim is None:
-            trim, auto = self._auto_trim(rec)
+            trim, auto = self.store.auto_trim(rec)
         if fill_cavities:
             rho, report["filled_cavities"] = self._fill(rho, grid, active, threshold)
         if drop_debris:
@@ -1046,7 +1046,7 @@ class Session:
                 report["debris_dropped"] = dropped
         checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
         mesh = self._isosurface(rho, grid, threshold, smooth)
-        mesh, warnings = self._trim(rec, mesh, grid.h) if trim else (mesh, list(auto))
+        mesh, warnings = self.store.trim_result(rec, mesh, grid.h) if trim else (mesh, list(auto))
         report["trimmed"] = bool(trim) and not any(w.startswith("not trimmed") for w in warnings)
         if not trim:
             warnings += self._outside_design(rec, mesh, grid.h)
@@ -1055,94 +1055,10 @@ class Session:
         report["checks"] = checks
         return to_stl_bytes(mesh, licensing.stl_header()), warnings, report
 
-    def _run_meshes(self, rec: RunRecord) -> dict | None:
-        """World meshes of the run's project (design + "ref:<id>"), None if the design is gone; a
-        missing reference mesh is left out (its zone is then not kept by a trim)."""
-        built = rec.built
-        if built is not None:
-            return built.meshes_world
-        try:
-            return load_project_meshes(rec.project, self.store.get_mesh)
-        except (NotFoundError, ValueError):
-            pass
-        try:
-            meshes = load_project_meshes(
-                rec.project.model_copy(update={"ref_models": []}), self.store.get_mesh
-            )
-        except (NotFoundError, ValueError):
-            return None
-        for ref in rec.project.ref_models:
-            try:
-                one = rec.project.model_copy(update={"ref_models": [ref]})
-                meshes.update(load_project_meshes(one, self.store.get_mesh))
-            except (NotFoundError, ValueError):
-                continue
-        return meshes
-
-    def _design_bores(
-        self, mesh_id: str | None, world: trimesh.Trimesh
-    ) -> list[tuple[list[int], np.ndarray, Bore]]:
-        """([facet ids], triangle ids, bore) of each hole of the design: `find_bores` over its
-        cylinder facets (ids as S# numbers them); [] when the raw mesh is gone."""
-        try:
-            raw = self.store.get_mesh(mesh_id) if mesh_id else None
-            facets = self.store.mesh_facets(mesh_id, ent.FACET_ANGLE)[0] if raw else []
-        except (NotFoundError, ValueError):
-            return []
-        if raw is None or len(raw.faces) != len(world.faces):
-            return []
-        cyl = [int(f["id"]) for f in facets if f.get("kind") == "cylinder"]
-        if not cyl:
-            return []
-        labels = ent.face_to_facet(raw)
-        groups = [np.flatnonzero(labels == k) for k in cyl]
-        return [
-            ([cyl[g] for g in b.groups], np.concatenate([groups[g] for g in b.groups]), b)
-            for b in find_bores(world, groups)
-        ]
-
-    def _auto_trim(self, rec: RunRecord) -> tuple[bool, list[str]]:
-        """(trim by default?, why not): trim when the design mesh is watertight."""
-        meshes = self._run_meshes(rec)
-        design = None if meshes is None else meshes.get(DESIGN)
-        if design is not None and design.is_watertight:
-            return True, []
-        why = (
-            "not trimmed to the design (the design mesh is not watertight): the STL is the voxel "
-            "surface, so holes come out narrower and faces stepped by up to one voxel"
-        )
-        return False, [why]
-
-    def _trim(
-        self, rec: RunRecord, mesh: trimesh.Trimesh, h: float
-    ) -> tuple[trimesh.Trimesh, list[str]]:
-        """`mesh` ∩ (design ∪ keep-ins) − keep-outs in world space (`trim_to_zones`): the
-        design's bores stay open and keep-ins within one voxel of the design add no staircase."""
-        meshes = self._run_meshes(rec)
-        design = None if meshes is None else meshes.get(DESIGN)
-        if design is None:
-            return mesh, ["not trimmed to the design: the design mesh is not available"]
-        zones: dict[str, list] = {"keep_in": [], "keep_out": []}
-        missing: list[str] = []
-        for ref, label in zip(rec.project.ref_models, zone_labels(rec.project), strict=True):
-            world = meshes.get(f"ref:{ref.id}")
-            if world is not None:
-                zones[ref.mode].append((label, world))
-            else:
-                missing.append(f"{ref.mode.replace('_', '-')} {label}: its mesh is gone, not used")
-        bores = []
-        if zones["keep_in"]:
-            found = self._design_bores(rec.project.design_mesh.mesh_id, design)
-            bores = [bore.volume() for _, _, bore in found]
-        out, warnings = trim_to_zones(
-            mesh, design, zones["keep_in"], zones["keep_out"], keep_open=bores, tol=h
-        )
-        return out, [*warnings, *missing]
-
     def _outside_design(self, rec: RunRecord, mesh: trimesh.Trimesh, h: float) -> list[str]:
         """A warning when the untrimmed voxel surface pokes out of the bbox of the design mesh
         and its keep-in bodies (which a trim keeps)."""
-        meshes = self._run_meshes(rec)
+        meshes = self.store.run_meshes(rec)
         design = None if meshes is None else meshes.get(DESIGN)
         if design is None or not design.is_watertight or not len(mesh.faces):
             return []  # without a watertight design trim cannot help
@@ -1296,8 +1212,8 @@ class Session:
         result = self._isosurface(rho, grid, threshold, PREVIEW_SMOOTH)
         auto: list[str] = []
         if trim is None:
-            trim, auto = self._auto_trim(rec)
-        result, warnings = self._trim(rec, result, grid.h) if trim else (result, auto)
+            trim, auto = self.store.auto_trim(rec)
+        result, warnings = self.store.trim_result(rec, result, grid.h) if trim else (result, auto)
         layers = [(design, DESIGN_RGB, 0.15), (result, RESULT_RGB, 1.0)]
         png = render_png([layer for layer in layers if layer[0] is not None], view)
         return png, warnings
@@ -1473,7 +1389,7 @@ class Session:
         """
         auto: list[str] = []
         if trim is None:
-            trim, auto = self._auto_trim(self.store.get_run(run_id))
+            trim, auto = self.store.auto_trim(self.store.get_run(run_id))
         out = Path(out_dir).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         warnings: list[str] = list(auto)
@@ -1811,7 +1727,7 @@ class Session:
             if row["item"].selection.model_dump().get("mesh_id") == DESIGN
         }
         out: list[str] = []
-        for facets, ids, bore in self._design_bores(project.design_mesh.mesh_id, world):
+        for facets, ids, bore in self.store.design_bores(project.design_mesh.mesh_id, world):
             names = "S" + ",S".join(str(f + 1) for f in facets)
             for z, frac in _zones_beyond(world, ids, domain).items():
                 zone = domain.zone_labels[z]

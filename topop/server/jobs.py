@@ -1,5 +1,8 @@
 """Background optimization runs: one thread per run, serialised by a semaphore, fanned out to
-WebSocket subscribers through bounded mailboxes (`Mailbox`)."""
+WebSocket subscribers through bounded mailboxes (`Mailbox`).
+
+REST runs (`POST /api/projects/{id}/runs`) always start from uniform density; only the agent
+`Session.run` (MCP `run`) warm-starts from a previous run (`Session.warm_source`)."""
 
 from __future__ import annotations
 

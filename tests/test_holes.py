@@ -190,6 +190,30 @@ def test_trim_keeps_keep_ins_outside_the_design_and_clears_keep_outs(tmp_path, e
     assert not any("outside the design" in w for w in raw_warnings)  # the pad explains it
 
 
+def test_rest_download_trims_like_the_mcp_export(tmp_path, examples_dir, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from topop.server.app import app
+
+    monkeypatch.setenv("TOPOP_DATA_DIR", str(tmp_path))
+    s = Session(tmp_path)
+    pid = _project(s, examples_dir / "bracket.stl", 40)
+    s.add_support(pid, SupportSpec(id="", selection=s.label_selection(pid, "S11,S13")))
+    s.add_load(pid, LoadSpec(id="", selection=s.label_selection(pid, "S9"), force=[0, 0, -1]))
+    s.add_zone(pid, "box", [20, 8, 5], [12, 12, 10], "keep_in", name="boss")  # over the bore S11
+    s.add_zone(pid, "box", [85, 30, 5], [10, 20, 10], "keep_in", name="pad")
+    rid = _solid_run(s, pid)
+    with TestClient(app) as api:
+        res = api.get(f"/api/runs/{rid}/result.stl", params={"smooth": 0})
+        assert res.status_code == 200 and "x-topop-warnings" not in res.headers
+        raw = api.get(f"/api/runs/{rid}/result.stl", params={"smooth": 0, "trim": False})
+    part = _stl(res.content)
+    assert part.bounds[1][0] == pytest.approx(90, abs=1e-6)  # the pad is kept
+    assert not part.contains(_ring_points(20, 8, 2.85)).any()  # the boss does not fill the bore
+    assert _stl(raw.content).contains(_ring_points(20, 8, 2.6)).any()
+    assert len(part.faces) == len(_stl(s.export_stl_report(rid)[0]).faces)  # as export_stl
+
+
 def test_export_of_an_open_design_says_it_is_not_trimmed(tmp_path):
     box = trimesh.creation.box(extents=(40, 10, 10))
     box.update_faces(np.arange(len(box.faces)) != 0)  # a missing triangle: not watertight
