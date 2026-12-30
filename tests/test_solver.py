@@ -22,7 +22,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 
 from topop.core.benchmarks import cantilever, l_bracket
-from topop.core.fem import Assembler
+from topop.core.fem import Assembler, jacobi_lmax_bound
 from topop.core.optimize import ADAPTIVE_TOL
 from topop.core.solver import (
     BAND_AUTO_BW,
@@ -59,13 +59,15 @@ def level_operators(K: sp.csr_matrix, mg: GeometricMG) -> list[sp.csr_matrix]:
 # ---- (a) the V-cycle is a symmetric positive definite preconditioner ----------------------------
 
 
+@pytest.mark.parametrize("level0", ["lanczos", "bound"])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("kind", ["simp", "solid-void"])
-def test_vcycle_is_spd_on_cantilever(kind, dtype):
+def test_vcycle_is_spd_on_cantilever(kind, dtype, level0):
     asm = Assembler(cantilever(20, 8, 4), dtype=dtype)
     rng = np.random.default_rng(11)
     K = asm.assemble(simp_design(asm.n_elements, kind, rng))
-    mg = GeometricMG(asm.prolongators(min_dofs=100), threads=2)
+    bound = asm.level0_lmax if level0 == "bound" else None
+    mg = GeometricMG(asm.prolongators(min_dofs=100), threads=2, level0_lmax=bound)
     mg.update(K)
     assert len(mg.levels) >= 3
     n = asm.n_free
@@ -101,6 +103,26 @@ def test_chebyshev_bounds_cover_lambda_max(kind):
         assert L["lmax"] >= true_lmax(A)
 
 
+@pytest.mark.parametrize("nu", [0.0, 0.3, 0.35, 0.45, 0.49])
+@pytest.mark.parametrize("kind", ["simp", "solid-void"])
+def test_level0_constant_bound_covers_lambda_max(nu, kind):
+    asm = Assembler(cantilever(12, 6, 4, nu=nu))
+    K = asm.assemble(simp_design(asm.n_elements, kind, np.random.default_rng(13)))
+    bound = jacobi_lmax_bound(nu)
+    lam = true_lmax(K)
+    assert lam <= bound * (1 + 1e-9)
+    if kind == "solid-void":
+        assert lam > 0.85 * bound  # nearly attained: not much looser than it must be
+    # used by the optimizer up to nu 0.35 only (looser than Lanczos above, no net gain)
+    assert (asm.level0_lmax is None) == (nu > 0.35)
+    if asm.level0_lmax is not None:
+        mg = GeometricMG(asm.prolongators(min_dofs=100), threads=2, level0_lmax=asm.level0_lmax)
+        mg.update(K)
+        assert mg.levels[0]["lmax"] == bound
+        mg.make_safe()
+        assert lam <= mg.levels[0]["lmax"] <= bound
+
+
 # ---- (b) the recorded L-bracket failure -----------------------------------------------------------
 
 
@@ -112,7 +134,11 @@ def lbracket():
 
 def optimizer_like_solver(asm: Assembler) -> LinearSolver:
     return LinearSolver(
-        "auto", prolongators=asm.prolongators, ordering=asm.band_ordering, adaptive_tol=ADAPTIVE_TOL
+        "auto",
+        prolongators=asm.prolongators,
+        ordering=asm.band_ordering,
+        adaptive_tol=ADAPTIVE_TOL,
+        level0_lmax=asm.level0_lmax,
     )
 
 
@@ -150,6 +176,7 @@ def test_lbracket_bounds_cover_lambda_max(lbracket, which):
     for L, A in zip(mg.levels, level_operators(K, mg), strict=True):
         lam = true_lmax(A)
         assert lam <= L["lmax"] <= 1.3 * lam
+    assert true_lmax(K) <= asm.level0_lmax  # the constant level-0 bound covers it as well
 
 
 # ---- (c) warm-started solves on changing designs --------------------------------------------------

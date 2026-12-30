@@ -298,9 +298,10 @@ class GeometricMG:
 
     Level 0 stays in K's dtype (float32 runs smooth in float32), coarser levels are float64.
     Smoother: Chebyshev of `degree` on D^-1 A over [lo * lmax, lmax], lmax = 1.1 * Lanczos estimate
-    of lambda_max (`make_safe`: Gershgorin bound). Same polynomial before and after the coarse
-    correction and R = P^T, so the cycle is symmetric; it is positive definite while every level's
-    lambda_max(D^-1 A) <= (1 + lo) * lmax.
+    of lambda_max (`make_safe`: Gershgorin bound). `level0_lmax`: a guaranteed bound for level 0
+    used instead of Lanczos there (`fem.jacobi_lmax_bound`). Same polynomial before and
+    after the coarse correction and R = P^T, so the cycle is symmetric; it is positive definite
+    while every level's lambda_max(D^-1 A) <= (1 + lo) * lmax.
     """
 
     def __init__(
@@ -309,8 +310,10 @@ class GeometricMG:
         degree: int = 2,
         lo: float = 0.1,
         threads: int | None = None,
+        level0_lmax: float | None = None,
     ):
         self.P = [sp.csr_matrix(P) for P in prolongators]
+        self.level0_lmax = level0_lmax
         self.R = [P.T.tocsr() for P in self.P]
         self._cast: dict = {}  # level-0 transfer operators in a float32 run's dtype
         self.degree = int(degree)
@@ -341,7 +344,10 @@ class GeometricMG:
             n = A.shape[0]
             for name in ("x", "r", "y", "d", "dn", "b"):
                 L[name] = np.empty(n, dtype=A.dtype)
-            L["lmax"] = LMAX_BOOST * self._lmax(lvl, blk, dinv, L)
+            if lvl == 0 and self.level0_lmax is not None:
+                L["lmax"] = float(self.level0_lmax)
+            else:
+                L["lmax"] = LMAX_BOOST * self._lmax(lvl, blk, dinv, L)
             levels.append(L)
             A = _galerkin(R, A, P, th)
             if A.dtype != np.float64:
@@ -395,8 +401,10 @@ class GeometricMG:
     def make_safe(self) -> None:
         """Chebyshev bounds from Gershgorin's theorem until the next `update`: never below
         lambda_max, so the cycle is SPD by construction (1.3-2x loose: weaker smoothing)."""
-        for L in self.levels:
+        for lvl, L in enumerate(self.levels):
             L["lmax"] = _jacobi_gershgorin(L["A"].A)
+            if lvl == 0 and self.level0_lmax is not None:  # also a bound, and tighter
+                L["lmax"] = min(L["lmax"], float(self.level0_lmax))
 
     @staticmethod
     def _factor_coarse(A: sp.csr_matrix):
@@ -563,6 +571,7 @@ class LinearSolver:
     `solve(..., change=)` loosens the CG tolerance while the design still moves a lot when
     `adaptive_tol` (the loose rtol) is set: rtol goes geometrically from `tol` at change <= 0.02
     to `adaptive_tol` at change >= 0.1 (change = the optimizer's last max |delta x|).
+    `level0_lmax`: guaranteed lambda_max(D^-1 K) bound for the finest smoother (skips its Lanczos).
     `solve(..., same_matrix=True)` promises K's values did not change since the previous solve
     (e.g. the stress adjoint): the multigrid hierarchy or band factor is reused, not rebuilt.
     The assembler refills one K object in place, so this cannot be detected from K itself.
@@ -581,6 +590,7 @@ class LinearSolver:
         adaptive_tol: float | None = None,
         threads: int | None = None,
         mg_degree: int = 2,
+        level0_lmax: float | None = None,
     ):
         if kind not in ("auto", "amg", "direct"):
             raise ValueError(f"unknown solver kind {kind!r}")
@@ -595,6 +605,7 @@ class LinearSolver:
         self.adaptive_tol = adaptive_tol
         self.threads = default_threads() if threads is None else max(1, int(threads))
         self.mg_degree = mg_degree
+        self.level0_lmax = level0_lmax
         self.last_ml = None
         self.last_method = ""
         self._ml_age = 0
@@ -832,7 +843,10 @@ class LinearSolver:
         t0 = time.perf_counter()
         if self._mg is None:
             self._mg = GeometricMG(
-                _resolve(self.prolongators), degree=self.mg_degree, threads=self.threads
+                _resolve(self.prolongators),
+                degree=self.mg_degree,
+                threads=self.threads,
+                level0_lmax=self.level0_lmax,
             )
             refresh = True
         mg = self._mg

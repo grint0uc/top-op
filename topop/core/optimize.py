@@ -201,6 +201,7 @@ class SimpModel:
             "prolongators": asm.prolongators,
             "ordering": asm.band_ordering,
             "adaptive_tol": ADAPTIVE_TOL,
+            "level0_lmax": asm.level0_lmax,
             **(solver_options or {}),
         }
         self.solver = LinearSolver(params.solver, **opts)

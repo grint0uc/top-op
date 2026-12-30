@@ -51,6 +51,14 @@ def hex8_strain_matrix(xi: np.ndarray) -> np.ndarray:
     return B
 
 
+def jacobi_lmax_bound(nu: float) -> float:
+    """lambda_max(diag(KE)^-1 KE) of one hex8. For K = sum_e E_e KE_e (any E_e >= 0, h, free-DOF
+    submatrix) x^T K x <= this * x^T diag(K) x, so it bounds lambda_max(D^-1 K) from above:
+    2.25 at nu 0, 5.32 at 0.3, 10.0 at 0.45 (attained by solid/void designs)."""
+    KE = hex8_stiffness(nu)
+    return float(np.linalg.eigvalsh(KE / np.sqrt(np.outer(np.diag(KE), np.diag(KE)))).max())
+
+
 def hex8_stiffness(nu: float) -> np.ndarray:
     """(24, 24) stiffness of the unit cube for E=1; a cube of edge h has h * KE."""
     D = elasticity_matrix(nu)
@@ -98,6 +106,7 @@ def rigid_body_modes(coords: np.ndarray) -> np.ndarray:
 
 
 MG_COARSE_DOFS = 1000  # geometric MG coarsens until a level has at most this many unknowns
+LEVEL0_BOUND_MAX_NU = 0.35  # see Assembler.level0_lmax
 
 
 def interpolation_1d(n: int) -> tuple[sp.csr_matrix, int]:
@@ -145,6 +154,11 @@ class Assembler:
         self.h = float(grid.h)
         self.KE = hex8_stiffness(problem.material.nu)
         self.KE_h = self.h * self.KE
+        # finest-level Chebyshev bound for the multigrid smoother instead of a Lanczos estimate,
+        # up to nu LEVEL0_BOUND_MAX_NU: CG +1.3 % at nu 0.3, +3.5 % at 0.35 for 8 fewer SpMVs per
+        # set-up; above, the bound is too loose (+4.3 % CG at 0.45, no net gain)
+        nu = float(problem.material.nu)
+        self.level0_lmax = jacobi_lmax_bound(nu) if nu <= LEVEL0_BOUND_MAX_NU else None
         self.E0 = float(problem.material.E)
         self.S0 = hex8_center_stress_matrix(problem.material.nu, self.h)  # E=1
         self._KS = np.hstack([self.KE_h, self.E0 * self.S0.T])  # energies and stress, one GEMM
@@ -582,10 +596,11 @@ def estimate_seconds_per_iter(
 
     Base: piecewise-linear fit of box-like one-case runs on the 4-core CI VM (proxy for an M1,
     see PERF.md), extrapolated linearly above the last point. Scaled by the load cases (CG
-    repeats per case, at _CASE_SHARE of the first case's cost), the CG growth of slender and low-volfrac domains (`extent`: the
-    active bounding box in cells, None = a cube; slenderness = longest side over the geometric
-    mean of the other two, so a plate is not charged like a beam), the stress constraint
-    (adjoint solve), mma, the overhang filter and Heaviside projection.
+    repeats per case, at _CASE_SHARE of the first case's cost), the CG growth of slender and
+    low-volfrac domains (`extent`: the active bounding box in cells, None = a cube; slenderness
+    = longest side over the geometric mean of the other two, so a plate is not charged like a
+    beam), the stress constraint (adjoint solve), mma, the overhang filter and Heaviside
+    projection.
     """
     from topop.core.solver import BAND_MAX_DOFS, BAND_US_OFFSET, BAND_US_PER_BW, GMG_US_PER_IT
 
