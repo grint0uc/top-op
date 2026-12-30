@@ -297,6 +297,9 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
         "iterations": len(hist),
         "history": [_dump(r) for r in keep],
     }
+    origin = session.warm_origin(info.id)
+    if origin is not None:
+        out["warm_started_from"] = origin
     if hist:
         out["compliance"] = {"first": hist[0].compliance, "last": hist[-1].compliance}
         out["volume"] = hist[-1].volume
@@ -874,16 +877,20 @@ def create_server(session: Session | None = None) -> MCPServer:
         warm_start: str = "auto",
         ctx: Context | None = None,
     ) -> dict:
-        """Run the optimization and wait for it (minutes for large grids; a progress notification per
-        iteration with elapsed time, s/it and the time left). max_iter overrides params.max_iter for
-        this run only (e.g. 4 for a quick smoke test). warm_start: "auto" (default) starts from the
-        density of this project's newest converged run when only the grid or keep-in/keep-out zones
-        changed since (coarse-to-fine, thicken_region/add_zone: fewer iterations), else from
-        uniform density; "off" always starts uniform; a run_id starts from that run's density. The
-        message then says "warm-started from run <id>". Returns status (done | cancelled | error), outcome (converged | max_iter) and
+        """Run the optimization and wait for it (minutes for large grids; a progress notification
+        per iteration with elapsed time, s/it and the time left to a typical stop, which a
+        warm-started run usually beats). max_iter overrides params.max_iter for this run only
+        (e.g. 4 for a quick smoke test). warm_start: "auto" (default) starts from the density of
+        this project's newest converged run when only the grid or keep-in/keep-out zones changed
+        since (coarse-to-fine, thicken_region/add_zone: fewer iterations), else from uniform
+        density; re-running an unchanged set-up repeats that run's start, so it gives the same
+        result; "off" always starts uniform; a run_id starts from that run's density. A warm run
+        names its source in warm_started_from and in the message ("warm-started from run <id>").
+        Returns status (done | cancelled | error), outcome (converged | max_iter) and
         message (how it stopped: max change below tol, or the objective plateau with the number of
         cells still moving; "projection unfinished" when heaviside had no time to reach beta 64;
-        stress and symmetry notes), compliance first/last (should fall and flatten), volume
+        stress and symmetry notes), compliance first/last (should fall and flatten; a warm start
+        begins near the final value, so expect a small fall), volume
         (should sit at volfrac), change (largest density change of the last iteration; below tol,
         or above it after a plateau stop), stress_max (max von Mises of
         the last evaluated design, units of E) and constraint (the stress constraint value when a
@@ -1021,7 +1028,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Write everything into a directory: result.stl, result.png (iso), result.vti (ParaView
         density + passive mask + von Mises "stress" cell data), density.npz (numpy arrays, with a
         "stress" key) and run.json (project + run record; `topop run run.json` re-runs it
-        headlessly). trim=true clips result.stl (and the png) to the design surface, see
+        headlessly, from uniform density: a warm-started run comes out slightly different).
+        trim=true clips result.stl (and the png) to the design surface, see
         export_stl; fill_cavities=true makes sealed internal voids solid in result.stl and the png
         (as export_stl does; result.vti / density.npz keep the optimizer's field); drop_debris as
         in export_stl. directory: ABSOLUTE (this server's working directory is not yours), created
@@ -1109,7 +1117,9 @@ def create_server(session: Session | None = None) -> MCPServer:
         add_zone or thicken_region) are copied into a topop_meshes/ folder next to the case file
         (export_files does the same next to run.json), so the folder works on another machine.
         path: ABSOLUTE (this server's working directory is not yours), ending in .json; an
-        existing file is only replaced with overwrite=true (and only a regular .json file)."""
+        existing file is only replaced with overwrite=true (and only a regular .json file).
+        `topop run` starts from uniform density, so it does not repeat a warm-started run
+        exactly."""
         out = _output_path(path, ".json", overwrite)
         return {"path": session.save_case(project_id, out)}
 

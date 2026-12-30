@@ -121,3 +121,48 @@ def test_warm_coarse_to_fine_session_run_takes_fewer_iterations(tmp_path):
     assert f"warm-started from run {coarse.id}" in warm.message
     assert len(warm.history) < 0.7 * len(cold.history)
     assert warm.history[-1].compliance < 1.02 * cold.history[-1].compliance
+
+
+def test_identical_rerun_repeats_the_start_of_the_run_it_matches(tmp_path, data_dir):
+    s = Session()
+    pid = _project(tmp_path, s, 12)
+    coarse = s.run(pid)
+    assert coarse.outcome == "converged", coarse.message
+    s.set_grid(pid, elements_along_longest=16)
+    assert s.warm_origin(coarse.id) is None  # Session.run default: cold
+    warm = s.run(pid, warm_start="auto")
+    assert warm.outcome == "converged", warm.message
+    assert s.warm_origin(warm.id) == coarse.id
+    # the same set-up again: the matching (newest) run was warm-started from `coarse`, so this
+    # one is too, and gives the same part
+    again = s.run(pid, warm_start="auto")
+    assert s.warm_origin(again.id) == coarse.id
+    assert f"warm-started from run {coarse.id}" in again.message
+    assert again.history[-1].compliance == pytest.approx(warm.history[-1].compliance)
+    assert len(again.history) == len(warm.history)
+    # persisted next to the run: a new process knows it too
+    assert Session().warm_origin(again.id) == coarse.id
+    # auto: a source whose result is gone falls back to a cold start instead of failing
+    (data_dir / "runs" / f"{coarse.id}.npz").unlink()
+    s.store._results.clear()
+    cold = s.run(pid, warm_start="auto", max_iter=2)
+    assert "warm-started" not in cold.message and s.warm_origin(cold.id) is None
+    with pytest.raises(ValueError, match="no density result"):
+        s.run(pid, warm_start=coarse.id)
+
+
+def test_a_new_zone_warm_starts_but_renaming_or_hiding_it_does_not(tmp_path):
+    s = Session()
+    pid = _project(tmp_path, s, 12)
+    s.add_zone(pid, "box", [36.0, 0.0, 5.0], [4.0, 4.0, 4.0], mode="keep_in")
+    first = s.run(pid)
+    assert first.outcome == "converged", first.message
+    s.add_zone(pid, "sphere", [20.0, 0.0, 5.0], [2.5], mode="keep_out")
+    zoned = s.run(pid, warm_start="auto", max_iter=3)
+    assert f"warm-started from run {first.id}" in zoned.message
+    # same zones, other id / name / viewer visibility: the set-up is unchanged, so it runs cold
+    p = s.get_project(pid)
+    p.ref_models = p.ref_models[:1]
+    renamed = [m.model_copy(update={"id": "other", "name": "x", "visible": False})
+               for m in p.ref_models]  # fmt: skip
+    assert s.warm_source(p.model_copy(update={"ref_models": renamed})) is None

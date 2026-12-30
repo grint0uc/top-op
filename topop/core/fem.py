@@ -567,8 +567,11 @@ _FIXED_SHARE = 0.1
 # Every load case beyond the first adds this share of the first case's CG: the hierarchy is set
 # up once per iteration and later cases warm-start well. 40x30x25 cantilever, 4 cases, 12 its:
 # 41.9 CG its per 4-case solve vs 14.8 for one case; 1.82-1.94 s/it vs 0.72-0.80 on this VM,
-# 0.96 s/it on the nightly runner (the per-case factor 1.0 estimated 2.59 there).
-_CASE_SHARE = 0.5
+# 0.96 s/it on the nightly runner (the per-case factor 1.0 estimated 2.59 there). Re-checked
+# on compact 24k cantilevers (1 vs 4 cases, 10 its, idle VM): 30x29x28 0.64 -> 1.95 s/it (x3.0),
+# 24x40x25 0.54 -> 1.35 (x2.5); the CG count of the 40x30x25 box gives 0.61 per case. 0.6
+# keeps the compact case within 1.2x instead of 1.4x.
+_CASE_SHARE = 0.6
 _STRESS = 2.2  # adjoint solve + stress evaluation + p-norm bookkeeping
 _MMA = 1.1
 _OVERHANG = 1.3  # AM filter forward + adjoint sweeps, plus more CG iterations (sharper field)
