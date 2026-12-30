@@ -391,7 +391,9 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
         return 1
     out = Path(args.out) if args.out else Path.cwd() / f"{Path(args.case).stem}-out"
     try:
-        result = session.write_outputs(info.id, out, args.threshold, args.smooth, args.trim)
+        result = session.write_outputs(
+            info.id, out, args.threshold, args.smooth, args.trim, args.fill_cavities
+        )
     except OSError as exc:
         _err("run", f"could not write to {out}: {exc}")
         return 1
@@ -403,6 +405,8 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
         _err("run", f"{name} not written: {why}")
     for why in result["warnings"]:
         _err("run", f"warning: {why}")
+    for what in result.get("checks", []):  # solid checks of result.stl (cavities, bodies, ...)
+        _err("run", f"check: {what.replace('export_stl(fill_cavities=true)', '--fill-cavities')}")
     last = info.history[-1]
     detail = outcome.get("message") or status
     print(f"status      {status} ({detail})  run {info.id}")
@@ -410,7 +414,7 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
         f"iterations  {len(info.history)}   compliance {last.compliance:.6e}   volume {last.volume:.4f}"
     )
     print(_stress_line(session, info, last))
-    if args.trim and "result.stl" in written and not result["warnings"]:
+    if result.get("trimmed") and "result.stl" in written:
         print("trim        result.stl intersected with the design mesh")
     print(f"wall time   {wall:.1f} s total, {outcome.get('wall_s', 0.0):.1f} s optimizing")
     print(f"files       {out}/ : {', '.join(written)}")
@@ -646,8 +650,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--quiet", action="store_true", help="no per-iteration lines")
     p_run.add_argument(
         "--trim",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="intersect result.stl with the design mesh plus keep-ins, minus keep-outs (exact "
+        "CAD skin and holes; default: when the design mesh is watertight)",
+    )
+    p_run.add_argument(
+        "--fill-cavities",
         action="store_true",
-        help="intersect result.stl with the design mesh (exact CAD skin)",
+        help="make sealed internal voids solid in result.stl and result.png",
     )
     p_run.add_argument(
         "--optimizer", choices=("oc", "mma"), default=None, help="override params.optimizer"

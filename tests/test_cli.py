@@ -428,7 +428,7 @@ def test_run_reports_why_a_trim_was_skipped(examples_dir, capsys, tmp_path, monk
     def refuse(result, design):
         return result, ["not trimmed to the design: the design mesh is not watertight"]
 
-    monkeypatch.setattr("topop.server.store.trim_to_design", refuse)
+    monkeypatch.setattr("topop.core.export.trim_to_design", refuse)
     out = tmp_path / "out"
     args = ["run", examples_dir / "cantilever.json", "--out", out, "--resolution", 12, "--trim"]
     assert cli(*args, "--max-iter", 2, "--threshold", 0.2, "--quiet") == 0
@@ -436,6 +436,31 @@ def test_run_reports_why_a_trim_was_skipped(examples_dir, capsys, tmp_path, monk
     assert "warning: not trimmed to the design" in captured.err
     assert "intersected" not in captured.out
     assert (out / "result.stl").stat().st_size > 84  # the untrimmed STL is still written
+
+
+def test_run_prints_the_solid_checks_and_fills_cavities(
+    examples_dir, capsys, tmp_path, monkeypatch
+):
+    seen = {}
+    real = Session.write_outputs
+
+    def spy(self, *args, **kwargs):
+        seen["args"] = args
+        out = real(self, *args, **kwargs)
+        out["checks"] = ["1 sealed cavity, volume 3 (...); export_stl(fill_cavities=true) fills it"]
+        return out
+
+    monkeypatch.setattr(Session, "write_outputs", spy)
+    out = tmp_path / "out"
+    args = ["run", examples_dir / "cantilever.json", "--out", out, "--resolution", 12]
+    args += ["--threshold", 0.2]
+    assert cli(*args, "--max-iter", 2, "--quiet", "--fill-cavities", "--no-trim") == 0
+    captured = capsys.readouterr()
+    assert "check: 1 sealed cavity, volume 3 (...); --fill-cavities fills it" in captured.err
+    assert seen["args"][4:6] == (False, True)  # trim, fill_cavities
+    assert "intersected" not in captured.out
+    assert cli(*args, "--max-iter", 2, "--quiet") == 0  # default: trimmed (watertight design)
+    assert seen["args"][4] is None and "intersected" in capsys.readouterr().out
 
 
 def test_run_stress_limit_forces_mma_and_reports_the_verdict(examples_dir, capsys, tmp_path):

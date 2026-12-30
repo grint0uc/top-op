@@ -363,7 +363,7 @@ def test_run_summary_stress_trim_and_stress_summary(examples_dir, tmp_path):
             mesh.bounds[1] <= [60.000001, 20.000001, 20.000001]
         ).all()
         raw = tmp_path / "raw.stl"
-        await agent("export_stl", run_id=plain["run_id"], path=str(raw))
+        await agent("export_stl", run_id=plain["run_id"], path=str(raw), trim=False)
         poke = trimesh.load(raw, force="mesh").bounds
         assert (poke[0] < -1e-3).any() or (poke[1] > [60.001, 20.001, 20.001]).any()  # voxel skin
         look = await agent.raw("result_preview", run_id=plain["run_id"], trim=True)

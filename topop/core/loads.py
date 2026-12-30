@@ -238,6 +238,96 @@ def hole_axes(mesh: trimesh.Trimesh, face_ids: np.ndarray) -> list[HoleAxis]:
     return [whole]
 
 
+@dataclass(frozen=True)
+class Bore:
+    """A closed concave cylinder of a mesh (a pin or bolt hole): its axis, the largest vertex
+    distance from it (`outer`, >= the tessellated wall everywhere) and its span lo..hi along
+    `axis.direction` from `axis.point`."""
+
+    axis: HoleAxis
+    outer: float
+    lo: float
+    hi: float
+    groups: tuple[int, ...]  # indices into the `face_groups` given to `find_bores`
+
+    def volume(self, sections: int = 64) -> trimesh.Trimesh:
+        """The bore's empty space as a closed cylinder (circumscribes the tessellated wall)."""
+        height = self.hi - self.lo
+        r = self.outer / np.cos(np.pi / sections)
+        cyl = trimesh.creation.cylinder(radius=r, height=height, sections=sections)
+        z = np.array([0.0, 0.0, 1.0])
+        d = self.axis.direction
+        rot = trimesh.geometry.align_vectors(z, d)
+        rot[:3, 3] = self.axis.point + 0.5 * (self.lo + self.hi) * d
+        cyl.apply_transform(rot)
+        return cyl
+
+
+BORE_MAX_GAP_DEG = 75.0  # wider angular gap around the axis: an arc (fillet, slot end), no bore
+
+
+def find_bores(mesh: trimesh.Trimesh, face_groups: Sequence[np.ndarray]) -> list[Bore]:
+    """Holes among `face_groups` (triangle ids, e.g. one per cylinder facet): groups whose
+    normals point at their fitted axis (concave) and that, merged with the groups on the same
+    axis (a STEP bore split into half faces), go all the way round it (no gap over 75 deg)."""
+    normals = np.asarray(mesh.face_normals)
+    centers = np.asarray(mesh.triangles_center)
+    areas = np.asarray(mesh.area_faces)
+    fits: list[tuple[int, HoleAxis]] = []
+    for g, ids in enumerate(face_groups):
+        ids = np.unique(np.asarray(ids, dtype=np.int64))
+        ax = _fit_axis(normals[ids], centers[ids], areas[ids]) if ids.size else None
+        if ax is None:
+            continue
+        rel = centers[ids] - ax.point
+        radial = rel - np.outer(rel @ ax.direction, ax.direction)
+        radial /= np.maximum(np.linalg.norm(radial, axis=1, keepdims=True), 1e-300)
+        if float(areas[ids] @ np.einsum("ij,ij->i", normals[ids], radial)) < 0:
+            fits.append((g, ax))
+    merged: list[list[tuple[int, HoleAxis]]] = []
+    for g, ax in fits:
+        for cluster in merged:
+            ref = cluster[0][1]
+            off = ax.point - ref.point
+            off -= (off @ ref.direction) * ref.direction
+            if (
+                abs(float(ax.direction @ ref.direction)) > 0.999
+                and abs(ax.radius - ref.radius) <= 0.02 * ref.radius
+                and float(np.linalg.norm(off)) <= 0.02 * ref.radius
+            ):
+                cluster.append((g, ax))
+                break
+        else:
+            merged.append([(g, ax)])
+    out: list[Bore] = []
+    faces = np.asarray(mesh.faces)
+    verts = np.asarray(mesh.vertices)
+    for cluster in merged:
+        ax = cluster[0][1]
+        ids = np.concatenate([np.asarray(face_groups[g], dtype=np.int64) for g, _ in cluster])
+        v = verts[np.unique(faces[ids])]
+        rel = v - ax.point
+        t = rel @ ax.direction
+        radial = rel - np.outer(t, ax.direction)
+        u = np.cross(ax.direction, [1.0, 0.0, 0.0] if abs(ax.direction[0]) < 0.9 else [0, 1, 0])
+        u /= np.linalg.norm(u)
+        w = np.cross(ax.direction, u)
+        ang = np.sort(np.arctan2(radial @ w, radial @ u))
+        gaps = np.diff(np.concatenate([ang, ang[:1] + 2 * np.pi]))
+        if not ang.size or np.degrees(gaps.max()) > BORE_MAX_GAP_DEG or not t.max() > t.min():
+            continue
+        out.append(
+            Bore(
+                axis=ax,
+                outer=float(np.linalg.norm(radial, axis=1).max()),
+                lo=float(t.min()),
+                hi=float(t.max()),
+                groups=tuple(g for g, _ in cluster),
+            )
+        )
+    return out
+
+
 def cylinder_selection_axis(transform16: Sequence[float], size: Sequence[float]) -> HoleAxis:
     """Axis of a `cylinder` primitive selection (local Y, column-major transform)."""
     m = np.asarray(transform16, dtype=np.float64).reshape(4, 4).T

@@ -212,8 +212,9 @@ def solid_report(
                     what = f"{len(a)} loaded nodes ({_pct(row['off_solid_force'])} of the force)"
                 warnings.append(
                     f"{lab}: {row['off_solid']} of {what} touch no solid element "
-                    f"(density >= {_fmt(threshold)}; max nearby {row['max_rho_off']}); cover the "
-                    f"{kind} faces with a keep-in or lower the export threshold"
+                    f"(density >= {_fmt(threshold)}; max nearby {row['max_rho_off']}); keep material "
+                    'there with a keep-in (around a hole a ring, add_zone(target="S#", '
+                    "wall=...): a solid one fills the bore) or lower the export threshold"
                 )
             elif main and row["off_main"] == len(a):
                 verb = "acts on" if kind == "load" else "holds only"

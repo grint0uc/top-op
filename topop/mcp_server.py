@@ -85,8 +85,9 @@ WORKFLOW
 5. Discuss the result by R#: lengths, thicknesses, which members join (list_entities kind="regions",
    describe_entity). To keep or reinforce a member: thicken_region(project_id, "R2", extra=...)
    locks it as solid (a new keep_in body B#); mode="keep_out" forbids material there. Then re-run.
-   Clearance or must-keep volumes of your own: add_zone (box / sphere / cylinder, keep_in|keep_out).
-6. export_stl (trim=true clips to the CAD surface; fill_cavities=true fills sealed voids) /
+   Clearance or must-keep volumes of your own: add_zone (box / sphere / cylinder, keep_in|keep_out);
+   material around a bolt/pin hole: add_zone(target="S#", wall=...) (a ring; the bore stays open).
+6. export_stl (trims to the CAD surface by default; fill_cavities=true fills sealed voids) /
    export_files. Quote result_stress_summary's max_excluding_bc when at_bc is true.
 Remove loads, supports or reference bodies by label with remove_entities (or remove_load "L1").
 Optional design rules via set_params: symmetry (mirror planes), stress_limit (von Mises, forces the
@@ -939,7 +940,14 @@ def create_server(session: Session | None = None) -> MCPServer:
         try:
             core_load(ld, nodes, domain, 0)
         except ValueError as exc:
-            return str(exc)
+            loads = session.get_project(project_id).loads
+            index = next((i for i, x in enumerate(loads) if x.id == ld.id), -1)
+            zones = [
+                w.split(" buries ")[0]
+                for w in session.zone_cover_warnings(project_id)
+                if f" of L{index + 1}'s " in w
+            ]
+            return f"{exc}; {', '.join(zones)} fills that bore" if zones else str(exc)
         return None
 
     def _resolved(project_id: str, selection: Any) -> dict:
@@ -982,25 +990,37 @@ def create_server(session: Session | None = None) -> MCPServer:
     @tool()
     def add_zone(
         project_id: str,
-        kind: Literal["box", "sphere", "cylinder"],
-        center: list[float],
-        size: list[float],
-        mode: Literal["keep_in", "keep_out"] = "keep_out",
-        axis: list[float] | None = None,
+        kind: Literal["box", "sphere", "cylinder"] | None = None,
+        center: list[float] | None = None,
+        size: list[float] | None = None,
+        mode: Literal["keep_in", "keep_out"] | None = None,
+        axis: list[float] | Literal["x", "y", "z"] | None = None,
         name: str = "",
+        inner_radius: float | None = None,
+        target: str | None = None,
+        wall: float | None = None,
     ) -> dict:
         """Add a keep_in (forced solid) or keep_out (forced void) zone as a new body B#, in WORLD
         coordinates (the frame of list_entities / describe_mesh with project_id). kind box: size =
         [sx, sy, sz] side lengths, axis aligned, centred on center; sphere: size = [radius];
-        cylinder: size = [radius, height], centred on center, along axis (default [0,1,0]). Use
-        keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material that
-        must exist (a boss, a pad). keep_in also extends the design domain. Zones are voxelized
-        like the design (an element is in when its centre is), so make them at least two elements
-        thick; a face exactly on element centres counts on one side only (with a symmetry plane
-        the run mirrors keep_in cells, and voxel_stats names the B#). Remove with
-        remove_entities("B#"). Then show_model so the user sees the new B#."""
-        out = session.add_zone(project_id, kind, center, size, mode, axis, name)
-        return {**out, "ref_model": _dump(out["ref_model"])}
+        cylinder: size = [radius, height], centred on center, along axis ([x,y,z] or "x"/"y"/"z",
+        default "y"); inner_radius makes it a ring (hollow cylinder). RING AROUND A HOLE (bolt,
+        pin): add_zone(target="S8", wall=3) = a keep_in ring of wall thickness 3 around the
+        cylinder facet S8, as long as the facet, leaving the bore empty (no kind/center/size).
+        Use keep_out for clearance (a bolt head, a shaft, a mating part) and keep_in for material
+        that must exist (a boss, a pad, a ring). keep_in also extends the design domain, so a
+        SOLID keep_in over a hole fills the bore for the optimizer: loads/supports on it lose
+        their nodes (bearing fails) and the part is optimized as if the hole were solid (the
+        trimmed export reopens it); "warnings" names the load/support or hole a zone buries. mode
+        defaults to keep_out (keep_in with target). Zones are voxelized like the design (an
+        element is in when its centre is), so make them at least two elements thick; a face
+        exactly on element centres counts on one side only (with a symmetry plane the run mirrors
+        keep_in cells, and voxel_stats names the B#). Remove with remove_entities("B#"). Then
+        show_model so the user sees the new B#."""
+        out = session.add_zone(
+            project_id, kind, center, size, mode, axis, name, inner_radius, target, wall
+        )
+        return _round({**out, "ref_model": _dump(out["ref_model"])})
 
     @tool()
     def remove_load(project_id: str, load_id: str) -> dict:
@@ -1149,13 +1169,13 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def result_preview(
-        run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool = False
+        run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool | None = None
     ) -> list[Image | str]:
         """PNG render of a finished run: the optimized material in ORANGE over the original design
         ghosted in light grey. threshold (0..1) is the density cut (0.5 default; raise it to see
         only the dense core). view: iso, +x, -x, +y, -y, +z, -z. Look from several views to judge
-        the load paths. trim=true shows the result clipped to the design surface, as
-        export_stl(trim=true) would write it."""
+        the load paths. trim is as in export_stl (default: on when the design mesh is watertight),
+        so the render shows the part export_stl writes; trim=false shows the raw voxel surface."""
         png, warnings = session.render_result(run_id, threshold, view, trim)
         caption = (
             f"run {run_id}, view {view}, density threshold {threshold}: orange = optimized material, "
@@ -1170,28 +1190,32 @@ def create_server(session: Session | None = None) -> MCPServer:
         path: str,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         overwrite: bool = False,
         fill_cavities: bool = False,
         drop_debris: bool = True,
     ) -> dict:
         """Write the result as a binary STL (marching-cubes iso-surface of the density at
         threshold; smooth = Laplacian smoothing iterations, 0-10, more shrinks thin members).
-        trim=true intersects the surface with the design mesh (a boolean in the design's world
-        space): the part never pokes outside the CAD surface and keeps its exact faces (flat
-        mounting faces, hole walls) wherever material reaches them, instead of the stair-stepped
-        voxel skin. It needs a watertight design mesh; if that or the boolean fails, the untrimmed
-        STL is written and the reason is returned under "warnings".
+        trim (default: on when the design mesh is watertight) intersects the surface with the
+        design mesh plus its keep-in bodies and subtracts the keep-out bodies (booleans in world
+        space): the part never pokes outside the CAD surface, keeps its exact faces (flat mounting
+        faces, hole walls) wherever material reaches them instead of the stair-stepped voxel skin,
+        and keeps bosses/pads that keep-ins add outside the design (never filling a hole of the
+        design, and keep-ins within a voxel of the design, e.g. thicken_region bodies, add no
+        voxel steps). If a mesh is open or a boolean
+        fails, the untrimmed STL is written (or that zone skipped) and the reason is returned
+        under "warnings"; trim=false gives the raw voxel surface (narrower holes).
         path: ABSOLUTE (this server's working directory is not yours), ending in .stl; parent
         directories are created. An existing file is only replaced with overwrite=true (and only
         a regular .stl file). fill_cavities=true makes sealed internal voids solid before meshing
         (no trapped resin/powder, no inner cavity shells). drop_debris (default true) leaves out
         separate specks under 8 voxels that touch no load, support or keep-in (reported as
-        debris_dropped). Returns path, byte size, triangle
-        count, bodies (separate shells of the STL), cavity_shells, slivers_removed (degenerate
-        shells dropped), filled_cavities, and "warnings": why a trim was skipped plus the solid
-        checks at this threshold (separate bodies, floating keep-ins, loads/supports with nodes
-        on no solid element, sealed cavities)."""
+        debris_dropped). Returns path, byte size, triangle count, bodies (separate shells of the
+        STL), cavity_shells, slivers_removed (degenerate shells dropped), filled_cavities,
+        trimmed, and "warnings": why a trim was skipped plus the solid checks at this threshold
+        (separate bodies, floating keep-ins, loads/supports with nodes on no solid element, sealed
+        cavities)."""
         out = _output_path(path, ".stl", overwrite)
         data, warnings, report = session.export_stl_report(
             run_id, threshold, smooth, trim, fill_cavities, drop_debris
@@ -1204,6 +1228,7 @@ def create_server(session: Session | None = None) -> MCPServer:
             "triangles": (len(data) - 84) // 50,
             "bodies": report["bodies"],
             "cavity_shells": report["cavity_shells"],
+            "trimmed": report["trimmed"],
         }
         if report.get("slivers_removed"):
             result["slivers_removed"] = report["slivers_removed"]
@@ -1222,7 +1247,7 @@ def create_server(session: Session | None = None) -> MCPServer:
         directory: str,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         overwrite: bool = False,
         fill_cavities: bool = False,
         drop_debris: bool = True,
@@ -1231,9 +1256,10 @@ def create_server(session: Session | None = None) -> MCPServer:
         density + passive mask + von Mises "stress" cell data), density.npz (numpy arrays, with a
         "stress" key) and run.json (project + run record; `topop run run.json` re-runs it
         headlessly, from uniform density: a warm-started run comes out slightly different).
-        trim=true clips result.stl (and the png) to the design surface, see
-        export_stl; fill_cavities=true makes sealed internal voids solid in result.stl and the png
-        (as export_stl does; result.vti / density.npz keep the optimizer's field); drop_debris as
+        trim (default on for a watertight design) clips result.stl (and the png) to the design
+        surface, see export_stl; fill_cavities=true makes sealed internal voids solid in
+        result.stl and the png (as export_stl does; result.vti / density.npz keep the optimizer's
+        field); drop_debris as
         in export_stl. directory: ABSOLUTE (this server's working directory is not yours), created
         if missing; if any of those five files already exists nothing is written unless
         overwrite=true. Returns the written paths and, under "errors", any file that could not be
