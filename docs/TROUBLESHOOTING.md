@@ -136,14 +136,17 @@ project go to that project.
 
 ### The AI says some selected labels are stale
 
-The selection holds labels that no longer exist: a load or support was removed (the ones after it
-renumber), or a new run numbered its own regions. Click again in the current viewer.
+A pick follows its entity when labels shift (the AI sees the new label), so a pick is only stale when
+its entity is gone: the load or support was removed, the design mesh was replaced, or a new run
+numbered its own regions. Click again in the current viewer.
 
 ### The viewer does not show a change the AI made
 
-The viewer loads the model when it opens and follows a run it started showing, and checks every few
-seconds for new runs and selections. Press the reload button (circular arrow) or ask the AI to show the
-model again.
+The viewer checks every few seconds for changes (loads, supports, zones, new runs, selections) and
+shows them without a reload, keeping the camera. During a running optimization it waits and catches up
+when the run ends. If a change still does not appear after about 5 s, the page may have lost its
+connection to the server: press the reload button (circular arrow) or ask the AI to show the model
+again.
 
 ### "Simplified for display: ..."
 
@@ -159,10 +162,11 @@ has no regions.
 
 ## Opening a part
 
-### "mesh file not found: ..."
+### "mesh file not found: ..." or "mesh file is a folder, not a mesh file: ..."
 
-The path is wrong, or relative. The top-op server does not run in your folder, so give the full
-path, for example `/home/me/parts/bracket.stl` or `C:\Users\me\parts\bracket.stl`.
+The path is wrong, relative, or names a folder; the message shows the full path top-op looked at.
+The top-op server does not run in your folder, so give the full path of the file, for example
+`/home/me/parts/bracket.stl` or `C:\Users\me\parts\bracket.stl`.
 
 ### The file type is not accepted, or it holds no triangles
 
@@ -338,8 +342,9 @@ keep-in zone (or `thicken_region` on a result member) for features you must keep
 
 ### Stair-stepped surfaces
 
-top-op works on a grid of cubes. Ask for smoothing and **trim to CAD** when exporting. Higher
-resolution gives smoother results.
+top-op works on a grid of cubes. Exports are trimmed to CAD by default when the part is watertight,
+so faces the material reaches are exact; ask for smoothing for the rest. Higher resolution gives
+smoother results.
 
 ### The regions do not look like the members I see
 
