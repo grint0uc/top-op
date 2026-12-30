@@ -59,13 +59,21 @@ def level_operators(K: sp.csr_matrix, mg: GeometricMG) -> list[sp.csr_matrix]:
 # ---- (a) the V-cycle is a symmetric positive definite preconditioner ----------------------------
 
 
+# the 20x8x4 case builds a dense 2700x2700 M K (20-90 s each); 8x4x4 keeps 3 levels in ~5 s
+VCYCLE_SIZES = [
+    pytest.param((8, 4, 4), 30, id="8x4x4"),
+    pytest.param((20, 8, 4), 100, id="20x8x4", marks=pytest.mark.slow),
+]
+
+
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("kind", ["simp", "solid-void"])
-def test_vcycle_is_spd_on_cantilever(kind, dtype):
-    asm = Assembler(cantilever(20, 8, 4), dtype=dtype)
+@pytest.mark.parametrize("size, min_dofs", VCYCLE_SIZES)
+def test_vcycle_is_spd_on_cantilever(size, min_dofs, kind, dtype):
+    asm = Assembler(cantilever(*size), dtype=dtype)
     rng = np.random.default_rng(11)
     K = asm.assemble(simp_design(asm.n_elements, kind, rng))
-    mg = GeometricMG(asm.prolongators(min_dofs=100), threads=2)
+    mg = GeometricMG(asm.prolongators(min_dofs=min_dofs), threads=2)
     mg.update(K)
     assert len(mg.levels) >= 3
     n = asm.n_free
