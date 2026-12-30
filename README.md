@@ -289,7 +289,8 @@ and the [user guide](docs/USER_GUIDE.md#licence-key) for details.
   One stress limit per study (not per region or per load case).
 - The overhang filter shapes the part; it does not generate support structures.
 - CPU only, one run at a time per server process (more runs queue). A memory guard refuses runs
-  estimated above 6 GB (about 500k active elements); keep to about 150k on a 16 GB machine.
+  estimated above half the computer's RAM (at least 2 GB; `TOPOP_MEMORY_CAP_GB` overrides it);
+  keep to about 150k active elements on a 16 GB machine.
 - Surfaces of a mesh (as opposed to STEP) are recovered from the tessellation; freeform surfaces can
   come out as one large `other` surface. The AI can fall back on a normal, plane or region selection.
 - Result regions come from a curve skeleton: they suit beam-like results. Flat walls come out as

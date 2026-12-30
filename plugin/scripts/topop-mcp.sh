@@ -296,4 +296,4 @@ if bin=$(env_bin "$(cat "$data/previous" 2>/dev/null)"); then
   say "could not install top-op; starting the previous copy"
   exec "$bin" mcp
 fi
-die "could not install top-op (network down, or uv could not get Python 3.12+; see above); restart to try again, the next try keeps what finished downloading"
+die "could not install top-op (network down, or uv could not get Python $PYTHON_VERSION; see above); restart to try again, the next try keeps what finished downloading"

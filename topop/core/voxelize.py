@@ -20,40 +20,67 @@ import numpy as np
 import trimesh
 from scipy import ndimage
 
+from topop.core.memory import default_memory_cap
 from topop.core.problem import Grid
 
 VoxelMethod = Literal["auto", "contains", "scanline", "vote", "surface_fill"]
 
 _MAX_PAIRS = 2_000_000  # (triangle, sample) candidates processed per chunk
 _MAX_SLAB = 16_000_000  # cells per cumulative-sum slab
-DEFAULT_MAX_UNPACKED_MB = 1000.0  # 3MF: largest total uncompressed size read (zip-bomb guard)
+# 3MF zip-bomb guard. Parsing the XML costs about 35x its unpacked size in memory, so the default
+# limit is the run memory cap / 40; real 3MF XML compresses far less than 200:1.
+UNPACK_MEMORY_FACTOR = 40
+MAX_COMPRESSION_RATIO = 200
+_RATIO_MIN_BYTES = 10_000_000  # tiny archives are not checked for their ratio
 
 
 def max_unpacked_bytes() -> int:
-    """TOPOP_MAX_UNPACKED_MB (default 1000) as bytes: the largest 3MF content unpacked."""
+    """TOPOP_MAX_UNPACKED_MB as bytes, else the run memory cap / 40: the largest 3MF unpacked."""
     try:
-        mb = float(os.environ.get("TOPOP_MAX_UNPACKED_MB") or DEFAULT_MAX_UNPACKED_MB)
+        mb = float(os.environ.get("TOPOP_MAX_UNPACKED_MB") or "nan")
     except ValueError:
-        mb = DEFAULT_MAX_UNPACKED_MB
-    return int(mb * 1e6)
+        mb = float("nan")
+    if mb > 0:
+        return int(mb * 1e6)
+    return default_memory_cap() // UNPACK_MEMORY_FACTOR
 
 
 def _check_3mf_size(file_obj: str | io.BytesIO) -> None:
-    """ValueError when a 3MF (a zip) would unpack to more than `max_unpacked_bytes`."""
+    """ValueError when a 3MF (a zip) would unpack to more than `max_unpacked_bytes`, or is
+    compressed more than MAX_COMPRESSION_RATIO:1."""
     try:
         with zipfile.ZipFile(file_obj) as z:
-            total = sum(i.file_size for i in z.infolist())
+            infos = z.infolist()
     except (zipfile.BadZipFile, OSError) as exc:
         raise ValueError(f"not a valid 3MF file (it is a zip archive): {exc}") from exc
     finally:
         if isinstance(file_obj, io.BytesIO):
             file_obj.seek(0)
+    total = sum(i.file_size for i in infos)
+    packed = max(1, sum(i.compress_size for i in infos))
     cap = max_unpacked_bytes()
     if total > cap:
         raise ValueError(
             f"this 3MF unpacks to {total / 1e6:.0f} MB, above the {cap / 1e6:.0f} MB limit "
-            "(TOPOP_MAX_UNPACKED_MB); re-export it, or export the part as binary STL"
+            "(TOPOP_MAX_UNPACKED_MB overrides it); re-export it, or export the part as binary STL"
         )
+    if total > _RATIO_MIN_BYTES and total / packed > MAX_COMPRESSION_RATIO:
+        raise ValueError(
+            f"this 3MF is compressed {total / packed:.0f}:1 (unpacks to {total / 1e6:.0f} MB), "
+            f"far more than a real mesh (at most {MAX_COMPRESSION_RATIO}:1); it is damaged or "
+            "padded: re-export it, or export the part as binary STL"
+        )
+
+
+def mesh_path_problem(path: Path) -> str | None:
+    """Why `path` cannot be read as a mesh file (missing, a folder), naming its absolute path."""
+    if path.is_file():
+        return None
+    what = "is a folder, not a mesh file" if path.is_dir() else "not found"
+    msg = f"mesh file {what}: {path.absolute()}"
+    if not path.is_absolute():
+        msg += " (relative paths start in the server's working folder: use an absolute path)"
+    return msg
 
 
 def load_mesh(src: str | bytes | os.PathLike, file_type: str | None = None) -> trimesh.Trimesh:
@@ -66,13 +93,7 @@ def load_mesh(src: str | bytes | os.PathLike, file_type: str | None = None) -> t
         file_obj: str | io.BytesIO = io.BytesIO(bytes(src))
     else:
         path = Path(os.fspath(src))
-        if not path.is_file():
-            what = "is a folder, not a mesh file" if path.is_dir() else "not found"
-            msg = f"mesh file {what}: {path.absolute()}"
-            if not path.is_absolute():
-                msg += (
-                    " (relative paths start in the server's working folder: use an absolute path)"
-                )
+        if (msg := mesh_path_problem(path)) is not None:
             raise ValueError(msg)
         file_obj = str(path)
         file_type = file_type or path.suffix

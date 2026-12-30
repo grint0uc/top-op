@@ -18,8 +18,10 @@ claude mcp add top-op -- uv run --directory /path/to/top-op topop mcp
 After `uv tool install "git+https://github.com/grint0uc/top-op"` (or pipx), `claude mcp add top-op -- topop mcp` is enough.
 Equivalent `.mcp.json` entry: `{"mcpServers": {"top-op": {"command": "uv", "args": ["run", "--directory", "/path/to/top-op", "topop", "mcp"]}}}`.
 Environment: `TOPOP_DATA_DIR` (projects elsewhere), `TOPOP_LICENSE_KEY` (commercial key),
-`TOPOP_PORT` (the port the viewer is served on, default 8000), `TOPOP_NO_BROWSER=1` (do not open
-the browser). A running `topop serve` on the same data dir picks up projects, finished runs and
+`TOPOP_PORT` (the port the viewer is served on, default 8000; the next free port if it is
+taken), `TOPOP_NO_BROWSER=1` (do not open the browser), `TOPOP_MEMORY_CAP_GB` (memory cap of a
+run, default half the RAM, at least 2 GB), `TOPOP_MAX_UNPACKED_MB` (largest 3MF content read,
+default the memory cap / 40). A running `topop serve` on the same data dir picks up projects, finished runs and
 the viewer selection made here (and the other way round) without a restart. With the Claude Code
 plugin, tool names are prefixed `mcp__plugin_top-op_top-op__`.
 
@@ -132,7 +134,8 @@ Pin example: `add_load(target="S16", force=[0,0,35600], distribution="bearing")`
 ## The viewer
 
 The viewer runs in the user's browser. `show_model` serves it from the MCP process (a uvicorn
-thread on `127.0.0.1:$TOPOP_PORT`, unless something already answers there) and opens
+thread on `127.0.0.1:$TOPOP_PORT`; a top-op of the same version and data dir already answering
+there is reused, and a port held by anything else moves it to the next free one) and opens
 `/viewer?project=<id>[&run=<id>]` once per project.
 
 - The page is `topop/server/viewer/index.html` (one self-contained file), read on every request; a

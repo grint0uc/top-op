@@ -169,11 +169,13 @@ path, for example `/home/me/parts/bracket.stl` or `C:\Users\me\parts\bracket.stl
 top-op opens STL, OBJ, 3MF and PLY (and STEP with the STEP component). If the file is empty,
 damaged or not a mesh, export it again from your CAD. Binary STL works best.
 
-### "this 3MF unpacks to N MB, above the 1000 MB limit ..."
+### "this 3MF unpacks to N MB, above the M MB limit ..." or "this 3MF is compressed N:1 ..."
 
-3MF files are zip archives. One that unpacks to more than 1 GB is refused before it is read, so a
-broken or hostile file cannot fill the memory. Export the part again (binary STL is smallest), or
-raise the limit with `TOPOP_MAX_UNPACKED_MB`.
+3MF files are zip archives, and reading one takes about 35 times its unpacked size in memory. So a
+3MF that unpacks to more than the run memory cap / 40 (100 MB with a 4 GB cap; the cap is half the
+RAM, or `TOPOP_MEMORY_CAP_GB`), or is compressed more than 200:1 (real meshes are far below
+that), is refused before it is read, so a broken or hostile file cannot fill the memory. Export
+the part again (binary STL is smallest), or raise the size limit with `TOPOP_MAX_UNPACKED_MB`.
 
 ### `load_mesh` says the mesh is not watertight
 

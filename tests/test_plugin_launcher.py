@@ -396,8 +396,15 @@ def test_constraints_match_uv_lock():
         pytest.skip("needs uv")
     cmd = CONSTRAINTS.read_text().splitlines()[1].strip("# ").split()
     assert cmd[:2] == ["uv", "export"] and "--no-dev" in cmd and "--no-emit-project" in cmd
+    # CI sets UV_LOCKED=1, which uv refuses together with the --frozen of the command
+    clean = {k: v for k, v in os.environ.items() if k not in ("UV_LOCKED", "UV_FROZEN")}
     out = subprocess.run(
-        [uv, *cmd[1:-2], "--no-header", "-q"], cwd=ROOT, capture_output=True, text=True, check=True
+        [uv, *cmd[1:-2], "--no-header", "-q"],
+        cwd=ROOT,
+        env=clean,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout
     body = "".join(ln + "\n" for ln in CONSTRAINTS.read_text().splitlines()[2:])
     assert body == out, "plugin/constraints.txt is stale: run the command on its line 2"

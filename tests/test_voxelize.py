@@ -143,6 +143,31 @@ def test_load_mesh_refuses_a_3mf_zip_bomb(monkeypatch):
         load_mesh(b"not a zip", file_type="3mf")
 
 
+def test_3mf_limit_follows_the_memory_cap(monkeypatch):
+    from topop.core.voxelize import max_unpacked_bytes
+
+    monkeypatch.setenv("TOPOP_MEMORY_CAP_GB", "4")
+    assert max_unpacked_bytes() == 100_000_000  # parsing needs ~35x the unpacked size
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "300")
+    assert max_unpacked_bytes() == 300_000_000
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "junk")
+    assert max_unpacked_bytes() == 100_000_000
+
+
+def test_load_mesh_refuses_a_padded_3mf_under_the_size_limit(monkeypatch):
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "1000")
+    bomb = _three_mf(b"<model>" + b"<vertex/>" * 1_500_000 + b"</model>")
+    with pytest.raises(ValueError, match=r"compressed \d+:1 .*damaged or padded"):
+        load_mesh(bomb, file_type="3mf")
+
+
+def test_load_mesh_reads_a_small_3mf(tmp_path):
+    box = trimesh.creation.box((1, 2, 3))
+    path = tmp_path / "box.3mf"
+    box.export(path)
+    assert len(load_mesh(path).faces) == 12
+
+
 def test_mesh_info(cantilever):
     info = mesh_info(cantilever)
     assert set(info) == set(MeshInfo.model_fields) - {"id", "name", "source", "n_brep_faces"}

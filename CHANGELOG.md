@@ -52,10 +52,9 @@ gone as well.
 - `cryptography` and `charset-normalizer` are new runtime dependencies.
 
 ### Fixed
-- ASCII STLs with non-UTF-8 bytes (an accented part name) load; corrupt files say how to fix them;
-  a relative or folder path names the absolute path it tried.
-- 3MF files that would unpack to more than 1 GB (`TOPOP_MAX_UNPACKED_MB`) are refused before they
-  fill the memory.
+- ASCII STLs with non-UTF-8 bytes (an accented part name) load; corrupt files say how to fix them.
+- 3MF files that would unpack to more than the run memory cap / 40 (`TOPOP_MAX_UNPACKED_MB`
+  overrides it), or are compressed more than 200:1, are refused before they fill the memory.
 - The viewer reuses a server on its port only if it is the same top-op version with the same data
   folder; otherwise it moves to the next free port instead of failing or opening another program.
 - `rmin` above 50 voxels, and absurd or non-finite load numbers, are refused with a message that

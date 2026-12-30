@@ -16,6 +16,7 @@ import html
 import json
 import os
 import socket
+import sys
 import threading
 import time
 import urllib.request
@@ -111,21 +112,23 @@ def serve_running(port: int | None = None, timeout: float = 0.3) -> bool:
     return is_our_server(health_at(port or current_port(), timeout))
 
 
-def standalone_hint(project_id: str, run_id: str | None = None) -> dict[str, Any]:
+def standalone_hint(
+    project_id: str, run_id: str | None = None, error: str | None = None
+) -> dict[str, Any]:
     """Where the user can open the viewer: the URL if a matching server answers, else how to
-    get one."""
+    get one. `error` is open_standalone's reason the viewer is not served, if it gave one."""
     url = viewer_url(project_id, run_id)
     if serve_running():
         return {"standalone_url": url, "serve_running": True}
     first = serve_port()
+    cause = error or f"ports {first}-{first + PORT_TRIES - 1} are all in use by other programs"
     return {
         "standalone_url": url,
         "serve_running": False,
         "how": (
-            f"ports {first}-{first + PORT_TRIES - 1} are taken by other programs: set the viewer "
-            "port (TOPOP_PORT; the 'Viewer port' setting of the Claude Code plugin or Claude "
-            "Desktop extension) to a free port and restart Claude, or run "
-            f"`topop serve --port <free port>` in a terminal"
+            f"{cause}: set the viewer port (TOPOP_PORT; the 'Viewer port' setting of the Claude "
+            "Code plugin or Claude Desktop extension) to a free port and restart Claude, or run "
+            "`topop serve --port <free port>` in a terminal"
         ),
     }
 
@@ -139,7 +142,10 @@ _bound_port: int | None = None
 def _bind(port: int) -> socket.socket | None:
     """A listening socket on 127.0.0.1:<port>, or None if the port is taken."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if os.name != "nt":  # as uvicorn does; on Windows SO_REUSEADDR would allow a double bind
+    # Linux only: binding over TIME_WAIT is harmless there, but on macOS/BSD SO_REUSEADDR lets
+    # 127.0.0.1:<port> bind under another program listening on *:<port>, and on Windows it
+    # allows a double bind. Elsewhere a port in TIME_WAIT just moves us to the next one.
+    if sys.platform.startswith("linux"):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind(("127.0.0.1", port))

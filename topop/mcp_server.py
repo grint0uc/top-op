@@ -1103,7 +1103,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         model = session.entities(pid, run_id)
         sel = ent.selection_details(session.store, pid, model)
         browser = open_standalone(pid, model.live_run_id or model.run_id)
-        hint = standalone_hint(pid, model.live_run_id or model.run_id)  # the port browser uses
+        # the port the browser uses, and why the viewer is not served if it is not
+        hint = standalone_hint(pid, model.live_run_id or model.run_id, browser.get("error"))
         project = session.get_project(pid)
         head = f"project {pid} ({project.name})"
         if model.run_id:
@@ -1125,7 +1126,7 @@ def create_server(session: Session | None = None) -> MCPServer:
             lines.append(f"viewer (already opened once, or no browser here; give the user the "
                          f"link): {browser['url']}")  # fmt: skip
         else:
-            lines.append(f"viewer could not be started ({browser.get('error')}): {hint['how']}: "
+            lines.append(f"viewer could not be started: {hint['how']}: "
                          f"{hint['standalone_url']}")  # fmt: skip
         structured = {
             "project_id": pid,

@@ -228,7 +228,8 @@ def test_show_model_reports_a_viewer_that_could_not_start(examples_dir, monkeypa
     async def scenario(client: Client):
         pid = await cantilever(client, examples_dir)
         text = (await call(client, "show_model", project_id=pid)).content[0].text
-        assert "viewer could not be started (busy)" in text and "topop serve" in text
+        assert "viewer could not be started: busy: set the viewer port" in text
+        assert "topop serve" in text and "in use" not in text
 
     drive(scenario)
 
@@ -429,7 +430,28 @@ def test_open_standalone_reports_when_every_port_is_taken(monkeypatch, foreign_s
     monkeypatch.setattr(ui_resource, "PORT_TRIES", 1)
     res = ui_resource.open_standalone("p1")
     assert res["served"] is False and "in use by other programs" in res["error"]
-    assert "Viewer port" in ui_resource.standalone_hint("p1")["how"]
+    how = ui_resource.standalone_hint("p1", error=res["error"])["how"]
+    assert "in use by other programs" in how and "Viewer port" in how
+
+
+def test_standalone_hint_names_the_real_cause(monkeypatch, foreign_server):
+    monkeypatch.setenv("TOPOP_PORT", str(foreign_server({"status": "healthy"})))
+    how = ui_resource.standalone_hint("p1", error="No module named 'uvicorn'")["how"]
+    assert how.startswith("No module named 'uvicorn': set the viewer port")
+    assert "in use" not in how
+
+
+def test_bind_sets_reuseaddr_only_on_linux(monkeypatch):
+    import socket
+
+    for platform, want in [("linux", 1), ("darwin", 0), ("win32", 0)]:
+        monkeypatch.setattr(ui_resource.sys, "platform", platform)
+        sock = ui_resource._bind(0)
+        assert sock is not None
+        try:
+            assert bool(sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR)) == bool(want)
+        finally:
+            sock.close()
 
 
 @pytest.mark.parametrize("value", ["", "abc", "0", "70000"])
