@@ -439,6 +439,21 @@ def _target_normal(targets: list[str], surfaces: dict[str, dict]) -> list[float]
     return _unit(acc) if np.linalg.norm(acc) > 0 else None
 
 
+def _selection_normal(sel: Any, row: dict, model: EntityModel) -> list[float] | None:
+    """Normal of a plane / normal-kind selection, pointing away from the part (so a clamp on an
+    end face is drawn on that face, not on +Z)."""
+    raw = getattr(sel, "normal", None) if sel.kind == "plane" else getattr(sel, "direction", None)
+    if sel.kind not in ("plane", "normal") or raw is None or not np.any(raw):
+        return None
+    n = np.asarray(_unit(np.asarray(raw, dtype=float)))
+    box = next((b.get("bbox") for b in model.bodies if b["role"] == "design"), None)
+    if sel.kind == "plane" and box and row.get("bbox"):
+        out = np.mean(row["bbox"], axis=0) - np.mean(box, axis=0)
+        if float(out @ n) < 0:
+            n = -n
+    return n.tolist()
+
+
 def build_entities(
     store: Store,
     project_id: str,
@@ -600,6 +615,8 @@ def _add_boundaries(store: Store, project: Project, model: EntityModel, anchors:
         }
         if support_nodes is not None and grid is not None:
             row.update(_anchor(grid, support_nodes[i]))
+        if row["normal"] is None:
+            row["normal"] = _selection_normal(sp.selection, row, model)
         model.supports.append(_r(row))
 
 

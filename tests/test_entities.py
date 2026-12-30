@@ -19,6 +19,7 @@ from topop.server.schemas import (
     FacetSelection,
     LoadSpec,
     MeshRef,
+    PlaneSelection,
     ProjectIn,
     SupportSpec,
 )
@@ -670,3 +671,13 @@ def test_rest_revision_changes_with_the_project(api, tmp_path, examples_dir):
     after = api.get(f"/api/projects/{pid}/revision").json()
     assert after["revision"] != first["revision"]
     assert api.get("/api/projects/nope/revision").status_code == 404
+
+
+def test_a_plane_support_is_drawn_on_its_face_not_on_plus_z(tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")  # x in [0, 60]
+    for x, n in ((0.0, [1.0, 0.0, 0.0]), (60.0, [1.0, 0.0, 0.0])):  # the plane's sign is arbitrary
+        sel = PlaneSelection(point=[x, 10.0, 10.0], normal=n)
+        session.add_support(pid, SupportSpec(id="", selection=sel))
+    f1, f2 = session.entities(pid).supports
+    assert f1["normal"] == [-1.0, 0.0, 0.0] and f2["normal"] == [1.0, 0.0, 0.0]
