@@ -31,6 +31,7 @@ from topop.core.export import (
     to_npz_bytes,
     to_stl_bytes,
     to_vti_bytes,
+    trim_to_zones,
 )
 from topop.core.loads import hole_axes
 from topop.core.optimize import optimize
@@ -53,6 +54,7 @@ from topop.server.build import (
     project_voxel_stats,
     resolve_project_selections,
     resolve_sel,
+    zone_labels,
 )
 from topop.server.jobs import density_frame, iteration_record, run_checks, solid_checks
 from topop.server.routes_runs import DESIGN_RGB, PREVIEW_SMOOTH, RESULT_RGB
@@ -787,10 +789,11 @@ class Session:
         run_id: str,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
-        """(binary STL, warnings). `trim` intersects the surface with the design mesh; if that is
+        """(binary STL, warnings). `trim` intersects the surface with the design mesh (plus
+        keep-ins, minus keep-outs: `_trim`); None = when the design mesh is watertight. If that is
         impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning.
         The 80-byte header carries the licence notice (`licensing.stl_header`)."""
         data, warnings, _ = self.export_stl_report(run_id, threshold, smooth, trim, fill_cavities)
@@ -801,7 +804,7 @@ class Session:
         run_id: str,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
         drop_debris: bool = False,
     ) -> tuple[bytes, list[str], dict]:
@@ -810,9 +813,12 @@ class Session:
         set solid first when `fill_cavities`), `debris_dropped` (with `drop_debris`: separate
         bodies under DEBRIS_VOXELS voxels that touch no load, support or keep-in, left out), and
         `checks` (`core.solidcheck.solid_report` of the exported density at `threshold`; None if
-        the run's meshes are gone)."""
+        the run's meshes are gone) and `trimmed` (whether the STL was trimmed)."""
         rec, (rho, grid, active, passive) = self._result(run_id)
         report: dict[str, Any] = {}
+        auto: list[str] = []
+        if trim is None:
+            trim, auto = self._auto_trim(rec)
         if fill_cavities:
             rho, report["filled_cavities"] = self._fill(rho, grid, active, threshold)
         if drop_debris:
@@ -821,7 +827,8 @@ class Session:
                 report["debris_dropped"] = dropped
         checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
         mesh = self._isosurface(rho, grid, threshold, smooth)
-        mesh, warnings = self.store.trim_result(rec, mesh) if trim else (mesh, [])
+        mesh, warnings = self._trim(rec, mesh) if trim else (mesh, list(auto))
+        report["trimmed"] = bool(trim) and not any(w.startswith("not trimmed") for w in warnings)
         if not trim:
             warnings += self._outside_design(rec, mesh, grid.h)
         mesh, shells = mesh_bodies(mesh, grid.h)
@@ -829,23 +836,60 @@ class Session:
         report["checks"] = checks
         return to_stl_bytes(mesh, licensing.stl_header()), warnings, report
 
-    def _outside_design(self, rec: RunRecord, mesh: trimesh.Trimesh, h: float) -> list[str]:
-        """A warning when the untrimmed voxel surface pokes out of the design mesh's bbox."""
+    def _run_meshes(self, rec: RunRecord) -> dict | None:
+        """World meshes of the run's project (design + "ref:<id>"), None if they are gone."""
+        built = rec.built
+        if built is not None:
+            return built.meshes_world
         try:
-            design = self.store.design_world(rec)
+            return load_project_meshes(rec.project, self.store.get_mesh)
         except (NotFoundError, ValueError):
-            return []
+            return None
+
+    def _auto_trim(self, rec: RunRecord) -> tuple[bool, list[str]]:
+        """(trim by default?, why not): trim when the design mesh is watertight."""
+        meshes = self._run_meshes(rec)
+        design = None if meshes is None else meshes.get(DESIGN)
+        if design is not None and design.is_watertight:
+            return True, []
+        why = (
+            "not trimmed to the design (the design mesh is not watertight): the STL is the voxel "
+            "surface, so holes come out narrower and faces stepped by up to one voxel"
+        )
+        return False, [why]
+
+    def _trim(self, rec: RunRecord, mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, list[str]]:
+        """`mesh` ∩ (design ∪ keep-ins) − keep-outs in world space (`trim_to_zones`)."""
+        meshes = self._run_meshes(rec)
+        design = None if meshes is None else meshes.get(DESIGN)
+        if design is None:
+            return mesh, ["not trimmed to the design: the design mesh is not available"]
+        zones: dict[str, list] = {"keep_in": [], "keep_out": []}
+        for ref, label in zip(rec.project.ref_models, zone_labels(rec.project), strict=True):
+            world = meshes.get(f"ref:{ref.id}")
+            if world is not None:
+                zones[ref.mode].append((label, world))
+        return trim_to_zones(mesh, design, zones["keep_in"], zones["keep_out"])
+
+    def _outside_design(self, rec: RunRecord, mesh: trimesh.Trimesh, h: float) -> list[str]:
+        """A warning when the untrimmed voxel surface pokes out of the bbox of the design mesh
+        and its keep-in bodies (which a trim keeps)."""
+        meshes = self._run_meshes(rec)
+        design = None if meshes is None else meshes.get(DESIGN)
         if design is None or not design.is_watertight or not len(mesh.faces):
             return []  # without a watertight design trim cannot help
-        over = float(
-            np.max(np.maximum(design.bounds[0] - mesh.bounds[0], mesh.bounds[1] - design.bounds[1]))
-        )
+        lo, hi = design.bounds
+        for ref in rec.project.ref_models:
+            world = meshes.get(f"ref:{ref.id}")
+            if ref.mode == "keep_in" and world is not None and len(world.faces):
+                lo, hi = np.minimum(lo, world.bounds[0]), np.maximum(hi, world.bounds[1])
+        over = float(np.max(np.maximum(lo - mesh.bounds[0], mesh.bounds[1] - hi)))
         if over <= 0.25 * h:
             return []
         msg = (
             f"the untrimmed voxel surface reaches {over:.3g} outside the design mesh (h = {h:.3g}); "
             "it also narrows holes and fills small clearances: trim=true clips it to the CAD "
-            "surface"
+            "surface (keep-ins kept, keep-outs cleared)"
         )
         return [msg]
 
@@ -963,7 +1007,7 @@ class Session:
         )
 
     def result_stl(
-        self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
+        self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool | None = False
     ) -> bytes:
         return self.export_stl(run_id, threshold, smooth, trim)[0]
 
@@ -972,16 +1016,20 @@ class Session:
         run_id: str,
         threshold: float = 0.5,
         view: str = "iso",
-        trim: bool = False,
+        trim: bool | None = False,
         fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
-        """(PNG, warnings): the result in orange over the ghosted design mesh."""
+        """(PNG, warnings): the result in orange over the ghosted design mesh (trim: as
+        `export_stl`, None = when the design mesh is watertight)."""
         rec, (rho, grid, active, _) = self._result(run_id)
         if fill_cavities:
             rho = self._fill(rho, grid, active, threshold)[0]
         design = self.store.design_world(rec)
         result = self._isosurface(rho, grid, threshold, PREVIEW_SMOOTH)
-        result, warnings = self.store.trim_result(rec, result) if trim else (result, [])
+        auto: list[str] = []
+        if trim is None:
+            trim, auto = self._auto_trim(rec)
+        result, warnings = self._trim(rec, result) if trim else (result, auto)
         layers = [(design, DESIGN_RGB, 0.15), (result, RESULT_RGB, 1.0)]
         png = render_png([layer for layer in layers if layer[0] is not None], view)
         return png, warnings
@@ -1102,7 +1150,7 @@ class Session:
         out_dir: str | os.PathLike,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
         drop_debris: bool = False,
     ) -> dict[str, Any]:
@@ -1112,15 +1160,19 @@ class Session:
 
         Returns {"files": {name: path}, "errors": {name: why}, "warnings": [..]}; a file that
         cannot be made (e.g. a threshold above every density) is reported, the others are still
-        written. `trim` intersects the STL (and the preview) with the design mesh; `warnings`
-        says why that was not possible.
+        written. `trim` intersects the STL (and the preview) with the design mesh plus keep-ins,
+        minus keep-outs (None = when the design mesh is watertight; `trimmed` in the result);
+        `warnings` says why that was not possible.
         """
+        if trim is None:
+            trim = self._auto_trim(self.store.get_run(run_id))[0]
         out = Path(out_dir).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         warnings: list[str] = []
         checks: list[str] = []
         filled: dict[str, Any] = {}
         debris: dict[str, Any] = {}
+        trimmed: list[bool] = []
 
         def with_warnings(make: Callable[[], tuple[bytes, list[str]]]) -> bytes:
             data, ws = make()
@@ -1131,6 +1183,7 @@ class Session:
             data, ws, report = self.export_stl_report(
                 run_id, threshold, smooth, trim, fill_cavities, drop_debris
             )
+            trimmed.append(report.get("trimmed", False))
             if "debris_dropped" in report:
                 debris.update(report["debris_dropped"])
             checks.extend((report.get("checks") or {}).get("warnings", []))
@@ -1166,6 +1219,7 @@ class Session:
             except ValueError as exc:
                 errors[name] = str(exc)
         result: dict[str, Any] = {"files": files, "errors": errors, "warnings": warnings}
+        result["trimmed"] = any(trimmed)
         if checks:  # solid checks of result.stl (separate bodies, cavities, unloaded loads)
             result["checks"] = checks
         if filled:

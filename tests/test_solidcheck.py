@@ -92,6 +92,7 @@ def test_solid_report_bodies_cavities_and_bare_loads(bar):
     assert "keep-in B2 is a separate body not connected to the part" in text
     assert "L2: no solid element (density >= 0.5) touches its node" in text
     assert "L3: 25 of 50 nodes touch no solid element" in text
+    assert 'a ring, add_zone(target="S#", wall=...)' in text  # not a solid keep-in over a hole
     assert "1 sealed cavity, volume 96" in text and "fill_cavities" in text
     assert "1 separate body besides the main one" in text
     assert "add a load/support to floating keep-ins" in text
@@ -259,21 +260,22 @@ def test_export_stl_fill_cavities_and_shell_report(examples_dir: Path, tmp_path:
     pid = _cantilever(s, examples_dir)
     s.add_zone(pid, "box", [55, 10, 10], [6, 6, 6], mode="keep_in")
     rid, _ = _crafted_run(s, pid, _broken_rho)
-    data, warnings, rep = s.export_stl_report(rid)
+    data, warnings, rep = s.export_stl_report(rid, trim=False)  # the raw voxel surface
     # the voxel skin sticks out of the 60 x 20 x 20 beam (h = 3.75 does not divide 20)
     (outside,) = warnings
     assert "reaches 1.25 outside the design mesh" in outside and "trim=true" in outside
     assert s.export_stl_report(rid, trim=True)[1] == []
     assert rep["bodies"] == 2 and rep["cavity_shells"] == 1
     assert rep["checks"]["cavities"]["count"] == 1
-    data2, _, rep2 = s.export_stl_report(rid, fill_cavities=True)
+    data2, _, rep2 = s.export_stl_report(rid, trim=False, fill_cavities=True)
     assert rep2["filled_cavities"]["count"] == 1 and rep2["filled_cavities"]["volume"] > 0
     assert rep2["cavity_shells"] == 0 and rep2["checks"]["cavities"]["count"] == 0
-    assert s.export_stl(rid, fill_cavities=True)[0] == data2 != data
+    assert s.export_stl(rid, fill_cavities=True, trim=False)[0] == data2 != data
+    assert s.export_stl_report(rid)[2]["trimmed"]  # default: trimmed (watertight design)
     # after a restart the boundaries are resolved again from the project
     fresh = Session(tmp_path / "d")
     assert fresh.export_stl_report(rid)[2]["checks"]["boundaries"] == rep["checks"]["boundaries"]
-    files = s.write_outputs(rid, tmp_path / "out")
+    files = s.write_outputs(rid, tmp_path / "out", trim=False)
     assert any("sealed cavity" in w for w in files["checks"]) and files["warnings"] == [outside]
 
 
@@ -291,7 +293,8 @@ def test_mcp_export_stl_reports_bodies_and_fills(examples_dir: Path, tmp_path: P
             for fill in (False, True):
                 path = str(tmp_path / f"r{int(fill)}.stl")
                 res = await client.call_tool(
-                    "export_stl", {"run_id": rid, "path": path, "fill_cavities": fill}
+                    "export_stl",
+                    {"run_id": rid, "path": path, "fill_cavities": fill, "trim": False},
                 )
                 assert not res.is_error, res.content[0].text
                 out.append(json.loads(res.content[0].text))

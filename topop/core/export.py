@@ -99,6 +99,64 @@ def trim_to_design(
     return out, []
 
 
+def _outward(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    if mesh.volume < 0:  # inside-out but closed: manifold needs outward normals
+        mesh = mesh.copy()
+        mesh.invert()
+    return mesh
+
+
+def trim_to_zones(
+    result: trimesh.Trimesh,
+    design: trimesh.Trimesh,
+    keep_in: Sequence[tuple[str, trimesh.Trimesh]] = (),
+    keep_out: Sequence[tuple[str, trimesh.Trimesh]] = (),
+) -> tuple[trimesh.Trimesh, list[str]]:
+    """(result ∩ (design ∪ keep-ins)) − keep-outs: `trim_to_design` that keeps keep-in bodies
+    reaching outside the design (a boss, a pad) and clears keep-out clearances of sub-voxel lips.
+    Never raises; a zone that is not closed or whose boolean fails is skipped with a warning
+    naming it (`label`), a failed design trim returns `result` unchanged plus the reason."""
+    warnings: list[str] = []
+    target = design
+    if _closed(design) and keep_in:
+        for label, mesh in keep_in:
+            why = "is not watertight" if not _closed(mesh) else ""
+            if not why:
+                try:
+                    union = trimesh.boolean.union(
+                        [_outward(target), _outward(mesh)], engine="manifold"
+                    )
+                except Exception as exc:  # noqa: BLE001 - engine errors have no common base
+                    why = f"failed a boolean ({type(exc).__name__})"
+                else:
+                    if _closed(union) and union.volume > 0:
+                        target = union
+                    else:
+                        why = "failed a boolean (empty or open union)"
+            if why:
+                warnings.append(
+                    f"keep-in {label} {why}: the trim keeps it only where it is inside the design"
+                )
+    out, failed = trim_to_design(result, target)
+    if failed:
+        return result, failed
+    for label, mesh in keep_out:
+        why = "is not watertight" if not _closed(mesh) else ""
+        if not why:
+            try:
+                diff = trimesh.boolean.difference([out, _outward(mesh)], engine="manifold")
+            except Exception as exc:  # noqa: BLE001
+                why = f"failed a boolean ({type(exc).__name__})"
+            else:
+                if _closed(diff) and diff.volume > 0:
+                    out = diff
+                else:
+                    why = "failed a boolean (empty or open difference)"
+        if why:
+            warnings.append(f"keep-out {label} {why}: not subtracted from the trimmed part")
+    return out, warnings
+
+
 def mesh_bodies(mesh: trimesh.Trimesh, h: float) -> tuple[trimesh.Trimesh, dict]:
     """(mesh without degenerate slivers, shell report) of an exported surface.
 

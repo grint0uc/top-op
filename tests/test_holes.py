@@ -124,4 +124,92 @@ def test_voxel_stats_warns_about_thin_plates_and_small_holes(tmp_path):
 
     thick = Session(tmp_path / "b")
     pid = _project(thick, _plate_with_hole(tmp_path / "thick.stl", 20.0, 8.0), eal=40)
-    assert not any("element layers" in w or "on a hole" in w for w in thick.voxel_stats(pid).warnings)
+    assert not any(
+        "element layers" in w or "on a hole" in w for w in thick.voxel_stats(pid).warnings
+    )
+
+
+def _solid_run(s: Session, pid: str) -> str:
+    """A finished run whose density is 1 on every active element (no optimization)."""
+    from topop.server.build import build_problem
+    from topop.server.schemas import VoxelStats
+
+    project, domain = s._domain(pid)
+    built = build_problem(project, domain.meshes_world, domain)
+    rec = s.store.new_run(project, built, VoxelStats(**built.stats))
+    s._finish(rec, "done", "crafted", rho=built.active.astype(float), outcome="max_iter")
+    return rec.info.id
+
+
+def _bracket_run(s: Session, examples_dir: Path, eal: int = 40) -> tuple[str, str]:
+    pid = _project(s, examples_dir / "bracket.stl", eal)
+    s.add_support(pid, SupportSpec(id="", selection=s.label_selection(pid, "S11,S13")))
+    s.add_load(pid, LoadSpec(id="", selection=s.label_selection(pid, "S9"), force=[0, 0, -1]))
+    return pid, _solid_run(s, pid)
+
+
+def _stl(data: bytes) -> trimesh.Trimesh:
+    import io
+
+    return trimesh.load(io.BytesIO(data), file_type="stl")
+
+
+def _ring_points(cx: float, cy: float, r: float, z: float = 5.0) -> np.ndarray:
+    a = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+    return np.column_stack([cx + r * np.cos(a), cy + r * np.sin(a), np.full(a.size, z)])
+
+
+def test_default_export_is_trimmed_so_bolt_holes_keep_their_size(tmp_path, examples_dir):
+    s = Session(tmp_path)
+    _, rid = _bracket_run(s, examples_dir)
+    data, warnings, report = s.export_stl_report(rid)
+    assert report["trimmed"] and not any("not trimmed" in w for w in warnings)
+    part = _stl(data)
+    assert not part.contains(_ring_points(20, 8, 2.85)).any()  # the Ø6 bore is open to r 3
+    assert part.contains(_ring_points(20, 8, 3.3)).all()  # and its wall is right outside it
+    assert part.bounds[0][2] == pytest.approx(0, abs=1e-6)  # the seat is the CAD face
+    raw = _stl(s.export_stl_report(rid, trim=False)[0])
+    assert raw.contains(_ring_points(20, 8, 2.6)).any()  # the voxel skin narrows the bore
+
+
+def test_trim_keeps_keep_ins_outside_the_design_and_clears_keep_outs(tmp_path, examples_dir):
+    s = Session(tmp_path)
+    pid = _project(s, examples_dir / "bracket.stl", 40)
+    s.add_support(pid, SupportSpec(id="", selection=s.label_selection(pid, "S11,S13")))
+    s.add_load(pid, LoadSpec(id="", selection=s.label_selection(pid, "S9"), force=[0, 0, -1]))
+    s.add_zone(pid, "box", [85, 30, 5], [10, 20, 10], "keep_in", name="pad")
+    s.add_zone(pid, "cylinder", [50, 30, 5], [4.3, 30], "keep_out", axis="z", name="pin")
+    rid = _solid_run(s, pid)
+    data, warnings, report = s.export_stl_report(rid)
+    assert report["trimmed"] and warnings == [], warnings
+    part = _stl(data)
+    assert part.bounds[1][0] == pytest.approx(90, abs=1e-6)  # the pad reaches past x = 80
+    assert not part.contains(_ring_points(50, 30, 4.2)).any()  # nothing inside the keep-out
+    assert part.contains(_ring_points(50, 30, 6.0)).all()
+    _, raw_warnings, _ = s.export_stl_report(rid, trim=False)
+    assert not any("outside the design" in w for w in raw_warnings)  # the pad explains it
+
+
+def test_export_of_an_open_design_says_it_is_not_trimmed(tmp_path):
+    box = trimesh.creation.box(extents=(40, 10, 10))
+    box.update_faces(np.arange(len(box.faces)) != 0)  # a missing triangle: not watertight
+    box.export(tmp_path / "open.stl")
+    s = Session(tmp_path / "d")
+    pid = _project(s, tmp_path / "open.stl", 16)
+    s.add_support(pid, SupportSpec(id="", selection=parse("box", [[-21, -6, -6], [-19, 6, 6]])))
+    s.add_load(
+        pid, LoadSpec(id="", selection=parse("box", [[19, -6, -6], [21, 6, 6]]), force=[0, 0, -1])
+    )
+    rid = _solid_run(s, pid)
+    _, warnings, report = s.export_stl_report(rid)
+    assert not report["trimmed"]
+    assert any(
+        w.startswith("not trimmed to the design (the design mesh is not watertight)")
+        for w in warnings
+    )
+
+
+def parse(kind: str, box: list) -> object:
+    from topop.agent import parse_selection
+
+    return parse_selection({"kind": kind, "min": box[0], "max": box[1]})
