@@ -213,3 +213,42 @@ def parse(kind: str, box: list) -> object:
     from topop.agent import parse_selection
 
     return parse_selection({"kind": kind, "min": box[0], "max": box[1]})
+
+
+def test_mcp_add_zone_ring_and_bearing_error_names_the_zone(tmp_path, examples_dir, monkeypatch):
+    import json
+
+    import anyio
+    from mcp import Client
+
+    from topop.mcp_server import create_server
+
+    monkeypatch.setenv("TOPOP_DATA_DIR", str(tmp_path / "data"))
+
+    async def data(client, tool, **args):
+        res = await client.call_tool(tool, args)
+        assert not res.is_error, res.content[0].text
+        return json.loads(res.content[0].text)
+
+    async def scenario(client):
+        mesh = await data(client, "load_mesh", path=str(examples_dir / "bracket.stl"))
+        made = await data(client, "create_project", name="b", design_mesh_id=mesh["id"],
+                          elements_along_longest=36, max_iter=5)  # fmt: skip
+        pid = made["project_id"]
+        ring = await data(client, "add_zone", project_id=pid, target="S9", wall=4)
+        assert ring["body"] == "B2" and ring["kind"] == "ring" and ring["mode"] == "keep_in"
+        load = await data(client, "add_load", project_id=pid, target="S9", force=[0, 0, -10],
+                          distribution="bearing")  # fmt: skip
+        assert "error" not in load
+        solid = await data(client, "add_zone", project_id=pid, kind="cylinder",
+                           center=[5, 30, 35], size=[10, 10], mode="keep_in", axis="x")  # fmt: skip
+        assert any(w.startswith("B3") and "bearing load fails" in w for w in solid["warnings"])
+        again = await data(client, "add_load", project_id=pid, target="S9", force=[0, 0, -10],
+                           distribution="bearing")  # fmt: skip
+        assert "B3 (keep-in cylinder) fills that bore" in again["error"]
+
+    async def main():
+        async with Client(create_server()) as client:
+            await scenario(client)
+
+    anyio.run(main)

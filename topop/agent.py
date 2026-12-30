@@ -1700,15 +1700,22 @@ def _axis_vec(axis: Sequence[float] | str) -> np.ndarray:
 def _selection_faces(
     sel: Mapping[str, Any], domain: Any
 ) -> tuple[trimesh.Trimesh, np.ndarray] | None:
-    """(world mesh, triangle ids) of a facets/faces selection; None for other kinds."""
+    """(world mesh, triangle ids) of a facets/faces selection; None for other kinds and for ids
+    the mesh does not have (voxel_stats reports those)."""
     if sel.get("kind") not in ("facets", "faces"):
         return None
-    sel = facets_to_faces(sel, domain.meshes_world, domain.meshes_raw)
+    try:
+        sel = facets_to_faces(sel, domain.meshes_world, domain.meshes_raw)
+    except (ValueError, LookupError):
+        return None
     mesh = domain.meshes_world.get(sel.get("mesh_id"))
     if mesh is None:
         return None
     if sel.get("kind") == "facets":
-        ids = facet_faces(mesh, float(sel.get("angle_deg", 5.0)), sel.get("facet_ids", []))
+        try:
+            ids = facet_faces(mesh, float(sel.get("angle_deg", 5.0)), sel.get("facet_ids", []))
+        except (ValueError, LookupError):
+            return None
     else:
         ids = np.asarray(sel.get("face_ids", []), dtype=np.int64)
     ids = np.asarray(ids, dtype=np.int64)
