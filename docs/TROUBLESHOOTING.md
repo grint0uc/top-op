@@ -16,22 +16,44 @@ passes them on. How to use top-op is in [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Installing and starting
 
-### The top-op tools do not show up, or the server "failed to start"
+### Claude Code plugin: the tools do not show up, or the server "failed to start"
 
-Every install path starts the server with `uv` (`uvx ... topop mcp`, or `uv run ... topop mcp` in
-the Claude Desktop extension). Check, in a terminal:
+The plugin needs no uv, git or Python of yours: its launcher (`scripts/topop-mcp.sh`) installs
+top-op with a Python of its own into the plugin's data folder,
+`~/.claude/plugins/data/top-op-top-op/` (Windows: under `%USERPROFILE%\.claude\plugins\data\`).
+It needs `sh`, `curl` or `wget`, and `tar`. On Windows, `sh` comes with
+[Git for Windows](https://git-scm.com/download/win); put its `bin` folder
+(`C:\Program Files\Git\bin`) on PATH and restart Claude Code.
+
+- The first start downloads about 600 MB (Python, numpy, scipy and the rest) and can take a few
+  minutes. If Claude Code gives up waiting, reconnect the server in `/mcp` (or restart Claude
+  Code); each try keeps what already finished downloading.
+- The launcher's messages are in Claude Code's MCP log (`claude --debug`, or `/mcp` and the
+  server's details). Background updates write `last-update.log` in the data folder.
+- To start from scratch, quit Claude Code, delete the data folder and start again. Your projects
+  are not in it (they are in `~/.cache/topop`).
+
+### Claude Code plugin: it runs an old version (a tool the guide mentions is missing)
+
+The launcher checks for a new top-op at most once a day, installs it in the background next to the
+old copy, and switches at the start after that, only if the new copy imports and runs. The folder
+in use is named in the `current` file of the data folder. To check for an update now, delete the
+`last-attempt` file there (or start Claude Code with `TOPOP_REFRESH_MINUTES=0`), restart Claude
+Code, wait until `last-update.log` says "refresh done", and restart once more.
+
+The plugin installs the dependency versions top-op is tested with. If that fails (a very new
+top-op with an older plugin), it installs the newest versions instead and says so in the log.
+
+### Other MCP clients (`uvx ... topop mcp`): the tools do not show up
+
+Check, in a terminal:
 
 1. `uv --version`. If it is missing, install [uv](https://docs.astral.sh/uv/) and restart your AI
    client (it reads PATH when it starts).
-2. `git --version` for the Claude Code plugin and the `uvx --from git+...` installs.
-3. `uvx --from git+https://github.com/grint0uc/top-op topop --help`. This downloads and caches
-   everything, so the next start from your AI client is fast. Any error here is the real cause.
-
-### The first start takes minutes, or the client gives up waiting
-
-The first start downloads Python (if needed) and the numeric packages (numpy, scipy and others,
-about 360 MB installed). Some clients stop waiting for an MCP server after a while. Run the command
-in step 3 above once in a terminal, then restart the client. Later starts take a few seconds.
+2. `uvx --from git+https://github.com/grint0uc/top-op topop --help` (needs `git`). This downloads
+   and caches everything, so the next start from your AI client is fast. Any error here is the
+   real cause. Some clients stop waiting for an MCP server after a while: run this once, then
+   restart the client. To get the newest top-op, add `--refresh` once.
 
 ### Claude Desktop: the extension installs but does not start
 
@@ -40,19 +62,18 @@ Desktop's documentation does not say that it provides `uv` itself, so install
 [uv](https://docs.astral.sh/uv/) and restart Claude Desktop. The extension also needs the network
 on its first start. Claude Desktop warns that the extension is not signed; that is expected.
 
-### Claude Code plugin: the server starts an old version without `show_model`
-
-The plugin runs top-op from the GitHub `main` branch (or from the release tag the plugin pins), and
-uv caches what it downloaded. Refresh the cache with
-`uvx --refresh --from git+https://github.com/grint0uc/top-op@main topop --help` and restart Claude
-Code.
-
 ### "STEP import needs OpenCascade: run `uv sync --extra step` ..."
 
 This copy of top-op has no STEP component. The Claude Desktop extension and the Claude Code plugin
-never include it. Either export an STL (or OBJ, 3MF) from your CAD, or run the server with the
-extra: in an MCP config, `"args": ["--from", "topop[step] @ git+https://github.com/grint0uc/top-op",
-"topop", "mcp"]`; in a clone, `uv sync --extra step`.
+never include it (it is about 1 GB installed). Either export an STL (or OBJ, 3MF) from your CAD, or
+run the server with the extra: in an MCP config, `"args": ["--from", "topop[step] @
+git+https://github.com/grint0uc/top-op", "topop", "mcp"]`; in a clone, `uv sync --extra step`.
+
+### "this OpenCascade (cadquery-ocp 8...) is not supported ..."
+
+STEP import works with cadquery-ocp 7.8 and 7.9, not 8. A current top-op asks for `<8` by itself;
+an environment set up by hand may still have 8. Install `"cadquery-ocp>=7.8,<8"` there, or
+reinstall `topop[step]`.
 
 ## The viewer
 
@@ -88,14 +109,17 @@ it. Make both point at the same folder.
 
 ### The link the AI gives does not open, or opens the wrong port
 
-The link uses port 8000, or `TOPOP_PORT` if the MCP server has it set. If you started
-`topop serve --port 8001`, open `http://127.0.0.1:8001/viewer?project=...` by hand, or set
-`TOPOP_PORT=8001` in the MCP server's environment so its links match. If another program already uses the port, the viewer cannot start there: set `TOPOP_PORT` to a free port.
+The MCP server serves the viewer itself, at port 8000 or the port in `TOPOP_PORT` (the **Viewer
+port** setting of the Claude Code plugin and of the Claude Desktop extension). If another program
+holds that port, it moves to the next free one (up to 19 further) and the link names that port. It
+reuses a top-op already answering on the port only when it is the same version with the same data
+folder. If the link still does not open, ask the AI to call `show_model` again: the server lives
+as long as the AI client's MCP server.
 
 ### `topop serve`: "address already in use"
 
 Another program, or another top-op, already uses port 8000. Use another port:
-`topop serve --port 8001` (and see the entry above).
+`topop serve --port 8001`.
 
 ### "Invalid host header" or "cross-site request refused" from `topop serve`
 
@@ -144,6 +168,12 @@ path, for example `/home/me/parts/bracket.stl` or `C:\Users\me\parts\bracket.stl
 
 top-op opens STL, OBJ, 3MF and PLY (and STEP with the STEP component). If the file is empty,
 damaged or not a mesh, export it again from your CAD. Binary STL works best.
+
+### "this 3MF unpacks to N MB, above the 1000 MB limit ..."
+
+3MF files are zip archives. One that unpacks to more than 1 GB is refused before it is read, so a
+broken or hostile file cannot fill the memory. Export the part again (binary STL is smallest), or
+raise the limit with `TOPOP_MAX_UNPACKED_MB`.
 
 ### `load_mesh` says the mesh is not watertight
 
@@ -219,10 +249,23 @@ cell, or accept it.
 The equations could not be solved. This almost always means the supports are too weak, even if the
 check above passed. Fix more directions or add another support.
 
-### "... GB to voxelize, above the 6.0 GB memory cap; ..." (or a run refused for memory)
+### "... GB to voxelize, above the N GB memory cap; ..." (or a run refused for memory)
 
-The run would need more than 6 GB, so it is refused before it starts. Ask for a lower resolution;
-the message often suggests a value that fits.
+The run would need more memory than top-op allows itself, so it is refused before it starts. The
+cap is half of the computer's RAM (at least 2 GB); the message says where it came from. Ask for a
+lower resolution (the message often suggests a value that fits) or float32 precision. To allow
+more, set `TOPOP_MEMORY_CAP_GB` in the MCP server's environment and restart the AI client; above
+about 70% of the RAM the computer will start swapping.
+
+### "rmin N is too large: it is in voxels ..."
+
+The filter radius `rmin` counts element widths, not millimetres. Typical values are 1.5 to 3; the
+limit is 50.
+
+### "load L1: force ... is out of range" / "point ... is far outside the part"
+
+A load's numbers cannot be meant: a component above 1e100, or a load point millions of part sizes
+away. Give the force in the mesh's units and the point on or near the part.
 
 ### "N runs are already queued (TOPOP_MAX_QUEUED=4); ..."
 

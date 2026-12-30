@@ -21,6 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent
 from pydantic import ValidationError
 
+from topop import __version__
 from topop import entities as ent
 from topop.agent import (
     OUTPUT_FILES,
@@ -313,7 +314,7 @@ def create_server(session: Session | None = None) -> MCPServer:
     """The MCP server; one `Session` (default store, `TOPOP_DATA_DIR` respected) per process."""
     session = session or Session()
 
-    server = MCPServer("top-op", instructions=INSTRUCTIONS)
+    server = MCPServer("top-op", instructions=INSTRUCTIONS, version=__version__)
 
     def tool(extra: str = ""):
         def deco(fn: Callable) -> Callable:
@@ -1251,8 +1252,8 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def diagnostics() -> dict:
-        """Support bundle for a bug report, the same JSON as the GUI's "Copy diagnostics" and
-        `topop diagnostics --json`: top-op version, Python, OS, package versions, thread settings,
+        """Support bundle for a bug report, the same JSON as `topop diagnostics --json`: top-op
+        version, Python, OS, package versions, thread settings,
         licence plan and status (never the key, the licensee name or the licence id), STEP
         support, data and config folders (home folder shown as ~)."""
         from topop.server.routes_meta import diagnostics as support_bundle
@@ -1261,8 +1262,8 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def list_samples() -> dict:
-        """The built-in sample projects (what the GUI's welcome window offers): id, title,
-        description and the path of the case file. Open one with open_sample(sample_id), or read
+        """The built-in sample projects (cantilever, L-bracket, ...): id, title, description and
+        the path of the case file. Open one with open_sample(sample_id), or read
         its case file to learn the case format."""
         from topop.server.routes_examples import SAMPLES, SAMPLES_DIR
 
@@ -1276,9 +1277,8 @@ def create_server(session: Session | None = None) -> MCPServer:
 
     @tool()
     def open_sample(sample_id: str) -> dict:
-        """Open a built-in sample (list_samples) as a new, ready-to-run project, exactly like a
-        sample card in the GUI's welcome window. Returns the project summary; then
-        run(project_id)."""
+        """Open a built-in sample (list_samples) as a new, ready-to-run project. Returns the
+        project summary; then run(project_id)."""
         from topop.server.routes_examples import SAMPLES, _open
 
         for s in SAMPLES:

@@ -98,14 +98,16 @@ each client's documented format and have not been tried in each client.
 ### The viewer
 
 When Claude calls `show_model`, the MCP server starts the viewer itself on `127.0.0.1:8000` (unless
-something already answers there) and opens
-`http://127.0.0.1:8000/viewer?project=<id>` in your default browser, once per project. This works
+the same top-op, with the same data folder, already answers there; if another program holds the
+port it takes the next free one) and opens `http://127.0.0.1:8000/viewer?project=<id>` in your
+default browser, once per project. This works
 the same in Claude Desktop, Claude Code and any other MCP client, and nobody needs to run
 `topop serve` (it still works). `show_model` also returns the full numbered list as text. Clicks in
 the viewer are saved where Claude's `get_selection` reads them: after clicking, write "use my
 selection" in the chat.
 
-Set `TOPOP_NO_BROWSER=1` to stop the automatic browser open, and `TOPOP_PORT` to change the port.
+Set `TOPOP_NO_BROWSER=1` to stop the automatic browser open, and `TOPOP_PORT` (the **Viewer port**
+setting in the plugin and the extension) to change the first port tried.
 
 ## A 60-second example
 

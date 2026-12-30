@@ -555,3 +555,14 @@ def test_describe_step_mesh_in_the_project_frame(examples_dir):
             assert w.get("radius") == r.get("radius") and w["normal"] == r["normal"]
 
     drive(scenario)
+
+
+def test_server_info_carries_the_version():
+    from topop import __version__
+
+    async def main():
+        async with Client(create_server()) as client:
+            return client.server_info
+
+    info = anyio.run(main)
+    assert info.name == "top-op" and info.version == __version__
