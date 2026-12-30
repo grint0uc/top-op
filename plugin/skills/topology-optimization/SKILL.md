@@ -54,7 +54,7 @@ quote the labels back ("S3 and S7, the two bolt holes").
    `voxel_stats` warns that most of the part is 1-2 element layers thick or a loaded hole is a few
    voxels wide, `set_grid` to the elements_along_longest it suggests (memory permitting).
    `run`, then `show_model` / `result_preview` (trimmed like the export) to show it. Quote the
-   expected time from est_typical_s; a finer or re-zoned re-run warm-starts from the coarse run.
+   expected time from est_typical_s; a finer or re-zoned re-run warm-starts from a converged coarse run.
 6. **Discuss the result by region.** Refer to R# labels: which members carry the load, which look
    thin, where the stress peaks (`result_stress_summary`). Whether it holds: with a material
    (`set_material`, confirm the units) the run's strength block gives a safety factor and a verdict.

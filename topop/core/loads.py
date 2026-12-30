@@ -14,7 +14,7 @@ and the force, on the side the force pushes into).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import trimesh
@@ -261,6 +261,32 @@ class Bore:
         rot[:3, 3] = self.axis.point + 0.5 * (self.lo + self.hi) * d
         cyl.apply_transform(rot)
         return cyl
+
+    def through(self, design: trimesh.Trimesh, bodies: Sequence[trimesh.Trimesh]) -> Bore:
+        """This bore lengthened along its axis through the closed `bodies` (keep-ins) that
+        cover an open end of it (a boss taller than the plate), so a through hole stays one
+        instead of being capped by the zone. A blind end (design material right past it) and a
+        body with a hole of its own on the axis (a ring) are left alone."""
+        d, p0 = self.axis.direction, self.axis.point
+        lo, hi = self.lo, self.hi
+        eps = 1e-3 * max(hi - lo, self.outer)
+        closed = [b for b in bodies if len(b.faces) and b.is_watertight]
+        for sign in (-1.0, 1.0):
+            end = hi if sign > 0 else lo
+            probe = (p0 + (end + sign * eps) * d)[None, :]
+            if design.is_watertight and design.contains(probe)[0]:
+                continue
+            reach = end
+            for body in closed:
+                if body.contains(probe)[0]:
+                    t = (np.asarray(body.vertices) - p0) @ d
+                    reach = max(reach, float(t.max())) if sign > 0 else min(reach, float(t.min()))
+            if reach != end:
+                if sign > 0:
+                    hi = reach + eps
+                else:
+                    lo = reach - eps
+        return replace(self, lo=lo, hi=hi)
 
 
 BORE_MAX_GAP_DEG = 75.0  # wider angular gap around the axis: an arc (fillet, slot end), no bore

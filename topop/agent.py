@@ -44,6 +44,7 @@ from topop.core.struts import StrutResult
 from topop.core.voxelize import mesh_path_problem, transform_matrix
 from topop.server.build import (
     DESIGN,
+    MAX_RMIN,
     MIN_RMIN,
     ProblemInvalid,
     build_problem,
@@ -583,6 +584,12 @@ class Session:
         feature = self._extras(project_id)["min_feature"]
         h = float(self._domain(project_id)[1].grid.h)
         rmin = max(MIN_RMIN, feature / (2.0 * h))
+        if rmin > MAX_RMIN:
+            raise ValueError(
+                f"min_feature {feature:g} is {rmin:.4g} voxels of rmin at h = {h:.4g} (rmin = "
+                f"min_feature / (2 h)), above the {MAX_RMIN:g} a run allows: give a min_feature of "
+                f"at most {2 * h * MAX_RMIN:.4g} (mesh units), or a coarser grid"
+            )
 
         def fn(body: ProjectIn) -> None:
             body.params = self._merge(body.params, ParamsSpec, {"rmin": rmin}, "params")
@@ -867,21 +874,33 @@ class Session:
         return rec.snapshot()
 
     def warm_source(self, project: Project) -> RunRecord | None:
-        """The newest finished, converged run of `project` with the same design mesh, material,
-        optimization params (run-control fields aside), loads and supports, whose grid or
-        keep-in/keep-out zones differ (coarse-to-fine, thicken_region/add_zone). None if there
-        is none: a changed load or support makes the old layout a bad start. If that newest run
-        has this very set-up, its own start is reused (cold, or the run it was warm-started
-        from), so the same set-up and history give the same result."""
-        key = _warm_key(project)
+        """The start of an "auto" warm-started run of `project` (None = cold).
+
+        A finished, converged run of this project whose set-up (design mesh, material,
+        optimization params other than run control, loads, supports, grid and zones) is identical
+        decides it: its own start is reused (cold, or the run it was warm-started from), so the
+        same set-up gives the same result whatever ran in between. Otherwise the newest such run
+        that differs only in grid or keep-in/keep-out zones (coarse-to-fine, thicken_region /
+        add_zone); with a min_feature set, rmin follows the grid, so it may differ too. None if
+        there is none: a changed load or support makes the old layout a bad start."""
+        feature = self.min_feature(project.id)
+        key = _warm_key(project, rmin=feature is None)
         zones = _zones_key(project)
+        compatible: RunRecord | None = None
         for rec in reversed(self.store.list_runs()):
             if rec.info.project_id != project.id or rec.info.status != "done":
                 continue
-            if rec.info.outcome != "converged" or _warm_key(rec.project) != key:
+            if rec.info.outcome != "converged":
+                continue
+            if _warm_key(rec.project, rmin=feature is None) != key:
+                continue
+            if feature is not None and not _rmin_follows(rec, feature):
                 continue
             if rec.project.grid != project.grid or _zones_key(rec.project) != zones:
-                return rec
+                compatible = compatible or rec
+                continue
+            if rec.project.params.rmin != project.params.rmin:
+                continue
             origin = self.warm_origin(rec.info.id)
             if origin is None:
                 return None
@@ -889,7 +908,7 @@ class Session:
                 return self.store.get_run(origin)
             except NotFoundError:
                 return None
-        return None
+        return compatible
 
     def warm_origin(self, run_id: str) -> str | None:
         """Id of the run `run_id` was warm-started from (runs/{id}.warm), None if it ran cold."""
@@ -989,15 +1008,26 @@ class Session:
             raise ValueError(f"run {run_id} has no density result")
         return rec, res
 
-    @staticmethod
-    def _isosurface(rho: np.ndarray, grid: Any, threshold: float, smooth: int) -> trimesh.Trimesh:
-        mesh = density_to_mesh(rho, grid, threshold, int(smooth))  # ValueError if threshold <= 0
+    def _surface(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Any,
+        active: np.ndarray,
+        threshold: float,
+        smooth: int,
+        trim: bool | None,
+    ) -> tuple[trimesh.Trimesh, list[str], bool]:
+        """`Store.result_surface`; ValueError when no material is above `threshold`."""
+        mesh, warnings, tried = self.store.result_surface(
+            rec, rho, grid, active, threshold, int(smooth), trim
+        )  # ValueError if threshold <= 0
         if not len(mesh.faces):
             raise ValueError(
                 f"no material above threshold {threshold} (max density {float(np.max(rho)):.3f}); "
                 "lower the threshold"
             )
-        return mesh
+        return mesh, list(warnings), tried
 
     def export_stl(
         self,
@@ -1032,9 +1062,6 @@ class Session:
         the run's meshes are gone) and `trimmed` (whether the STL was trimmed)."""
         rec, (rho, grid, active, passive) = self._result(run_id)
         report: dict[str, Any] = {}
-        auto: list[str] = []
-        if trim is None:
-            trim, auto = self.store.auto_trim(rec)
         if fill_cavities:
             rho, report["filled_cavities"] = self._fill(rho, grid, active, threshold)
         if drop_debris:
@@ -1042,9 +1069,8 @@ class Session:
             if dropped["count"]:
                 report["debris_dropped"] = dropped
         checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
-        mesh = self._isosurface(rho, grid, threshold, smooth)
-        mesh, warnings = self.store.trim_result(rec, mesh, grid.h) if trim else (mesh, list(auto))
-        report["trimmed"] = bool(trim) and not any(w.startswith("not trimmed") for w in warnings)
+        mesh, warnings, trim = self._surface(rec, rho, grid, active, threshold, smooth, trim)
+        report["trimmed"] = trim and not any(w.startswith("not trimmed") for w in warnings)
         if not trim:
             warnings += self._outside_design(rec, mesh, grid.h)
         mesh, shells = mesh_bodies(mesh, grid.h)
@@ -1206,11 +1232,7 @@ class Session:
         if fill_cavities:
             rho = self._fill(rho, grid, active, threshold)[0]
         design = self.store.design_world(rec)
-        result = self._isosurface(rho, grid, threshold, PREVIEW_SMOOTH)
-        auto: list[str] = []
-        if trim is None:
-            trim, auto = self.store.auto_trim(rec)
-        result, warnings = self.store.trim_result(rec, result, grid.h) if trim else (result, auto)
+        result, warnings, _ = self._surface(rec, rho, grid, active, threshold, PREVIEW_SMOOTH, trim)
         layers = [(design, DESIGN_RGB, 0.15), (result, RESULT_RGB, 1.0)]
         png = render_png([layer for layer in layers if layer[0] is not None], view)
         return png, warnings
@@ -1319,7 +1341,12 @@ class Session:
             out["displacement_note"] = "E is not set (1): displacements are only relative"
         if "yield" in material:
             peak = summary.get("max_excluding_bc", summary["max"])
-            out["safety_factor"], out["verdict"] = mat.verdict(material["yield"], peak)
+            at_bc = None
+            if summary.get("at_bc") and "max_excluding_bc" in summary:
+                at_bc = (summary["max"], summary.get("at_bc_kind", "load or support"))
+            out["safety_factor"], out["verdict"] = mat.verdict(
+                material["yield"], peak, rec.project.params.stress_limit is not None, at_bc
+            )
             if m.get("solid_broken"):
                 out["verdict"] = (
                     "unreliable: the part cut at density 0.5 loses a load path, so these "
@@ -1733,7 +1760,8 @@ class Session:
                 out.append(
                     f"{zone} fills the hole {names} (radius {bore.axis.radius:.3g}, {frac:.0%} of "
                     "its wall buried): the optimizer treats the bore as solid material, the "
-                    "exported part reopens it to the CAD wall; to keep material round the hole "
+                    "exported part reopens it to the CAD wall (on through the zone past an open "
+                    "end); to keep material round the hole "
                     'and the hole open use a ring, add_zone(target="S#", wall=...), or a '
                     "cylinder with inner_radius"
                 )
@@ -1871,19 +1899,29 @@ __all__ = [
 _RUN_CONTROL = {"max_iter", "tol", "solver", "dtype", "density_every"}
 
 
-def _warm_key(p: Project) -> str:
-    """What must match for a run's density to be a good start for another (`warm_source`)."""
+def _warm_key(p: Project, rmin: bool = True) -> str:
+    """What must match for a run's density to be a good start for another (`warm_source`);
+    rmin=False leaves rmin out (it follows the grid when a min_feature is set)."""
     items = {"id", "name"}
+    params = _RUN_CONTROL if rmin else _RUN_CONTROL | {"rmin"}
     return json.dumps(
         {
             "design": p.design_mesh.model_dump() if p.design_mesh is not None else None,
             "material": p.material.model_dump(),
-            "params": p.params.model_dump(exclude=_RUN_CONTROL),
+            "params": p.params.model_dump(exclude=params),
             "loads": [ld.model_dump(exclude=items) for ld in p.loads],
             "supports": [sp.model_dump(exclude=items) for sp in p.supports],
         },
         sort_keys=True,
     )
+
+
+def _rmin_follows(rec: RunRecord, feature: float) -> bool:
+    """Whether run `rec` had the rmin that min_feature `feature` gives on its grid."""
+    if rec.info.stats is None:
+        return False
+    rmin = max(MIN_RMIN, feature / (2.0 * rec.info.stats.h))
+    return abs(rec.project.params.rmin - rmin) <= 1e-9 * rmin
 
 
 def _zones_key(p: Project) -> list[dict]:
@@ -1934,7 +1972,11 @@ def strength_of(ss: dict) -> dict:
     strength = {
         "material": ss["material"]["name"],
         "peak_stress": ss.get("max_excluding_bc", ss["max"]),
-        **{k: ss[k] for k in ("max_displacement", "safety_factor", "verdict") if k in ss},
+        **{
+            k: ss[k]
+            for k in ("max_displacement", "solid_max_displacement", "safety_factor", "verdict")
+            if k in ss
+        },
     }
     if "yield" in ss["material"]:
         strength["yield"] = ss["material"]["yield"]

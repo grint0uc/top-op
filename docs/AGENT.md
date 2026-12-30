@@ -162,8 +162,9 @@ Exit codes: 0 done, 1 failed (also when `result.stl` could not be written, e.g. 
 the other files are still written), 2 invalid case, project or flags (`--threshold` must be in (0, 1], `--smooth`
 >= 0; issues printed), 3 out of memory, 130 interrupted. Overrides for the
 design rules below: `--symmetry y` (or `y=12.5`, repeatable), `--overhang +z` (write `--overhang=-z` for negative
-directions), `--stress-limit 200`, `--optimizer mma`; `--material PLA` or `--yield-strength 50` for the strength
-verdict (not stored in `run.json`). `result.stl` is trimmed to the CAD surface by default (`--no-trim`), loose specks
+directions), `--stress-limit 200`, `--optimizer mma`; `--material PLA` (its E and nu replace the case file's
+and shape the result; its yield gives the strength verdict) or `--yield-strength 50` (`run.json` keeps E and nu,
+not the preset name or the yield). `result.stl` is trimmed to the CAD surface by default (`--no-trim`), loose specks
 are dropped (`--no-drop-debris`) and `--fill-cavities` fills sealed voids, as the MCP export. The per-iteration
 table gains `stress_max` (and `constraint` with a limit); the summary prints what MCP `run` returns: grey and solid
 compliance, the final max stress and, with a limit, whether the constraint ended satisfied (a miss is a warning that

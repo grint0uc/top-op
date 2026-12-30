@@ -206,7 +206,7 @@ A case file is the project JSON with meshes given as file `path`s; see `examples
 re-runs as a case). Exit codes: 0 done, 1 failed, 2 invalid case or arguments, 3 out of memory.
 Overrides: `--max-iter`, `--resolution`, `--threshold`, `--smooth`, `--optimizer oc|mma`,
 `--stress-limit`, `--overhang +z` (write `--overhang=-z` for negative directions),
-`--symmetry AXIS[=POS]` (repeatable), `--material PRESET` / `--yield-strength` (strength verdict),
+`--symmetry AXIS[=POS]` (repeatable), `--material PRESET` (sets E, nu and the yield) / `--yield-strength` (strength verdict),
 `--no-trim` (default: clipped to the CAD surface), `--no-drop-debris`, `--fill-cavities`,
 `--quiet`. `topop struts` reads a run directory and writes `struts.stl`, `struts.png` and `struts.json` (`--mode layout|skeleton`; `topop struts --help`).
 Every command has `--help`. Unless a valid licence key is active, `topop run` and `topop serve`

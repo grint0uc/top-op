@@ -191,6 +191,8 @@ _CLI_HINTS = (
         'add_zone(target="S#", wall=...) over MCP, or a keep-in ring in the case file',
     ),
     ("see checks and result_preview", "see the checks and result.png"),
+    ("trim=true", "--trim"),
+    ("heaviside=true", '"heaviside": true in the case params'),
     ("compliance.grey", "the grey compliance"),
     ("compliance.solid", "the solid compliance"),
     (
@@ -490,6 +492,8 @@ def _strength_line(strength: dict) -> str:
     line += f", peak {strength['peak_stress']:.4e} (load/support cells left out)"
     if "max_displacement" in strength:
         line += f", max displacement {strength['max_displacement']:.4g}"
+        if "solid_max_displacement" in strength:
+            line += f" ({strength['solid_max_displacement']:.4g} for the part cut at 0.5)"
         if "displacement_note" in strength:
             line += " (relative: E not set)"
     return f"{line}\nverdict     {cli_text(strength.get('verdict', 'unknown'))}"
@@ -737,8 +741,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--material",
         choices=MATERIAL_CHOICES,
         default=None,
-        help="material preset (E, nu, yield in N, mm, MPa: the mesh must be in mm, forces in N) "
-        "for the strength verdict; not stored in run.json",
+        help="material preset (E, nu, yield in N, mm, MPa: the mesh must be in mm, forces in N): "
+        "its E and nu replace the case file's for this run (and so shape the result; run.json "
+        "keeps them), its yield gives the strength verdict (run.json keeps neither the name nor "
+        "the yield)",
     )
     p_run.add_argument(
         "--yield-strength",

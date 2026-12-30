@@ -193,9 +193,11 @@ def test_label_workflow_end_to_end(examples_dir, data_dir, opened):
         return pid, rid
 
     pid, _ = drive(scenario)
-    # the browser viewer sees the same selection through REST
+    # the browser viewer sees the same selection through REST; the re-run since moved the viewer
+    # on, so R1 of the first run is stale, as the viewer shows it
     with TestClient(app) as api:
-        assert api.get(f"/api/projects/{pid}/selection").json()["labels"] == ["R1", "S5"]
+        sel = api.get(f"/api/projects/{pid}/selection").json()
+        assert sel["labels"] == ["S5"] and sel["stale"] == ["R1"]
         api.put(f"/api/projects/{pid}/selection", json={"labels": ["S2"]})
 
     async def after(client: Client):

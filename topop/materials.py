@@ -59,19 +59,32 @@ def _sig3(x: float, below: float | None = None, above: float | None = None) -> s
     return f"{v:.3g}"
 
 
-def verdict(yield_strength: float, stress: float) -> tuple[float | None, str]:
-    """(safety factor, one-line verdict) for the peak stress `stress` against `yield_strength`."""
+def verdict(
+    yield_strength: float,
+    stress: float,
+    has_limit: bool = False,
+    at_bc: tuple[float, str] | None = None,
+) -> tuple[float | None, str]:
+    """(safety factor, one-line verdict) for the peak stress `stress` against `yield_strength`.
+    `has_limit`: the run already has a stress_limit (so the advice is not to add one); `at_bc`:
+    (peak stress, "load" | "support" | ...) of the cells touching a load or support, left out of
+    `stress`, quoted next to the factor."""
     if stress <= 0:
         return None, "no stress in the part: check the loads"
     sf = yield_strength / stress
+    note = ""
+    if at_bc is not None and at_bc[0] > stress:
+        note = f" ({_sig3(yield_strength / at_bc[0])} at the {at_bc[1]} cells, left out)"
     if sf >= SAFE_FACTOR:
-        return sf, f"holds: safety factor {_sig3(sf)} against yield"
+        return sf, f"holds: safety factor {_sig3(sf)} against yield{note}"
+    limit = "a lower stress_limit" if has_limit else "a stress_limit"
     if sf >= 1.0:
         return sf, (
-            f"marginal: safety factor {_sig3(sf, below=SAFE_FACTOR)} (< {SAFE_FACTOR:g}); add material (volfrac), "
-            "a stress_limit or a stronger material"
+            f"marginal: safety factor {_sig3(sf, below=SAFE_FACTOR)} (< {SAFE_FACTOR:g}){note}; "
+            f"add material (volfrac), {limit} or a stronger material"
         )
+    limit = "lower the stress_limit" if has_limit else "set a stress_limit"
     return sf, (
-        f"does NOT hold: peak stress is {_sig3(1 / sf, above=1.0)} x yield; raise volfrac, set a stress_limit "
-        "below yield or pick a stronger material"
+        f"does NOT hold: peak stress is {_sig3(1 / sf, above=1.0)} x yield{note}; raise volfrac, "
+        f"{limit} below yield or pick a stronger material"
     )

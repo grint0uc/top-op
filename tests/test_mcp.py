@@ -280,9 +280,20 @@ def test_errors_are_readable(examples_dir):
         assert "force" in msg and "invalid input" in msg
         msg = await agent.fails("run", project_id=pid)
         assert "project is not runnable" in msg and "no loads defined" in msg
+        assert "Fix with add_load/add_support" in msg and "set_params" not in msg
         assert "not found" in await agent.fails("result_preview", run_id="missing")
 
     drive(scenario)
+
+
+def test_not_runnable_hint_fits_the_issue():
+    from topop.mcp_server import _fix
+
+    rmin = _fix(["rmin 60 is too large: it is in voxels"])
+    assert "set_params(rmin=" in rmin and "add_load" not in rmin
+    assert "set_grid" in _fix(["grid needs 9 GB, above the 4 GB memory cap"])
+    both = _fix(["rmin 60 is too large", "no loads defined"])
+    assert "set_params" in both and "add_load" in both
 
 
 def test_set_params_v02_fields_set_and_clear(examples_dir):

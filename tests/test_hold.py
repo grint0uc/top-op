@@ -116,6 +116,15 @@ def test_presets_and_verdicts():
     assert materials.verdict(2.0, 1.0)[1] == "holds: safety factor 2 against yield"
     assert "peak stress is 1.01 x yield" in materials.verdict(0.999, 1.0)[1]
     assert "peak stress is 1.04 x yield" in materials.verdict(0.96, 1.0)[1]
+    # a run that already has a stress limit is not told to add one
+    assert "a stress_limit" in materials.verdict(50.0, 40.0)[1]
+    assert "a lower stress_limit" in materials.verdict(50.0, 40.0, has_limit=True)[1]
+    assert "lower the stress_limit" in materials.verdict(50.0, 100.0, has_limit=True)[1]
+    # a peak at a support is quoted next to the factor of the free design
+    sf, text = materials.verdict(50.0, 1.892, at_bc=(2.42, "support"))
+    assert sf == pytest.approx(26.43, abs=0.01)
+    assert text == "holds: safety factor 26.4 against yield (20.7 at the support cells, left out)"
+    assert "at the" not in materials.verdict(50.0, 1.892, at_bc=(1.0, "support"))[1]
 
 
 def test_default_E_passed_explicitly_stays_not_set(examples_dir):
@@ -193,6 +202,17 @@ def test_session_material_presets_yield_and_min_feature(examples_dir):
     assert s.set_grid(pid, elements_along_longest=30).params.rmin == 2.5
     with pytest.raises(ValueError, match="not both"):
         s.set_params(pid, rmin=2.0, min_feature=4.0)
+    # a min_feature that needs rmin > 50 is refused where it is given, in mesh-unit terms, and
+    # so is a finer grid that would push it there; both leave the project as it was
+    before = s.get_project(pid)
+    with pytest.raises(ValueError, match=r"min_feature 5000 is 1250 voxels .* at most 200"):
+        s.set_params(pid, min_feature=5000.0)
+    assert s.get_project(pid).params == before.params and s.min_feature(pid) is None
+    s.set_params(pid, min_feature=150.0)  # h = 2: rmin 37.5
+    with pytest.raises(ValueError, match="min_feature 150 is 75 voxels"):
+        s.set_grid(pid, elements_along_longest=60)
+    assert s.get_project(pid).grid.elements_along_longest == 30
+    assert s.get_project(pid).params.rmin == pytest.approx(37.5)
 
 
 def test_case_file_rmin_one_still_runs_but_warns(examples_dir):
@@ -256,7 +276,7 @@ def test_mcp_run_reports_strength_solid_compliance_and_displacement(examples_dir
         assert st["material"] == "PLA" and st["yield"] == 50.0
         assert st["safety_factor"] == pytest.approx(50.0 / st["peak_stress"], rel=1e-4)
         assert st["verdict"].split(":")[0] in ("holds", "marginal", "does NOT hold")
-        assert st["max_displacement"] > 0
+        assert st["max_displacement"] > 0 and st["solid_max_displacement"] > 0
         assert 0 < out["compliance"]["solid"] < out["compliance"]["last"]
         assert out["compliance"]["grey"] > out["compliance"]["solid"]
         assert out["grey_fraction"] > 0.15
@@ -266,6 +286,8 @@ def test_mcp_run_reports_strength_solid_compliance_and_displacement(examples_dir
         assert ss["material"]["name"] == "PLA" and ss["verdict"] == st["verdict"]
         assert ss["safety_factor"] == pytest.approx(50.0 / ss["max_excluding_bc"], rel=1e-4)
         assert ss["solid_max_displacement"] > 0
+        if ss["at_bc"] and ss["max"] > ss["max_excluding_bc"]:
+            assert f"at the {ss['at_bc_kind']} cells, left out" in ss["verdict"]
 
         # stress does not depend on E: the same run with steel's E has the same peak, less sag
         await agent("set_material", project_id=pid, material="steel", nu=0.36)

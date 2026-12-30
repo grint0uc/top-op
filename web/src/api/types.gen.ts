@@ -235,7 +235,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Export the result as STL, trimmed to the design surface (as the MCP export) */
+        /** Export the result as STL (trimmed to the design surface by default, as the MCP export) */
         get: operations["result_stl_api_runs__id__result_stl_get"];
         put?: never;
         post?: never;

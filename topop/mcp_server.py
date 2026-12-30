@@ -10,7 +10,7 @@ import inspect
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -82,7 +82,7 @@ WORKFLOW
    returns an "error", the load cannot be applied: remove it and add it differently.
    Raw selections (normal / plane / box ...) remain for things no surface covers.
 4. voxel_stats (size, est_typical_s, warnings) -> run (coarse first: 30-40 elements, or max_iter 4
-   as a smoke test; a finer re-run warm-starts from it) -> read the run's message, checks, warnings
+   as a smoke test; a finer re-run warm-starts from a converged coarse run) -> read the run's message, checks, warnings
    (separate bodies, floating keep-ins, loads on void, sealed cavities) and `strength` ->
    show_model(run_id=...) to show the result and its R# regions.
 5. Discuss the result by R#: lengths, thicknesses, which members join (list_entities kind="regions",
@@ -217,16 +217,24 @@ def _render(result: Any) -> Any:
     return pretty_json(_round(result), width=220) if isinstance(result, dict) else result
 
 
+def _fix(issues: Sequence[str]) -> str:
+    """The fix hint of a ProjectInvalid, by the kind of its issues."""
+    hints = []
+    if any(i.startswith("rmin") for i in issues):
+        hints.append("set_params(rmin=... in voxels, or min_feature=... in mesh units)")
+    if any("memory cap" in i for i in issues):
+        hints.append("set_grid(elements_along_longest=...) lower")
+    if any(not i.startswith("rmin") and "memory cap" not in i for i in issues):
+        hints.append("add_load/add_support/remove_*; voxel_stats shows what each resolves to")
+    return ". Fix with " + "; ".join(hints) + "." if hints else ""
+
+
 def _guard(fn: Callable) -> Callable:
     """Expected failures become ToolError (the model sees the message); crashes stay crashes."""
 
     def explain(exc: BaseException) -> ToolError:
         if isinstance(exc, ProjectInvalid):
-            return ToolError(
-                "project is not runnable: "
-                + "; ".join(exc.issues)
-                + ". Fix with add_load/add_support/remove_*; voxel_stats shows what each resolves to."
-            )
+            return ToolError("project is not runnable: " + "; ".join(exc.issues) + _fix(exc.issues))
         if isinstance(exc, ValidationError):
             return ToolError(f"invalid input: {explain_validation_error(exc)}")
         if isinstance(exc, MemoryError):
@@ -1034,10 +1042,11 @@ def create_server(session: Session | None = None) -> MCPServer:
         per iteration with elapsed time, s/it and the time left to a typical stop, which a
         warm-started run usually beats). max_iter overrides params.max_iter for this run only
         (e.g. 4 for a quick smoke test). warm_start: "auto" (default) starts from the density of
-        this project's newest converged run when only the grid or keep-in/keep-out zones changed
-        since (coarse-to-fine, thicken_region/add_zone: fewer iterations), else from uniform
-        density; re-running an unchanged set-up repeats that run's start, so it gives the same
-        result; "off" always starts uniform; a run_id starts from that run's density. A warm run
+        this project's newest converged run when only the grid (and the rmin a min_feature
+        derives from it) or keep-in/keep-out zones changed since (coarse-to-fine,
+        thicken_region/add_zone: fewer iterations), else from uniform density; a set-up that
+        already converged once repeats that run's start, even after other runs, so it gives the
+        same result; "off" always starts uniform; a run_id starts from that run's density. A warm run
         names its source in warm_started_from and in the message ("warm-started from run <id>").
         Returns status (done | cancelled | error), outcome (converged | max_iter) and
         message (how it stopped: max change below tol, or the objective plateau with the number of
@@ -1052,9 +1061,10 @@ def create_server(session: Session | None = None) -> MCPServer:
         Mises of the last evaluated design; force/length^2, MPa for N and mm, independent of E) and
         constraint (the stress constraint value when a stress_limit is set: <= 0 satisfied, null
         otherwise; above 0.01 a warning says where the peak is and what to change), `strength`
-        (material, peak_stress = max without boundary-condition cells, max_displacement in mesh
-        units, and with a yield from set_material: safety_factor = yield / peak_stress and a
-        one-line verdict), grid.min_member (about 2*rmin*h), wall seconds, and the history every 10th iteration
+        (material, peak_stress = max without boundary-condition cells, max_displacement (grey
+        design) / solid_max_displacement (the part cut at 0.5) in mesh units, and with a yield
+        from set_material: safety_factor = yield / peak_stress and a one-line verdict that also
+        gives the factor at the load/support cells when the peak sits there), grid.min_member (about 2*rmin*h), wall seconds, and the history every 10th iteration
         plus the last (with stress_max and constraint per iteration). With symmetry/overhang/
         stress_limit set the run is slower and may need 100+ iterations to settle. With several
         load cases, case_compliance / case_stress_max give the last iteration per case, in the
@@ -1192,7 +1202,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         """Write everything into a directory: result.stl, result.png (iso), result.vti (ParaView
         density + passive mask + von Mises "stress" cell data), density.npz (numpy arrays, with a
         "stress" key) and run.json (project + run record; `topop run run.json` re-runs it
-        headlessly, from uniform density: a warm-started run comes out slightly different).
+        headlessly, from uniform density: a warm-started run can come out noticeably different,
+        another local optimum; measured up to 17 % in compliance).
         trim (default on for a watertight design) clips result.stl (and the png) to the design
         surface, see export_stl; fill_cavities=true makes sealed internal voids solid in
         result.stl and the png (as export_stl does; result.vti / density.npz keep the optimizer's
@@ -1287,8 +1298,8 @@ def create_server(session: Session | None = None) -> MCPServer:
         (export_files does the same next to run.json), so the folder works on another machine.
         path: ABSOLUTE (this server's working directory is not yours), ending in .json; an
         existing file is only replaced with overwrite=true (and only a regular .json file).
-        `topop run` starts from uniform density, so it does not repeat a warm-started run
-        exactly."""
+        `topop run` starts from uniform density, so it does not repeat a warm-started run (it
+        can land on another local optimum)."""
         out = _output_path(path, ".json", overwrite)
         return {"path": session.save_case(project_id, out)}
 
@@ -1342,7 +1353,11 @@ def create_server(session: Session | None = None) -> MCPServer:
             "nothing selected yet: ask the user to click entities in the viewer or name them"
         )  # fmt: skip
         if sel["stale"]:
-            lines.append(f"selection labels that no longer exist: {', '.join(sel['stale'])}")
+            line = f"selection labels that no longer exist: {', '.join(sel['stale'])}"
+            other_run = sel.get("run_id") and sel["run_id"] != model.run_id
+            if other_run and any(label[0] == "R" for label in sel["stale"]):
+                line += f" (R# picked on run {sel['run_id']}, not the run listed here)"
+            lines.append(line)
         _log(f"viewer {browser}")
         if browser["opened"]:
             lines.append(f"viewer opened in the user's browser: {browser['url']}")

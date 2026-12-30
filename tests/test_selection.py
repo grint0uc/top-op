@@ -332,6 +332,23 @@ def test_facets_coarse_cylinder(sections):
     assert np.allclose(cyl["centroid"], 0, atol=1e-6)
 
 
+@pytest.mark.parametrize("sections", [12, 24, 36])
+def test_facets_hole_at_the_smooth_limit_is_one_cylinder(sections):
+    """A 24-gon steps exactly 3 * angle_deg (15 deg): rounding puts its steps on both sides of
+    the smooth limit, and it is still one cylinder (and a bore) as 12 and 36 are."""
+    from topop.core.loads import find_bores
+
+    plate = trimesh.creation.box(extents=(60, 40, 10))
+    hole = trimesh.creation.cylinder(radius=4, height=20, sections=sections)
+    mesh = trimesh.boolean.difference([plate, hole], engine="manifold")
+    facets, f2f = compute_facets(mesh, 5)
+    assert _kinds(facets) == {"cylinder": 1, "plane": 6}
+    (cyl,) = [f for f in facets if f["kind"] == "cylinder"]
+    assert cyl["radius"] == pytest.approx(4, rel=0.02)
+    (bore,) = find_bores(mesh, [np.flatnonzero(f2f == cyl["id"])])
+    assert bore.hi - bore.lo == pytest.approx(10, abs=1e-6)
+
+
 @pytest.mark.parametrize("sections", [6, 8, 9])
 def test_facets_polygonal_prism_stays_planar(sections):
     """40 deg steps (9 sections) and coarser are a polygonal prism, one plane per side: the

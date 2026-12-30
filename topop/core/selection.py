@@ -106,6 +106,7 @@ _BIG_FLAT = 0.1  # in a region that is no cylinder, flat groups with >= 10 % of 
 # is still a cylinder, an octagon (45) and anything coarser stay planes.
 _REGULAR_MAX_STEP = 37.0
 _REGULAR_TOL = 0.2
+_REGULAR_OVERLAP = 0.01  # relative: the regular window starts 1 % below the smooth limit
 _MERGE_AXIS_DEG = 10.0  # adjacent cylinders merge: axes within max(3 * angle_deg, 10 deg), and
 _MERGE_TOL = 0.05  # radii within 5 %, axis lines (sphere centres) within 5 % of the radius
 _SPH_RESIDUAL = 0.02  # max rms radial residual of the sphere fit, relative to the radius
@@ -348,14 +349,16 @@ def _regular_pairs(
     lo: float,
 ) -> np.ndarray:
     """Mask over the group pairs `gp`: steps of a coarsely tessellated curve. A pair A-B of flat
-    groups at lo < phi <= _REGULAR_MAX_STEP qualifies when the chain continues on B's (or A's)
+    groups at lo (less _REGULAR_OVERLAP) < phi <= _REGULAR_MAX_STEP qualifies when the chain continues on B's (or A's)
     other side, B-C, with the same step, hinge length (shared edge length) and bend sign, and
     A, B, C have the same area (equal hinges and areas: equal strip widths). A feature edge
     between two flats has no such continuation, nor has a chamfer between flats of other widths.
     `phi`, `hinge`, `bend` (+1 convex, -1 concave, 0 mixed) are per pair."""
     ok = np.zeros(len(gp), dtype=bool)
+    # the window overlaps the smooth one a little: steps of exactly 3 * angle_deg (a 24-gon at
+    # 5 deg) round to either side, and a chain needs its neighbouring step as a candidate too
     idx = np.flatnonzero(
-        (phi > lo)
+        (phi > lo * (1 - _REGULAR_OVERLAP))
         & (phi <= np.radians(_REGULAR_MAX_STEP))
         & (bend != 0)
         & g_flat[gp[:, 0]]

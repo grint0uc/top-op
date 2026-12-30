@@ -41,8 +41,9 @@ gone as well.
 - `set_params(min_feature=...)`: a minimum member size in mesh units; rmin follows it when the
   resolution changes.
 - Warm start: MCP `run` (`warm_start`, default "auto") starts a finer or re-zoned re-run from the
-  previous run's density (fewer iterations), and says so (`warm_started_from`). An unchanged set-up
-  repeats its start, so it gives the same part. REST and `topop run` runs start cold.
+  previous run's density (fewer iterations; with `min_feature` across resolutions too), and says
+  so (`warm_started_from`). A set-up that already converged repeats that run's start, so it gives
+  the same part. REST and `topop run` runs start cold.
 - Progress notifications show the elapsed time, s/it and the time left.
 - Warnings when a keep-in buries a load or support face or fills a hole, when most of the part is
   only 1-2 voxels thick, when a loaded hole is a few voxels wide, and when a stress limit is
@@ -67,7 +68,8 @@ gone as well.
   `TOPOP_MEMORY_CAP_GB` overrides it.
 - STEP import needs `cadquery-ocp` 7.8 or 7.9 (version 8 is not supported yet and is refused with a
   clear message). The STEP extra is about 1 GB installed.
-- `cryptography` and `charset-normalizer` are new runtime dependencies.
+- `cryptography` and `charset-normalizer` are new runtime dependencies (cryptography < 49 on
+  Intel macOS, the last version with wheels there).
 - Exports (MCP `export_stl` / `export_files`, `result_preview`, `topop run`, REST `result.stl` /
   `preview.png`) are trimmed to the CAD surface by default when the design mesh is watertight.
   The trim keeps keep-in bosses outside the design, clears keep-outs and never fills a hole of the
@@ -88,6 +90,14 @@ gone as well.
   one warning. REST validation errors with out-of-range numbers are a 422, not a 500.
 - A float32 iterative run no longer reports a meaningless solid compliance; a missing mesh path
   says whether it is a folder or a relative path and gives the absolute path.
+- Trimmed exports keep holes and faces at the CAD wall at any resolution (the voxel surface used
+  to stop up to half a voxel short of it), and a keep-in boss taller than the plate no longer caps
+  a through hole.
+- A 24-segment hole (steps of exactly 15 degrees) is a cylinder surface, so rings, hole warnings
+  and the trim's bore protection work on it.
+- `get_selection` / `show_model` drop R# picks of an older run once the viewer has moved to a
+  newer one, as the viewer does; `set_params(min_feature=...)` and `set_grid` refuse a
+  min_feature that would need rmin above 50 voxels.
 
 ### Removed
 - The CAD-style workbench GUI of 0.3.0 (ribbon, feature tree, property pages, face painting,

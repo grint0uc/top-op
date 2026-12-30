@@ -49,6 +49,8 @@ dependencies = [
     "lxml",  # trimesh needs it to read 3MF uploads
     "charset-normalizer",  # trimesh needs it for ASCII STLs with non-UTF-8 bytes
     "cryptography",  # verifies signed licence keys
+    # cryptography 49+ has no Intel macOS wheels: keep a pinned install there from building Rust
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 
 [project.optional-dependencies]

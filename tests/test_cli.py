@@ -535,6 +535,8 @@ def test_cli_rewrites_mcp_hints():
     )
     ring = cli_text('a ring, add_zone(target="S#", wall=...): a solid one fills the bore')
     assert "over MCP, or a keep-in ring in the case file" in ring
+    assert "narrows holes: --trim clips it" in cli_text("narrows holes: trim=true clips it")
+    assert '"heaviside": true in the case params gives' in cli_text("heaviside=true gives")
 
 
 @pytest.mark.parametrize(

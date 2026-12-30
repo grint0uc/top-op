@@ -804,20 +804,38 @@ def resolve_selection(sel: dict, model: EntityModel) -> tuple[list[dict], list[s
     return rows, stale, renamed
 
 
+def _viewer_moved_on(store: Store, project_id: str, sel: dict) -> bool:
+    """Whether a run of the project started after the selection was made (on run `run_id`):
+    the viewer then shows that run, so the selection's R# picks are not on screen any more."""
+    made = sel.get("updated_at") or ""
+    return any(
+        rec.info.project_id == project_id
+        and rec.info.id != sel["run_id"]
+        and rec.info.created_at > made
+        for rec in store.list_runs()
+    )
+
+
 def selection_details(store: Store, project_id: str, model: EntityModel | None = None) -> dict:
     """The stored selection resolved against the current entities: `labels` are the current
     labels of the picked entities (with their rows under `entities`); picks whose entity is gone
     (a load was removed, the design mesh replaced, R# of another run) are listed under `stale`
-    and left out of `labels`; picks whose label shifted are listed under `renamed` {old: new}."""
+    and left out of `labels`; picks whose label shifted are listed under `renamed` {old: new}.
+
+    R# picks are of `run_id`. `model` given (what show_model lists): resolved against it, so R#
+    of another run are stale. Without it, against `run_id` unless a newer run started since the
+    pick (the viewer moved on to it, as `viewer_state` resolves): then against the latest
+    finished run, where they are stale."""
     raw = read_selection(store, project_id)
     sel = {k: v for k, v in raw.items() if k != "keys"}
     if not raw["labels"]:
         return {**sel, "entities": [], "stale": [], "renamed": {}}
-    if model is None or (model.run_id != raw["run_id"] and raw["run_id"] is not None):
+    if model is None:
         need_regions = any(label[0] == "R" for label in raw["labels"])
-        model = build_entities(
-            store, project_id, raw["run_id"] if need_regions else None, regions=need_regions
-        )
+        run_id = raw["run_id"] if need_regions else None
+        if run_id is not None and _viewer_moved_on(store, project_id, raw):
+            run_id = None
+        model = build_entities(store, project_id, run_id, regions=need_regions)
     rows, stale, renamed = resolve_selection(raw, model)
     return {
         **sel,

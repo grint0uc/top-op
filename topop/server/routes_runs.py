@@ -6,13 +6,11 @@ import struct
 from typing import Annotated
 
 import numpy as np
-import trimesh
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from topop import licensing
 from topop.core.export import (
-    density_to_mesh,
     render_png,
     to_npz_bytes,
     to_stl_bytes,
@@ -74,15 +72,6 @@ async def _result(
     if res is None:
         raise HTTPException(409, f"run {run_id} has no density result")
     return rec, res
-
-
-def _trimmed(
-    store: Store, rec: RunRecord, mesh: trimesh.Trimesh, h: float, trim: bool | None
-) -> tuple[trimesh.Trimesh, list[str]]:
-    auto: list[str] = []
-    if trim is None:
-        trim, auto = store.auto_trim(rec)
-    return store.trim_result(rec, mesh, h) if trim else (mesh, auto)
 
 
 def _attachment(data: bytes, media_type: str, filename: str) -> Response:
@@ -212,7 +201,7 @@ async def cancel_run(id: str, runs: RunsDep) -> RunInfo:
     "/runs/{id}/result.stl",
     response_class=Response,
     responses=_binary("model/stl", "Isosurface of the density field", TRIM_HEADER_DOC),
-    summary="Export the result as STL, trimmed to the design surface (as the MCP export)",
+    summary="Export the result as STL (trimmed to the design surface by default, as the MCP export)",
 )
 async def result_stl(
     id: str,
@@ -221,11 +210,10 @@ async def result_stl(
     smooth: int = Query(3, ge=0, le=50),
     trim: bool | None = Query(None, description=TRIM_DOC),
 ) -> Response:
-    rec, (rho, grid, _, _) = await _result(store, id)
+    rec, (rho, grid, active, _) = await _result(store, id)
 
     def work() -> tuple[bytes, list[str]]:
-        mesh = density_to_mesh(rho, grid, threshold, smooth)
-        mesh, warnings = _trimmed(store, rec, mesh, grid.h, trim)
+        mesh, warnings, _ = store.result_surface(rec, rho, grid, active, threshold, smooth, trim)
         return to_stl_bytes(mesh, licensing.stl_header()), warnings
 
     try:
@@ -324,12 +312,13 @@ async def run_preview(
     view: str = Query("iso"),
     trim: bool | None = Query(None, description=TRIM_DOC),
 ) -> Response:
-    rec, (rho, grid, _, _) = await _result(store, id)
+    rec, (rho, grid, active, _) = await _result(store, id)
 
     def work() -> tuple[bytes, list[str]]:
         design = store.design_world(rec)
-        result = density_to_mesh(rho, grid, threshold, PREVIEW_SMOOTH)
-        result, warnings = _trimmed(store, rec, result, grid.h, trim)
+        result, warnings, _ = store.result_surface(
+            rec, rho, grid, active, threshold, PREVIEW_SMOOTH, trim
+        )
         layers = [(design, DESIGN_RGB, 0.15), (result, RESULT_RGB, 1.0)]
         return render_png([layer for layer in layers if layer[0] is not None], view), warnings
 

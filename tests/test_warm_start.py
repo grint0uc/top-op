@@ -142,6 +142,12 @@ def test_identical_rerun_repeats_the_start_of_the_run_it_matches(tmp_path, data_
     assert len(again.history) == len(warm.history)
     # persisted next to the run: a new process knows it too
     assert Session().warm_origin(again.id) == coarse.id
+    # back to the coarse grid: `coarse` has this very set-up and ran cold, so this runs cold
+    # too (not warm from the newer fine runs) and repeats `coarse`
+    s.set_grid(pid, elements_along_longest=12)
+    assert s.warm_source(s.get_project(pid)) is None
+    s.set_grid(pid, elements_along_longest=16)
+    assert s.warm_source(s.get_project(pid)).info.id == coarse.id
     # auto: a source whose result is gone falls back to a cold start instead of failing
     (data_dir / "runs" / f"{coarse.id}.npz").unlink()
     s.store._results.clear()
@@ -166,3 +172,23 @@ def test_a_new_zone_warm_starts_but_renaming_or_hiding_it_does_not(tmp_path):
     renamed = [m.model_copy(update={"id": "other", "name": "x", "visible": False})
                for m in p.ref_models]  # fmt: skip
     assert s.warm_source(p.model_copy(update={"ref_models": renamed})) is None
+
+
+def test_min_feature_warm_starts_across_a_resolution_change(tmp_path):
+    s = Session()
+    pid = _project(tmp_path, s, 12)
+    s.set_params(pid, min_feature=9.0)  # rmin follows the grid: 9 / (2 h)
+    coarse = s.run(pid)
+    assert coarse.outcome == "converged", coarse.message
+    coarse_rmin = s.store.get_run(coarse.id).project.params.rmin
+    s.set_grid(pid, elements_along_longest=16)
+    assert s.get_project(pid).params.rmin > coarse_rmin
+    assert s.warm_source(s.get_project(pid)).info.id == coarse.id
+    # another min_feature is another design: no warm start
+    s.set_params(pid, min_feature=12.0)
+    assert s.warm_source(s.get_project(pid)) is None
+    # an explicit rmin drops min_feature, so rmin has to match again
+    s.set_params(pid, rmin=coarse_rmin)
+    assert s.warm_source(s.get_project(pid)).info.id == coarse.id
+    s.set_params(pid, rmin=coarse_rmin + 0.5)
+    assert s.warm_source(s.get_project(pid)) is None

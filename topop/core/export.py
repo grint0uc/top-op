@@ -49,6 +49,22 @@ def density_to_mesh(
     return mesh
 
 
+def pad_outside(rho: np.ndarray, active: np.ndarray) -> np.ndarray:
+    """`rho` with every inactive cell next to the design set to its densest face-neighbour in
+    the design. The iso-surface of the active cells alone stops up to h/2 short of the CAD wall
+    where a wall cuts a cell whose center is outside the design (a bore wider than drawn); padded,
+    it reaches past the wall wherever material touches it, and a trim to the design clips it back
+    to the exact wall. Only for a surface that is then trimmed: untrimmed it is a voxel too fat."""
+    from scipy import ndimage
+
+    rho = np.asarray(rho, dtype=np.float32)
+    active = np.asarray(active, dtype=bool)
+    # face neighbours only: a cell reached across an edge or corner adds detached slivers
+    cross = ndimage.generate_binary_structure(3, 1)
+    grown = ndimage.grey_dilation(np.where(active, rho, 0.0), footprint=cross, mode="constant")
+    return np.where(active, rho, grown).astype(np.float32)
+
+
 def to_stl_bytes(mesh: trimesh.Trimesh, header: str | None = None) -> bytes:
     """Binary STL; `header` (printable ASCII, cut to 80 bytes, space-padded) replaces the
     all-zero 80-byte header. A header must not start with "solid" (readers take that for ASCII)."""

@@ -410,6 +410,34 @@ def test_a_selection_follows_its_entity_when_labels_shift(tmp_path, examples_dir
     assert ent.viewer_state(session.store, pid)["selection"]["labels"] == ["S6"]
 
 
+def test_region_picks_of_an_older_run_go_stale_once_a_new_run_starts(tmp_path, examples_dir):
+    session = Session(tmp_path)
+    pid = _project(session, examples_dir / "cantilever.stl")
+    _setup_cantilever(session, pid)
+    first = session.run(pid).id
+    ent.write_selection(session.store, pid, "R1,S5", first, source="viewer")
+    assert session.selection(pid)["labels"] == ["R1", "S5"]
+    assert ent.viewer_state(session.store, pid)["selection"]["labels"] == ["R1", "S5"]
+    session.set_params(pid, volfrac=0.25)
+    second = session.run(pid).id
+    # the viewer follows the new run: R1 of the first run is not on screen, so it is stale for
+    # the agent too (an R1 now names the second run's region)
+    state = ent.viewer_state(session.store, pid)
+    assert state["run_id"] == second and state["selection"]["stale"] == ["R1"]
+    out = session.selection(pid)
+    assert out["labels"] == ["S5"] and out["stale"] == ["R1"] and out["run_id"] == first
+    shown = ent.selection_details(session.store, pid, session.entities(pid))
+    assert shown["labels"] == ["S5"] and shown["stale"] == ["R1"]
+    # picked on the first run after the second one finished (show_model(run_id=first)): the
+    # viewer shows the first run, so R1 is that run's region
+    ent.write_selection(session.store, pid, "R1", first, source="ai")
+    out = session.selection(pid)
+    assert out["labels"] == ["R1"] and out["stale"] == [] and out["run_id"] == first
+    shown = ent.selection_details(session.store, pid, session.entities(pid, first))
+    assert shown["labels"] == ["R1"]
+    assert ent.selection_details(session.store, pid, session.entities(pid))["stale"] == ["R1"]
+
+
 def test_a_selection_without_keys_still_resolves_by_label(tmp_path, examples_dir):
     session = Session(tmp_path)
     pid = _project(session, examples_dir / "cantilever.stl")

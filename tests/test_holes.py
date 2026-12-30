@@ -172,6 +172,27 @@ def test_default_export_is_trimmed_so_bolt_holes_keep_their_size(tmp_path, examp
     assert raw.contains(_ring_points(20, 8, 2.6)).any()  # the voxel skin narrows the bore
 
 
+def test_trimmed_bores_keep_their_size_off_the_grid_and_go_through_a_taller_boss(
+    tmp_path, examples_dir
+):
+    # at eal 36 the voxel faces miss the Ø6 bore wall: the trim alone left it up to Ø7.3
+    s = Session(tmp_path)
+    pid, rid = _bracket_run(s, examples_dir, 36)
+    part = _stl(s.export_stl_report(rid)[0])
+    for z in (3.0, 5.0, 7.0):
+        assert not part.contains(_ring_points(20, 8, 2.9, z)).any()
+        assert part.contains(_ring_points(20, 8, 3.1, z)).all()
+    assert part.volume == pytest.approx(s.store.design_world(s.store.get_run(rid)).volume, 1e-3)
+    # a keep-in boss over S11 that stands 5 above the plate (z 0..10): the hole goes through it
+    zone = s.add_zone(pid, "cylinder", [20, 8, 7.5], [7, 15], "keep_in", axis="z", name="boss")
+    assert any("S11" in w for w in zone["warnings"])
+    part = _stl(s.export_stl_report(_solid_run(s, pid))[0])
+    for z in (5.0, 12.5):
+        assert not part.contains(_ring_points(20, 8, 2.9, z)).any()
+        assert part.contains(_ring_points(20, 8, 5.0, z)).all()
+    assert part.bounds[1][2] == pytest.approx(60, abs=1e-6)
+
+
 def test_trim_keeps_keep_ins_outside_the_design_and_clears_keep_outs(tmp_path, examples_dir):
     s = Session(tmp_path)
     pid = _project(s, examples_dir / "bracket.stl", 40)
@@ -415,3 +436,24 @@ def test_thin_plate_warning_is_not_hidden_by_a_boss(tmp_path):
     pid = _project(s, tmp_path / "boss.stl", 40)
     assert any(w.startswith("most of the part is at most 2 element layers thick") for w in
                s.voxel_stats(pid).warnings)  # fmt: skip
+
+
+def test_default_export_without_the_design_mesh_says_it_is_gone(tmp_path, examples_dir):
+    from topop.server.store import NotFoundError
+
+    s = Session(tmp_path)
+    _, rid = _bracket_run(s, examples_dir, 16)
+    rec = s.store.get_run(rid)
+    rec.built = None  # as after a restart, with the design mesh file deleted
+    gone, real = rec.project.design_mesh.mesh_id, s.store.get_mesh
+
+    def get_mesh(mesh_id):
+        if mesh_id == gone:
+            raise NotFoundError(mesh_id)
+        return real(mesh_id)
+
+    s.store.get_mesh = get_mesh
+    _, warnings, report = s.export_stl_report(rid)
+    assert not report["trimmed"]
+    assert any("(the design mesh is not available)" in w for w in warnings), warnings
+    assert not any("not watertight" in w for w in warnings)

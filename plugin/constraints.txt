@@ -23,7 +23,11 @@ click==8.5.0
     # via uvicorn
 contourpy==1.4.0
     # via matplotlib
-cryptography==50.0.2
+cryptography==48.0.1 ; platform_machine == 'x86_64' and sys_platform == 'darwin'
+    # via
+    #   pyjwt
+    #   topop
+cryptography==50.0.2 ; platform_machine != 'x86_64' or sys_platform != 'darwin'
     # via
     #   pyjwt
     #   topop

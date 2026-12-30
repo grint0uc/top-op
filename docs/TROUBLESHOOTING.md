@@ -156,9 +156,9 @@ in a heavily simplified view; their labels still exist in the list.
 
 ### No R# labels after a run
 
-Regions appear once a run has finished and the viewer has loaded it. Press reload or ask the AI to
-show the model with that run. A run that produced no solid (everything below the density threshold)
-has no regions.
+Regions appear once a run has finished: the viewer loads a newly finished run by itself within a
+few seconds. If they still do not appear, press reload or ask the AI to show the model with that run.
+A run that produced no solid (everything below the density threshold) has no regions.
 
 ## Opening a part
 

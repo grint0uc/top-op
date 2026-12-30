@@ -21,7 +21,13 @@ import numpy as np
 import trimesh
 from fastapi import Request
 
-from topop.core.export import from_npz_bytes, to_npz_bytes, trim_to_zones
+from topop.core.export import (
+    density_to_mesh,
+    from_npz_bytes,
+    pad_outside,
+    to_npz_bytes,
+    trim_to_zones,
+)
 from topop.core.loads import Bore, find_bores
 from topop.core.problem import Grid
 from topop.core.selection import compute_facets
@@ -625,11 +631,43 @@ class Store:
         design = None if meshes is None else meshes.get(DESIGN)
         if design is not None and design.is_watertight:
             return True, []
+        if design is None:
+            why = (
+                "not trimmed to the design (the design mesh is not available): the STL is the "
+                "voxel surface, so holes come out narrower and faces stepped by up to one voxel"
+            )
+            return False, [why]
         why = (
             "not trimmed to the design (the design mesh is not watertight): the STL is the voxel "
             "surface, so holes come out narrower and faces stepped by up to one voxel"
         )
         return False, [why]
+
+    def result_surface(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Grid,
+        active: np.ndarray,
+        threshold: float,
+        smooth: int,
+        trim: bool | None,
+    ) -> tuple[trimesh.Trimesh, list[str], bool]:
+        """(iso-surface of `rho`, warnings, trim attempted): the surface of every export and
+        preview. `trim` None = `auto_trim`. A trimmed surface is meshed from `pad_outside(rho)`,
+        so walls the material reaches (bores, faces) come out at the CAD wall; when the trim
+        fails, the plain voxel surface is returned with the reason. An empty mesh = no material
+        above `threshold` (ValueError if threshold <= 0)."""
+        auto: list[str] = []
+        if trim is None:
+            trim, auto = self.auto_trim(rec)
+        if not trim:
+            return density_to_mesh(rho, grid, threshold, smooth), auto, False
+        padded = density_to_mesh(pad_outside(rho, active), grid, threshold, smooth)
+        out, warnings = self.trim_result(rec, padded, grid.h)
+        if any(w.startswith("not trimmed") for w in warnings):
+            return density_to_mesh(rho, grid, threshold, smooth), warnings, True
+        return out, warnings, True
 
     def trim_result(
         self, rec: RunRecord, mesh: trimesh.Trimesh, h: float
@@ -652,7 +690,8 @@ class Store:
         bores = []
         if zones["keep_in"]:
             found = self.design_bores(rec.project.design_mesh.mesh_id, design)
-            bores = [bore.volume() for _, _, bore in found]
+            bodies = [m for _, m in zones["keep_in"]]
+            bores = [bore.through(design, bodies).volume() for _, _, bore in found]
         out, warnings = trim_to_zones(
             mesh, design, zones["keep_in"], zones["keep_out"], keep_open=bores, tol=h
         )
