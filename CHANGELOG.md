@@ -19,16 +19,34 @@ gone as well.
   Labels take lists and ranges (`"S3, S5-S7"`).
 - Browser viewer, started by `show_model` inside the MCP server (`127.0.0.1:8000`, or the next
   free port): the part with its labels, zones, load and support glyphs, the result coloured by
-  region, a density view and live progress. Clicks are saved for the AI's `get_selection`.
+  region, a density view and live progress. Clicks are saved for the AI's `get_selection`. It
+  follows edits the AI makes within a few seconds (no reload), and a pick follows its entity
+  when labels shift (`renamed`; picks of removed entities are `stale`). Clicking a load or support
+  glyph or a zone picks that entity.
 - MCP tools (39 in all), among them `show_model`, `list_entities`, `describe_entity`,
   `get_selection`, `thicken_region`, `remove_entities`, `add_zone` (box / sphere / cylinder
   keep-in or keep-out zones from numbers), `list_samples` / `open_sample`, `about` and
-  `diagnostics`. `add_load` / `add_support` take `target="S3,S5"`.
+  `diagnostics`. `add_load` / `add_support` take `target="S3,S5"`; `add_zone(target="S8",
+  wall=3)` keeps material in a ring around a bolt or pin hole, so the bore stays open.
 - Loads: `moment`, a remote `point` (carried by the selection like a rigid spider), and
   `distribution` `uniform` | `area` (pressure) | `bearing` (pin in a hole). Pure torques run.
 - Results: per-load-case compliance and stress, checks after every run (separate bodies, floating
   keep-ins, sealed cavities, loads on void) with warnings, `export_stl(fill_cavities, drop_debris)`
-  and `max_excluding_bc` in `result_stress_summary`. `voxel_stats` estimates the whole run time.
+  and `max_excluding_bc` in `result_stress_summary`. `voxel_stats` estimates the whole run time
+  (`est_typical_s` for a run that stops on the plateau).
+- Will it hold: material presets (PLA, PETG, ABS, Al6061, steel; N, mm, MPa) or a custom E and
+  yield (`set_material`, `create_project(material=...)`, `topop run --material/--yield-strength`).
+  Runs report the max displacement, a safety factor against yield and a one-line verdict, and
+  `compliance.solid` (the part cut at density 0.5, as exported) next to `compliance.grey`.
+- `set_params(min_feature=...)`: a minimum member size in mesh units; rmin follows it when the
+  resolution changes.
+- Warm start: MCP `run` (`warm_start`, default "auto") starts a finer or re-zoned re-run from the
+  previous run's density (fewer iterations), and says so (`warm_started_from`). An unchanged set-up
+  repeats its start, so it gives the same part. REST and `topop run` runs start cold.
+- Progress notifications show the elapsed time, s/it and the time left.
+- Warnings when a keep-in buries a load or support face or fills a hole, when most of the part is
+  only 1-2 voxels thick, when a loaded hole is a few voxels wide, and when a stress limit is
+  missed (saying whether the peak is a boundary singularity).
 - Claude Code plugin with the `topology-optimization` skill (`/plugin install top-op@top-op`).
   It needs no Python, uv or git: its launcher installs top-op with its own Python, with the
   dependency versions the tests use, and updates in the background at most once a day.
@@ -50,6 +68,14 @@ gone as well.
 - STEP import needs `cadquery-ocp` 7.8 or 7.9 (version 8 is not supported yet and is refused with a
   clear message). The STEP extra is about 1 GB installed.
 - `cryptography` and `charset-normalizer` are new runtime dependencies.
+- Exports (MCP `export_stl` / `export_files`, `result_preview`, `topop run`, REST `result.stl` /
+  `preview.png`) are trimmed to the CAD surface by default when the design mesh is watertight.
+  The trim keeps keep-in bosses outside the design, clears keep-outs and never fills a hole of the
+  design; `trim=false` / `--no-trim` gives the raw voxel surface.
+- `topop run` prints what MCP `run` reports (solid and grey compliance, strength verdict, the
+  stress-limit miss) and drops loose specks like the MCP export (`--no-drop-debris`).
+- Faster iterations: the stress adjoint reuses the forward solve's multigrid set-up, and the
+  finest level uses a constant smoother bound; the time estimate per extra load case is refitted.
 
 ### Fixed
 - ASCII STLs with non-UTF-8 bytes (an accented part name) load; corrupt files say how to fix them.
@@ -57,8 +83,11 @@ gone as well.
   overrides it), or are compressed more than 200:1, are refused before they fill the memory.
 - The viewer reuses a server on its port only if it is the same top-op version with the same data
   folder; otherwise it moves to the next free port instead of failing or opening another program.
-- `rmin` above 50 voxels, and absurd or non-finite load numbers, are refused with a message that
-  names the field; REST validation errors with out-of-range numbers are a 422, not a 500.
+- `rmin` at or below 1 (no filter) or above 50 voxels, and absurd or non-finite load numbers, are
+  refused with a message that names the field; a case file that still carries such an rmin gets
+  one warning. REST validation errors with out-of-range numbers are a 422, not a 500.
+- A float32 iterative run no longer reports a meaningless solid compliance; a missing mesh path
+  says whether it is a folder or a relative path and gives the absolute path.
 
 ### Removed
 - The CAD-style workbench GUI of 0.3.0 (ribbon, feature tree, property pages, face painting,
