@@ -483,6 +483,60 @@ def test_run_stress_limit_forces_mma_and_reports_the_verdict(examples_dir, capsy
     assert isinstance(export.run.history[-1].constraint, float)
 
 
+def test_run_prints_what_the_mcp_summary_says(examples_dir, capsys, tmp_path):
+    """Strength verdict, grey/solid compliance and the stress-limit miss, as MCP `run`."""
+    args = ["run", examples_dir / "cantilever.json", "--out", tmp_path / "a", "--resolution", 16]
+    assert cli(*args, "--max-iter", 6, "--quiet", "--stress-limit", 0.05) == 0
+    captured = capsys.readouterr()
+    assert re.search(
+        r"^compliance\s+grey [\d.e+-]+ \(returned design\)\s+solid ", captured.out, re.MULTILINE
+    )
+    assert re.search(r"^strength\s+material not set, peak ", captured.out, re.MULTILINE)
+    assert "verdict     unknown: no yield strength; pass --material" in captured.out
+    miss = [ln for ln in captured.err.splitlines() if "stress limit NOT met" in ln]
+    assert len(miss) == 1 and "raise volfrac or the limit" in miss[0]
+    assert "set_material" not in captured.out + captured.err
+    assert "result_preview" not in captured.err
+
+    args = ["run", examples_dir / "cantilever.json", "--out", tmp_path / "b", "--resolution", 16]
+    assert cli(*args, "--max-iter", 4, "--quiet", "--material", "PLA") == 0
+    out = capsys.readouterr().out
+    assert re.search(r"^strength\s+material PLA \(yield 50\), peak ", out, re.MULTILINE)
+    assert re.search(r"^verdict\s+(holds|marginal|does NOT hold|unreliable)", out, re.MULTILINE), (
+        out
+    )
+
+
+def test_run_drops_debris_like_the_mcp_export(examples_dir, capsys, tmp_path, monkeypatch):
+    seen = {}
+    real = Session.write_outputs
+
+    def spy(self, *args, **kwargs):
+        seen["args"] = args
+        out = real(self, *args, **kwargs)
+        out["debris_dropped"] = {"count": 2, "voxels": 5}
+        return out
+
+    monkeypatch.setattr(Session, "write_outputs", spy)
+    args = ["run", examples_dir / "cantilever.json", "--out", tmp_path / "o", "--resolution", 12]
+    args += ["--threshold", 0.2]
+    assert cli(*args, "--max-iter", 2, "--quiet") == 0
+    assert seen["args"][6] is True  # drop_debris on by default, as export_stl
+    assert "debris      2 speck(s), 5 voxels, left out of result.stl" in capsys.readouterr().out
+    assert cli(*args, "--max-iter", 2, "--quiet", "--no-drop-debris") == 0
+    assert seen["args"][6] is False
+
+
+def test_cli_rewrites_mcp_hints():
+    from topop.cli import cli_text
+
+    assert "--fill-cavities fills" in cli_text(
+        "1 sealed cavity; export_stl(fill_cavities=true) fills it"
+    )
+    ring = cli_text('a ring, add_zone(target="S#", wall=...): a solid one fills the bore')
+    assert "over MCP, or a keep-in ring in the case file" in ring
+
+
 @pytest.mark.parametrize(
     "flags, needle",
     [

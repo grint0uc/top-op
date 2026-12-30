@@ -1892,27 +1892,97 @@ def _zones_key(p: Project) -> list[dict]:
     return [m.model_dump(exclude={"id", "name", "visible"}) for m in p.ref_models]
 
 
-def rmin_warning(rmin: float) -> str | None:
-    """Warning for a filter radius that does not (or barely) filter (case files may still carry
-    one; set_params refuses rmin <= 1)."""
-    if rmin >= MIN_RMIN:
-        return None
-    if rmin > 1.0:
-        return (
-            f"rmin={rmin:g} barely filters (neighbor weight {rmin - 1:.2g} against {rmin:g} in "
-            f"the cell itself): checkerboards are likely; set rmin {MIN_RMIN:g}-3"
+def part_numbers(mech: dict, with_cases: bool = False) -> tuple[dict, list[str]]:
+    """({"grey", "solid", "grey_fraction", "solid_case_compliance"}, warnings) of the part cut at
+    density 0.5 (RunInfo.checks["mechanics"]): grey = the SIMP compliance of the returned design,
+    solid = the cut's (None when it loses a load path or its solve did not converge)."""
+    out: dict[str, Any] = {}
+    warnings: list[str] = []
+    if "grey_fraction" in mech:
+        out["grey_fraction"] = mech["grey_fraction"]
+    if "compliance" in mech:
+        # the returned design (history[-1] is the design at the start of the last iteration)
+        out["grey"] = mech["compliance"]
+    if "solid_compliance" in mech:
+        out["solid"] = mech["solid_compliance"]
+        if "solid_case_compliance" in mech and with_cases:
+            out["solid_case_compliance"] = mech["solid_case_compliance"]
+    elif mech.get("solid_broken"):
+        out["solid"] = None
+        warnings.append(
+            "the part cut at density 0.5 loses a load path (a load or support on void, or a "
+            "member below 0.5): its compliance is unbounded; see checks and result_preview"
         )
-    return (
-        f"rmin={rmin:g} is no filter (a 1-voxel cone keeps every cell as it is): expect a "
-        "checkerboard whose compliance is not comparable; set rmin 1.5-3"
+    elif mech.get("solid_unconverged"):
+        out["solid"] = None
+        warnings.append(
+            "the solve of the part cut at density 0.5 did not converge, so compliance.solid is "
+            "unknown; compare by compliance.grey, or re-run with dtype='float64' / solver='direct'"
+        )
+    if mech.get("grey_fraction", 0.0) > GREY_WARN:
+        warnings.append(
+            f"{100 * mech['grey_fraction']:.0f} % of the free cells are grey (0.1-0.9): "
+            "compliance.grey is the SIMP value, compare runs by compliance.solid; "
+            "heaviside=true gives a crisper part"
+        )
+    return out, warnings
+
+
+def strength_of(ss: dict) -> dict:
+    """Will it hold, from `Session.stress_summary`: material, peak_stress (boundary-condition
+    singularities left out), max_displacement, yield, safety_factor and verdict when known."""
+    strength = {
+        "material": ss["material"]["name"],
+        "peak_stress": ss.get("max_excluding_bc", ss["max"]),
+        **{k: ss[k] for k in ("max_displacement", "safety_factor", "verdict") if k in ss},
+    }
+    if "yield" in ss["material"]:
+        strength["yield"] = ss["material"]["yield"]
+    if "displacement_note" in ss:
+        strength["displacement_note"] = ss["displacement_note"]
+    return strength
+
+
+def stress_limit_miss(ss: dict, g: float | None) -> str | None:
+    """The warning of a run that missed its stress_limit (constraint g > STRESS_FEAS_TOL): how
+    far, where (next to a load or support, or in the free design) and what to change."""
+    limit = ss.get("stress_limit")
+    if g is None or limit is None or g <= STRESS_FEAS_TOL:
+        return None
+    msg = (
+        f"stress limit NOT met (constraint {g:.3g} > {STRESS_FEAS_TOL:g}): max {ss['max']:.4g} = "
+        f"{ss['max_over_limit']:.2f} x the limit {limit:g} at {[round(v, 3) for v in ss['location']]}"
     )
-
-
-def _with_param_notes(stats: VoxelStats, project: ProjectIn) -> VoxelStats:
-    note = rmin_warning(project.params.rmin)
-    if note and note not in stats.warnings:
-        stats.warnings = [*stats.warnings, note]
-    return stats
+    rest = ss.get("max_excluding_bc_over_limit")
+    if ss.get("at_bc") and rest is not None:
+        kind = ss.get("at_bc_kind", "load or support")
+        spread = {
+            "load": "spread the load (larger patch, distribution='bearing')",
+            "support": "a larger support patch",
+        }.get(kind, "a larger load/support patch (distribution='bearing' for a load)")
+        msg += f", next to a {kind}: a boundary-condition singularity"
+        if rest <= 1.0:
+            msg += (
+                f" that no volfrac removes; away from it the part meets the limit "
+                f"(max_excluding_bc {rest:.2f} x the limit). Judge max_excluding_bc or try {spread}"
+            )
+        else:
+            msg += (
+                f", but away from it the part misses the limit too (max_excluding_bc {rest:.2f} "
+                f"x the limit). The volume is capped at volfrac, so more iterations rarely help: "
+                f"raise volfrac or the limit; {spread} only lowers the peak at the boundary"
+            )
+    elif "at_bc" in ss:
+        msg += (
+            " in the free design. The volume is capped at volfrac, so more iterations rarely "
+            "help: raise volfrac or the limit"
+        )
+    else:  # the run's meshes are gone: where the peak is relative to loads/supports is unknown
+        msg += (
+            ". The volume is capped at volfrac, so more iterations rarely help: raise volfrac or "
+            "the limit"
+        )
+    return msg + "."
 
 
 _MECHANICS = (

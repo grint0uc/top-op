@@ -25,16 +25,16 @@ from pydantic import ValidationError
 from topop import __version__, materials
 from topop import entities as ent
 from topop.agent import (
-    GREY_WARN,
     OUTPUT_FILES,
     ProjectInvalid,
     Session,
     explain_validation_error,
     parse_selection,
+    part_numbers,
     pretty_json,
-    rmin_warning,
+    strength_of,
+    stress_limit_miss,
 )
-from topop.core.optimize import STRESS_FEAS_TOL
 from topop.server.build import (
     TYPICAL_STOP,
     TYPICAL_STOP_PROJECTION,
@@ -370,39 +370,16 @@ def summarize_run(session: Session, info: RunInfo) -> dict:
 
 
 def _part_numbers(out: dict, mech: dict) -> None:
-    """solid_compliance / grey_fraction of the thresholded part (RunInfo.checks["mechanics"])."""
-    if "grey_fraction" in mech:
-        out["grey_fraction"] = mech["grey_fraction"]
-    if "compliance" in out and "compliance" in mech:
-        # the returned design (history[-1] is the design at the start of the last iteration)
-        out["compliance"]["grey"] = mech["compliance"]
-    if "solid_compliance" in mech and "compliance" in out:
-        out["compliance"]["solid"] = mech["solid_compliance"]
-        if "solid_case_compliance" in mech and "case_compliance" in out:
-            out["solid_case_compliance"] = mech["solid_case_compliance"]
-    elif mech.get("solid_broken"):
-        if "compliance" in out:
-            out["compliance"]["solid"] = None
-        _warn(
-            out,
-            "the part cut at density 0.5 loses a load path (a load or support on void, or a "
-            "member below 0.5): its compliance is unbounded; see checks and result_preview",
-        )
-    elif mech.get("solid_unconverged"):
-        if "compliance" in out:
-            out["compliance"]["solid"] = None
-        _warn(
-            out,
-            "the solve of the part cut at density 0.5 did not converge, so compliance.solid is "
-            "unknown; compare by compliance.grey, or re-run with dtype='float64' / solver='direct'",
-        )
-    if mech.get("grey_fraction", 0.0) > GREY_WARN:
-        _warn(
-            out,
-            f"{100 * mech['grey_fraction']:.0f} % of the free cells are grey (0.1-0.9): "
-            "compliance.grey is the SIMP value, compare runs by compliance.solid; "
-            "heaviside=true gives a crisper part",
-        )
+    """compliance.grey / .solid, grey_fraction and their warnings (`agent.part_numbers`)."""
+    numbers, warnings = part_numbers(mech, with_cases="case_compliance" in out)
+    if "grey_fraction" in numbers:
+        out["grey_fraction"] = numbers.pop("grey_fraction")
+    if "solid_case_compliance" in numbers:
+        out["solid_case_compliance"] = numbers.pop("solid_case_compliance")
+    if "compliance" in out:
+        out["compliance"].update(numbers)
+    for w in warnings:
+        _warn(out, w)
 
 
 def _strength(session: Session, info: RunInfo, out: dict) -> None:
@@ -411,55 +388,10 @@ def _strength(session: Session, info: RunInfo, out: dict) -> None:
         ss = session.stress_summary(info.id)
     except (ValueError, OSError, LookupError):
         return
-    peak = ss.get("max_excluding_bc", ss["max"])
-    strength = {
-        "material": ss["material"]["name"],
-        "peak_stress": peak,  # max_excluding_bc: boundary-condition singularities left out
-        **{k: ss[k] for k in ("max_displacement", "safety_factor", "verdict") if k in ss},
-    }
-    if "yield" in ss["material"]:
-        strength["yield"] = ss["material"]["yield"]
-    if "displacement_note" in ss:
-        strength["displacement_note"] = ss["displacement_note"]
-    out["strength"] = strength
-    g = out.get("constraint")
-    limit = ss.get("stress_limit")
-    if g is None or limit is None or g <= STRESS_FEAS_TOL:
-        return
-    msg = (
-        f"stress limit NOT met (constraint {g:.3g} > {STRESS_FEAS_TOL:g}): max {ss['max']:.4g} = "
-        f"{ss['max_over_limit']:.2f} x the limit {limit:g} at {[round(v, 3) for v in ss['location']]}"
-    )
-    rest = ss.get("max_excluding_bc_over_limit")
-    if ss.get("at_bc") and rest is not None:
-        kind = ss.get("at_bc_kind", "load or support")
-        spread = {
-            "load": "spread the load (larger patch, distribution='bearing')",
-            "support": "a larger support patch",
-        }.get(kind, "a larger load/support patch (distribution='bearing' for a load)")
-        msg += f", next to a {kind}: a boundary-condition singularity"
-        if rest <= 1.0:
-            msg += (
-                f" that no volfrac removes; away from it the part meets the limit "
-                f"(max_excluding_bc {rest:.2f} x the limit). Judge max_excluding_bc or try {spread}"
-            )
-        else:
-            msg += (
-                f", but away from it the part misses the limit too (max_excluding_bc {rest:.2f} "
-                f"x the limit). The volume is capped at volfrac, so more iterations rarely help: "
-                f"raise volfrac or the limit; {spread} only lowers the peak at the boundary"
-            )
-    elif "at_bc" in ss:
-        msg += (
-            " in the free design. The volume is capped at volfrac, so more iterations rarely "
-            "help: raise volfrac or the limit"
-        )
-    else:  # the run's meshes are gone: where the peak is relative to loads/supports is unknown
-        msg += (
-            ". The volume is capped at volfrac, so more iterations rarely help: raise volfrac or "
-            "the limit"
-        )
-    _warn(out, msg + ".")
+    out["strength"] = strength_of(ss)
+    miss = stress_limit_miss(ss, out.get("constraint"))
+    if miss is not None:
+        _warn(out, miss)
 
 
 def _warn(out: dict, msg: str) -> None:

@@ -12,9 +12,12 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from topop.materials import PRESETS
+
 EXIT_INVALID = 2
 EXIT_MEMORY = 3
 EXIT_INTERRUPTED = 130
+MATERIAL_CHOICES = tuple(PRESETS)
 
 
 LOOPBACK = ("localhost", "127.0.0.1", "::1", "[::1]")
@@ -177,7 +180,34 @@ def _print_setup(case: str, project, stats, bounds: dict) -> None:
     if extras:
         print(f"features    {extras}")
     for w in stats.warnings:
-        print(f"warning: {w}")
+        print(f"warning: {cli_text(w)}")
+
+
+# MCP tool calls in shared messages -> what a `topop run` user does instead
+_CLI_HINTS = (
+    ("export_stl(fill_cavities=true)", "--fill-cavities"),
+    (
+        'add_zone(target="S#", wall=...)',
+        'add_zone(target="S#", wall=...) over MCP, or a keep-in ring in the case file',
+    ),
+    ("see checks and result_preview", "see the checks and result.png"),
+    ("compliance.grey", "the grey compliance"),
+    ("compliance.solid", "the solid compliance"),
+    (
+        (
+            "set_material(project_id, yield_strength=...) applies to this run, a preset "
+            "(material=...) changes E and needs a re-run"
+        ),
+        "pass --material (a preset) or --yield-strength",
+    ),
+)
+
+
+def cli_text(msg: str) -> str:
+    """A warning, check or verdict shared with the MCP tools, with MCP tool calls rewritten."""
+    for mcp, cli in _CLI_HINTS:
+        msg = msg.replace(mcp, cli)
+    return msg
 
 
 def _feature_summary(params) -> str:
@@ -284,6 +314,8 @@ def _run(args: argparse.Namespace) -> int:
         overrides = _param_overrides(args)
         if overrides:
             session.set_params(pid, **overrides)
+        if args.material is not None or args.yield_strength is not None:
+            session.set_material(pid, material=args.material, yield_strength=args.yield_strength)
         stats = session.voxel_stats(pid)
         bounds = session.boundaries(pid)
         project = session.get_project(pid)
@@ -384,6 +416,8 @@ def _report_invalid(exc: BaseException) -> None:
 
 
 def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
+    from topop.agent import part_numbers, strength_of, stress_limit_miss
+
     status = info.status
     outcome = session.run_outcome(info.id)
     if status == "error" or not info.history:
@@ -392,8 +426,9 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
     out = Path(args.out) if args.out else Path.cwd() / f"{Path(args.case).stem}-out"
     try:
         result = session.write_outputs(
-            info.id, out, args.threshold, args.smooth, args.trim, args.fill_cavities
-        )
+            info.id, out, args.threshold, args.smooth, args.trim, args.fill_cavities,
+            args.drop_debris,
+        )  # fmt: skip
     except OSError as exc:
         _err("run", f"could not write to {out}: {exc}")
         return 1
@@ -404,18 +439,40 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
     for name, why in result["errors"].items():
         _err("run", f"{name} not written: {why}")
     for why in result["warnings"]:
-        _err("run", f"warning: {why}")
+        _err("run", f"warning: {cli_text(why)}")
     for what in result.get("checks", []):  # solid checks of result.stl (cavities, bodies, ...)
-        _err("run", f"check: {what.replace('export_stl(fill_cavities=true)', '--fill-cavities')}")
+        _err("run", f"check: {cli_text(what)}")
     last = info.history[-1]
+    try:
+        summary = session.stress_summary(info.id)
+    except (ValueError, OSError, LookupError):
+        summary = None
+    numbers, notes = part_numbers((info.checks or {}).get("mechanics") or {})
+    if summary is not None:
+        miss = stress_limit_miss(summary, last.constraint)
+        notes += [miss] if miss else []
+    for note in notes:  # the run summary's warnings of MCP `run`
+        _err("run", f"warning: {cli_text(note)}")
     detail = outcome.get("message") or status
     print(f"status      {status} ({detail})  run {info.id}")
     print(
         f"iterations  {len(info.history)}   compliance {last.compliance:.6e}   volume {last.volume:.4f}"
     )
-    print(_stress_line(session, info, last))
+    if "grey" in numbers or "solid" in numbers:
+        solid = numbers.get("solid")
+        print(
+            f"compliance  grey {numbers.get('grey', last.compliance):.6e} (returned design)   "
+            f"solid {'n/a' if solid is None else format(solid, '.6e')} (cut at 0.5, as exported)"
+        )
+    print(_stress_line(session, info, last, summary))
+    if summary is not None:
+        print(_strength_line(strength_of(summary)))
     if result.get("trimmed") and "result.stl" in written:
-        print("trim        result.stl intersected with the design mesh")
+        print("trim        result.stl intersected with the design mesh (+ keep-ins, - keep-outs)")
+    debris = result.get("debris_dropped")
+    if debris:
+        n, vox = debris["count"], debris["voxels"]
+        print(f"debris      {n} speck(s), {vox} voxels, left out of result.stl")
     print(f"wall time   {wall:.1f} s total, {outcome.get('wall_s', 0.0):.1f} s optimizing")
     print(f"files       {out}/ : {', '.join(written)}")
     print(f"rerun       topop run {Path(out) / 'run.json'}")
@@ -425,14 +482,23 @@ def _finish_run(session, info, args: argparse.Namespace, wall: float) -> int:
     return EXIT_INTERRUPTED if status == "cancelled" else 0
 
 
-def _stress_line(session, info, last) -> str:
+def _strength_line(strength: dict) -> str:
+    """Will it hold: material, peak stress (boundary cells left out), displacement, verdict."""
+    line = f"strength    material {strength['material']}"
+    if "yield" in strength:
+        line += f" (yield {strength['yield']:g})"
+    line += f", peak {strength['peak_stress']:.4e} (load/support cells left out)"
+    if "max_displacement" in strength:
+        line += f", max displacement {strength['max_displacement']:.4g}"
+        if "displacement_note" in strength:
+            line += " (relative: E not set)"
+    return f"{line}\nverdict     {cli_text(strength.get('verdict', 'unknown'))}"
+
+
+def _stress_line(session, info, last, summary: dict | None) -> str:
     """Max von Mises of the final design and, with a stress limit, whether the constraint held."""
     from topop.core.optimize import STRESS_FEAS_TOL
 
-    try:
-        summary = session.stress_summary(info.id)
-    except ValueError:
-        summary = None
     peak = summary["max"] if summary else last.stress_max
     if peak is None:
         return "stress      not available"
@@ -661,6 +727,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="make sealed internal voids solid in result.stl and result.png",
     )
     p_run.add_argument(
+        "--drop-debris",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="leave specks under 8 voxels that carry no load, support or keep-in out of "
+        "result.stl (default: on, as the MCP export)",
+    )
+    p_run.add_argument(
+        "--material",
+        choices=MATERIAL_CHOICES,
+        default=None,
+        help="material preset (E, nu, yield in N, mm, MPa: the mesh must be in mm, forces in N) "
+        "for the strength verdict; not stored in run.json",
+    )
+    p_run.add_argument(
+        "--yield-strength",
+        type=float,
+        metavar="SIGMA",
+        default=None,
+        help="yield strength (units of E) for the safety factor; not stored in run.json",
+    )
+    p_run.add_argument(
         "--optimizer", choices=("oc", "mma"), default=None, help="override params.optimizer"
     )
     p_run.add_argument(
@@ -740,7 +827,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_diag = sub.add_parser(
         "diagnostics",
-        help="support bundle for bug reports (what the GUI's Copy diagnostics gives)",
+        help="support bundle for bug reports (what the MCP diagnostics tool gives)",
     )
     p_diag.add_argument("--json", action="store_true", help="JSON, to paste into an issue")
     p_diag.set_defaults(func=_diagnostics)
