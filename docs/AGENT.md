@@ -18,8 +18,10 @@ claude mcp add top-op -- uv run --directory /path/to/top-op topop mcp
 After `uv tool install "git+https://github.com/grint0uc/top-op"` (or pipx), `claude mcp add top-op -- topop mcp` is enough.
 Equivalent `.mcp.json` entry: `{"mcpServers": {"top-op": {"command": "uv", "args": ["run", "--directory", "/path/to/top-op", "topop", "mcp"]}}}`.
 Environment: `TOPOP_DATA_DIR` (projects elsewhere), `TOPOP_LICENSE_KEY` (commercial key),
-`TOPOP_PORT` (the port the viewer is served on, default 8000), `TOPOP_NO_BROWSER=1` (do not open
-the browser). A running `topop serve` on the same data dir picks up projects, finished runs and
+`TOPOP_PORT` (the port the viewer is served on, default 8000; the next free port if it is
+taken), `TOPOP_NO_BROWSER=1` (do not open the browser), `TOPOP_MEMORY_CAP_GB` (memory cap of a
+run, default half the RAM, at least 2 GB), `TOPOP_MAX_UNPACKED_MB` (largest 3MF content read,
+default the memory cap / 40). A running `topop serve` on the same data dir picks up projects, finished runs and
 the viewer selection made here (and the other way round) without a restart. With the Claude Code
 plugin, tool names are prefixed `mcp__plugin_top-op_top-op__`.
 
@@ -46,10 +48,13 @@ label is an error that lists what exists ("unknown label S9: surfaces are S1-S6"
 2. `show_model(project_id)`: starts the viewer server if needed, opens the viewer in the user's browser (once per project) and returns, as text, every entity
    (surfaces with kind, area, centroid, normal or radius and axis; bodies; loads; supports;
    regions), the current selection and the viewer URL. Show the model before setting up
-   loads and after every change worth seeing.
+   loads; an open viewer then follows edits (loads, supports, zones) within a few seconds, so
+   there is no need to call it again or to ask the user to reload. Call it again after a run.
 3. Ask which surfaces are held and loaded. The user clicks them or names them. `get_selection()`
-   returns the clicked labels with their entity rows, `source` (`viewer` | `ai`) and `stale` labels
-   (removed loads, renumbered regions). Call it whenever the user says "this" or "these".
+   returns the clicked labels with their entity rows and `source` (`viewer` | `ai`). A pick
+   follows its entity: `renamed` maps old to new labels after a removal, and `stale` lists picks
+   whose entity is gone (a removed load, a region of another run), which are left out of
+   `labels`. Call it whenever the user says "this" or "these".
 4. `add_support(project_id, target="S1")`, `add_load(project_id, target="S3", force=[100,0,0])`
    (exactly one of `target` or `selection`; raw selections below cover places no surface does).
    Each returns its label (`F1`, `L1`) and how many grid nodes it resolved to: 0 means it missed.
@@ -77,8 +82,9 @@ label is an error that lists what exists ("unknown label S9: surfaces are S1-S6"
    regions into a new reference body `B#` (keep_in: grown by `extra` world units and clipped to the
    domain; keep_out: forbids material there). `extra` below one voxel `h` does not grow the region
    (the result says so).
-9. `export_stl(run_id, path, trim=true)` or `export_files(run_id, directory)`.
-   `fill_cavities=true` makes sealed internal voids solid first; the reply counts `bodies` (separate
+9. `export_stl(run_id, path)` or `export_files(run_id, directory)`. Both trim to the CAD surface
+   by default (see [trim](#trim)); `fill_cavities=true` makes sealed internal voids solid first,
+   `drop_debris` (default true) leaves out loose specks; the reply counts `bodies` (separate
    shells) and `cavity_shells`. Export paths
    (`export_stl`, `export_files`, `export_case`) must be **absolute** (the MCP server's working
    directory is not yours) and end in `.stl` / `.json`; an existing file is only replaced with
@@ -132,7 +138,8 @@ Pin example: `add_load(target="S16", force=[0,0,35600], distribution="bearing")`
 ## The viewer
 
 The viewer runs in the user's browser. `show_model` serves it from the MCP process (a uvicorn
-thread on `127.0.0.1:$TOPOP_PORT`, unless something already answers there) and opens
+thread on `127.0.0.1:$TOPOP_PORT`; a top-op of the same version and data dir already answering
+there is reused, and a port held by anything else moves it to the next free one) and opens
 `/viewer?project=<id>[&run=<id>]` once per project.
 
 - The page is `topop/server/viewer/index.html` (one self-contained file), read on every request; a
@@ -155,9 +162,13 @@ Exit codes: 0 done, 1 failed (also when `result.stl` could not be written, e.g. 
 the other files are still written), 2 invalid case, project or flags (`--threshold` must be in (0, 1], `--smooth`
 >= 0; issues printed), 3 out of memory, 130 interrupted. Overrides for the
 design rules below: `--symmetry y` (or `y=12.5`, repeatable), `--overhang +z` (write `--overhang=-z` for negative
-directions), `--stress-limit 200`, `--optimizer mma`; `--trim` clips `result.stl` to the CAD surface. The per-iteration
-table gains `stress_max` (and `constraint` with a limit); the summary names the final max stress and, with a limit,
-whether the constraint ended satisfied.
+directions), `--stress-limit 200`, `--optimizer mma`; `--material PLA` (its E and nu replace the case file's
+and shape the result; its yield gives the strength verdict) or `--yield-strength 50` (`run.json` keeps E and nu,
+not the preset name or the yield). `result.stl` is trimmed to the CAD surface by default (`--no-trim`), loose specks
+are dropped (`--no-drop-debris`) and `--fill-cavities` fills sealed voids, as the MCP export. The per-iteration
+table gains `stress_max` (and `constraint` with a limit); the summary prints what MCP `run` returns: grey and solid
+compliance, the final max stress and, with a limit, whether the constraint ended satisfied (a miss is a warning that
+says where the peak is), the strength verdict (safety factor with a yield), and the solid checks.
 `export_case` / `load_case` convert between a project and a case file (`examples/*.json`: a `ProjectIn` whose
 meshes are `path`s relative to the file; selections may use `"mesh_id": "design"`).
 
@@ -221,9 +232,13 @@ limit: `g <= 0` is satisfied, the optimizer accepts up to 0.01; a larger value n
 of the max; the whole field is the `stress` array in `result.vti` and `density.npz` (and `GET /api/runs/{id}/stress`). These are
 voxel stresses weighted by sqrt(density): sharp inner corners overshoot, so leave margin and compare relatively.
 
-`export_stl(run_id, path, trim=true)` (CLI `--trim`) intersects the iso-surface with the design mesh: the part stays inside the
-CAD surface and keeps its exact flat faces and hole walls where material reaches them. It needs a watertight design mesh; if that
-or the boolean fails, the untrimmed STL is written and the reason is returned (`warnings`; REST: `X-Topop-Warnings`).
+<a id="trim"></a>Trim: `export_stl`, `export_files`, `result_preview`, `topop run` and the REST `result.stl` / `preview.png`
+all trim by default when the design mesh is watertight (`trim=false`, CLI `--no-trim`, gives the raw voxel surface). The
+iso-surface is intersected with the design mesh plus its keep-in bodies, minus the keep-out bodies: the part stays inside the
+CAD surface (bosses and pads that keep-ins add outside it are kept), keeps its exact flat faces and hole walls where material
+reaches them, and a keep-in never fills a bore of the design; keep-ins within one voxel of the design (`thicken_region`
+bodies) add no voxel steps. If a mesh is open or a boolean fails, the untrimmed STL is written (or that zone skipped) and the
+reason is returned (`warnings`; REST: `X-Topop-Warnings`).
 
 ## STEP input (optional extra)
 

@@ -90,7 +90,7 @@ VS Code (`.vscode/mcp.json`):
 Optional environment variables: `TOPOP_LICENSE_KEY` (a commercial key) and `TOPOP_DATA_DIR` (where
 projects are kept; default `~/.cache/topop`). For STEP import, use
 `"--from", "topop[step] @ git+https://github.com/grint0uc/top-op"` (adds the OpenCascade kernel,
-about 65 MB). Pin a release by appending `@vX.Y.Z` to the git URL.
+about 1 GB installed, mostly OpenCascade and vtk). Pin a release by appending `@vX.Y.Z` to the git URL.
 
 Only the `uvx` command itself has been run while writing this. The client config snippets follow
 each client's documented format and have not been tried in each client.
@@ -98,14 +98,16 @@ each client's documented format and have not been tried in each client.
 ### The viewer
 
 When Claude calls `show_model`, the MCP server starts the viewer itself on `127.0.0.1:8000` (unless
-something already answers there) and opens
-`http://127.0.0.1:8000/viewer?project=<id>` in your default browser, once per project. This works
+the same top-op, with the same data folder, already answers there; if another program holds the
+port it takes the next free one) and opens `http://127.0.0.1:8000/viewer?project=<id>` in your
+default browser, once per project. This works
 the same in Claude Desktop, Claude Code and any other MCP client, and nobody needs to run
 `topop serve` (it still works). `show_model` also returns the full numbered list as text. Clicks in
 the viewer are saved where Claude's `get_selection` reads them: after clicking, write "use my
 selection" in the chat.
 
-Set `TOPOP_NO_BROWSER=1` to stop the automatic browser open, and `TOPOP_PORT` to change the port.
+Set `TOPOP_NO_BROWSER=1` to stop the automatic browser open, and `TOPOP_PORT` (the **Viewer port**
+setting in the plugin and the extension) to change the first port tried.
 
 ## A 60-second example
 
@@ -133,7 +135,7 @@ base plate with four bolt holes and an upright wall with one Ø12 hole).
 >
 > **You:** Keep R1 as it is and run finer, then export it.
 >
-> **Claude** (calls `thicken_region("R1")`, `set_grid`, `run`, `export_stl(trim=true)`): ...
+> **Claude** (calls `thicken_region("R1")`, `set_grid`, `run`, `export_stl`): ...
 
 Other things to say: "fix the four bolt holes instead", "the slot B2 must stay empty", "make it
 mirror-symmetric", "limit von Mises to 150 MPa", "it will be printed upright along +Z", "turn the
@@ -182,7 +184,7 @@ uv sync                       # uv sync --extra step for STEP import
 uv run topop mcp              # the MCP server, for: claude mcp add top-op -- uv run --directory "$PWD" topop mcp
 ```
 
-Optional extras: `step` (STEP import through OpenCascade, about 65 MB) and `accel` (Embree ray
+Optional extras: `step` (STEP import through OpenCascade, about 1 GB installed) and `accel` (Embree ray
 casting).
 
 ### Headless CLI
@@ -191,8 +193,8 @@ casting).
 uv run topop describe examples/bracket.stl                    # bbox + facet table (planes, cylinders/holes)
 uv run topop describe examples/bracket.stl --png bracket.png  # plus a preview render
 uv run topop run examples/cantilever.json --max-iter 3 --out out/cantilever   # smoke test, ~2 s
-uv run topop run examples/bracket.json --out out/bracket      # 40 iterations, ~17 s on 4 cores
-uv run topop run examples/bracket.json --symmetry y --trim --out out/sym   # mirror-symmetric, clipped to the CAD
+uv run topop run examples/bracket.json --out out/bracket      # 34 iterations, ~10 s on 4 cores
+uv run topop run examples/bracket.json --symmetry y --material PLA --out out/sym   # mirror-symmetric, safety factor
 uv run topop run examples/cantilever.json --stress-limit 0.1 --out out/s   # stress-constrained (MMA)
 uv run topop run bracket --out out/sample                     # a built-in sample (topop samples lists them)
 uv run topop struts out/bracket                               # turn the result into round struts
@@ -204,8 +206,9 @@ A case file is the project JSON with meshes given as file `path`s; see `examples
 re-runs as a case). Exit codes: 0 done, 1 failed, 2 invalid case or arguments, 3 out of memory.
 Overrides: `--max-iter`, `--resolution`, `--threshold`, `--smooth`, `--optimizer oc|mma`,
 `--stress-limit`, `--overhang +z` (write `--overhang=-z` for negative directions),
-`--symmetry AXIS[=POS]` (repeatable), `--trim`, `--quiet`. `topop struts` reads a run directory and
-writes `struts.stl`, `struts.png` and `struts.json` (`--mode layout|skeleton`; `topop struts --help`).
+`--symmetry AXIS[=POS]` (repeatable), `--material PRESET` (sets E, nu and the yield) / `--yield-strength` (strength verdict),
+`--no-trim` (default: clipped to the CAD surface), `--no-drop-debris`, `--fill-cavities`,
+`--quiet`. `topop struts` reads a run directory and writes `struts.stl`, `struts.png` and `struts.json` (`--mode layout|skeleton`; `topop struts --help`).
 Every command has `--help`. Unless a valid licence key is active, `topop run` and `topop serve`
 print one non-commercial notice line on stderr; nothing else changes.
 
@@ -287,7 +290,8 @@ and the [user guide](docs/USER_GUIDE.md#licence-key) for details.
   One stress limit per study (not per region or per load case).
 - The overhang filter shapes the part; it does not generate support structures.
 - CPU only, one run at a time per server process (more runs queue). A memory guard refuses runs
-  estimated above 6 GB (about 500k active elements); keep to about 150k on a 16 GB machine.
+  estimated above half the computer's RAM (at least 2 GB; `TOPOP_MEMORY_CAP_GB` overrides it);
+  keep to about 150k active elements on a 16 GB machine.
 - Surfaces of a mesh (as opposed to STEP) are recovered from the tessellation; freeform surfaces can
   come out as one large `other` surface. The AI can fall back on a normal, plane or region selection.
 - Result regions come from a curve skeleton: they suit beam-like results. Flat walls come out as

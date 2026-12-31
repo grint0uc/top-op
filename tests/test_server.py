@@ -543,10 +543,12 @@ def test_symmetry_overhang_run_stress_vti_and_trim(api: TestClient, cantilever: 
     # trim: the AM filter leaves the density low after 4 iterations, so cut relative to its peak
     thr = 0.5 * float(rho.max())
     params = {"threshold": thr, "smooth": 0}
-    raw = api.get(f"/api/runs/{rid}/result.stl", params=params)
+    raw = api.get(f"/api/runs/{rid}/result.stl", params={**params, "trim": False})
     trimmed = api.get(f"/api/runs/{rid}/result.stl", params={**params, "trim": True})
-    assert raw.status_code == trimmed.status_code == 200
+    default = api.get(f"/api/runs/{rid}/result.stl", params=params)  # watertight design: trimmed
+    assert raw.status_code == trimmed.status_code == default.status_code == 200
     assert "x-topop-warnings" not in trimmed.headers
+    assert default.content == trimmed.content
     raw_mesh = trimesh.load(io.BytesIO(raw.content), file_type="stl")
     cut = trimesh.load(io.BytesIO(trimmed.content), file_type="stl")
     design_lo, design_hi = np.array([0.0, 0.0, 0.0]), np.array([60.0, 20.0, 20.0])

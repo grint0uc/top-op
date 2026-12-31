@@ -19,19 +19,22 @@ Nothing else to install: no Python, no uv, no git. The plugin starts the server 
 downloads a pinned, checksum-verified copy into the plugin's data folder. The first start then
 installs top-op from its GitHub source archive with a Python of its own (whatever your uv settings
 say) and the numeric packages (numpy, scipy, ...): about 600 MB on disk, kept in the plugin's data folder and removed with the
-plugin (with your own uv, its package cache stays where your uv keeps it). Later starts run the
+plugin (with your own uv, its package cache stays where your uv keeps it). It installs the
+dependency versions top-op's tests run with (`constraints.txt`, from `uv.lock`) on Python 3.13, and
+uses a new install only once it imports top-op's server and numeric stack. Later starts run the
 installed copy directly, with no network. At most once a day the launcher checks GitHub in the
 background; when top-op changed, it installs the new version next to the old one (about 40 MB
 more until the old copy is deleted) and switches at the next start, only if the new one runs.
 
 If Claude Code gives up waiting on the first start, reconnect the server in `/mcp` (or restart
-Claude Code): each try keeps what already finished downloading.
+Claude Code): each try keeps what already finished downloading. Data folder, update log and how to
+reset: [TROUBLESHOOTING](https://github.com/grint0uc/top-op/blob/main/docs/TROUBLESHOOTING.md#installing-and-starting).
 
 Needs `sh`, `curl` or `wget`, and `tar`, which macOS and Linux have. Windows has no `sh` of its
 own: install [Git for Windows](https://git-scm.com/download/win) and put its `bin` folder
 (`C:\Program Files\Git\bin`) on your PATH, which its default install does not do (it adds only
 `Git\cmd`), then restart Claude Code. Or register the server yourself as in the
-[main README](https://github.com/grint0uc/top-op#claude-code).
+[main README](https://github.com/grint0uc/top-op#claude-code-plugin).
 
 ## What you get
 
@@ -41,8 +44,9 @@ own: install [Git for Windows](https://git-scm.com/download/win) and put its `bi
   loads and supports by label before adding them, run coarse then fine, discuss result regions,
   export.
 
-The viewer is served by the MCP server itself at http://127.0.0.1:8000 (set `TOPOP_NO_BROWSER=1` to stop
-the automatic browser open). Click entities, then say "use my selection" in the chat.
+The viewer is served by the MCP server itself at http://127.0.0.1:8000, or the next free port if
+another program holds it (the `viewer_port` setting changes the first port tried; set
+`TOPOP_NO_BROWSER=1` to stop the automatic browser open). Click entities, then say "use my selection" in the chat.
 
 ## Licence
 

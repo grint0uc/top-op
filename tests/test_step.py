@@ -84,6 +84,26 @@ def test_missing_opencascade_gives_an_install_hint(data_dir: Path, monkeypatch):
     assert res.status_code == 400 and "--extra step" in res.json()["detail"]
 
 
+def test_unsupported_opencascade_says_which_version_works(data_dir: Path, monkeypatch):
+    import types
+
+    ocp8 = types.ModuleType("OCP")  # OCP 8: TopTools_IndexedMapOfShape is gone
+    monkeypatch.setitem(sys.modules, "OCP", ocp8)
+    monkeypatch.setitem(sys.modules, "OCP.TopTools", types.ModuleType("OCP.TopTools"))
+    with pytest.raises(ImportError, match=r"not supported.*cadquery-ocp>=7.8,<8.*STL"):
+        load_step(b"ISO-10303-21;\n")
+    with pytest.raises(ValueError, match=r"not supported"):
+        Store(data_dir).add_mesh(b"ISO-10303-21;\n", "part.step")
+
+
+def test_step_extra_excludes_opencascade_8():
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    extras = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    assert extras["optional-dependencies"]["step"] == ["cadquery-ocp>=7.8,<8"]
+
+
 # ---- core loader --------------------------------------------------------------------------------
 
 

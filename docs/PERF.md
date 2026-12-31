@@ -239,7 +239,11 @@ breakdowns: the smoother's upper eigenvalue bound came from a 4-step power itera
 previous solve's vector, which gets stuck on a moving solid/void boundary and underestimated λmax by up to
 2x, making the V-cycle indefinite. The bound is now 8 Lanczos steps from a fixed random start on every
 refresh (≥ 0.967x the true λmax over 170 recorded matrices; the cycle needs ≥ 0.826x). Cost: about +5 % per
-iteration at 100k elements (1.37-1.39 → 1.44-1.50 s). Fallbacks inside `solve`: restart from zero →
+iteration at 100k elements (1.37-1.39 → 1.44-1.50 s). Since v0.4 level 0 (the finest grid) skips its Lanczos
+steps for nu ≤ 0.35 (`fem.LEVEL0_BOUND_MAX_NU`) and uses the constant bound `fem.jacobi_lmax_bound(nu)` =
+λmax(diag(KE)⁻¹ KE) of one hex8 (5.32 at nu 0.3), which bounds λmax(D⁻¹K) from above for any density field
+(CG +1.3 % at nu 0.3, +3.5 % at 0.35, for 8 fewer SpMVs per refresh); above 0.35 the bound is too loose and level
+0 keeps Lanczos. Coarser levels always use Lanczos. Fallbacks inside `solve`: restart from zero →
 Gershgorin bounds (`gmg-safe`) → Jacobi-PCG, each tagged in `SolveInfo.method`. The replayed failure is
 `tests/data/lbracket_gmg_breakdown.npz` (`tests/test_solver.py`).
 
@@ -451,10 +455,14 @@ the run itself), showed where the time goes:
   slender domains 26-43 (cantilevers 120x16x24 / 120x24x16 / 120x30x12, footbridge
   122x17x26 at vf 0.12 and 0.03, drone arm 122x32x14), 62 for the 102k footbridge, and still
   rising at the end of the window (footbridge 43k: 19 -> 46 within 20 iterations).
+- Each extra load case costs 0.6 of the first (`fem._CASE_SHARE`: the multigrid set-up is
+  shared; compact 24k cantilevers measured x3.04 and x2.49 for 4 cases against x2.62 estimated,
+  the 40x30x25 box's CG count gives 0.61 per extra case).
 - Thin parts below ~50k elements end up on the banded Cholesky (auto switches when CG gets
   more expensive than one factorization): extra load cases are then nearly free.
 - stress_limit costs x2.2 (FSAE upright, 4 cases: 1.82 -> 3.70 s/it, the verifier measured
-  1.69 -> 3.76), mma alone ~x1.05, the overhang filter x1.3 (bike mount: CG 7 -> 9 per case,
+  1.69 -> 3.76; measured before the adjoint solve reused the forward solve's multigrid set-up,
+  so it is now somewhat pessimistic), mma alone ~x1.05, the overhang filter x1.3 (bike mount: CG 7 -> 9 per case,
   1.94 -> 2.52 CPU-s/it). Heaviside and continuation did not change the cost measurably
   (x1.1 is kept for heaviside).
 - The first iteration costs 1-5 normal iterations (pattern, multigrid set-up, cold CG start;
@@ -463,7 +471,7 @@ the run itself), showed where the time goes:
 `fem.estimate_seconds_per_iter(n, n_cases, stress=, overhang=, projection=, mma=, extent=,
 volfrac=)` keeps the box table as the one-case base and multiplies it by
 
-    0.1 + 0.9 * min(n_cases * cg, band)    (x2.2 stress, else x1.1 mma; x1.3 overhang; x1.1 heaviside)
+    0.1 + 0.9 * min((1 + 0.6 * (n_cases - 1)) * cg, band)    (x2.2 stress, else x1.1 mma; x1.3 overhang; x1.1 heaviside)
     cg   = min(6, (1 + 0.3 * (n / 30k)^0.3 * max(0, slender - 2)) * (1 + 0.8 * (0.3 - clip(vf, 0.05, 0.3)) / 0.3))
     band = (BAND_US_PER_BW * bw - BAND_US_OFFSET) / (GMG_US_PER_IT * 14),  bw = 6 x cross-section nodes
 

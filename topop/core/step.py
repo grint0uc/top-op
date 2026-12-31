@@ -165,11 +165,28 @@ def facet_triangles(
 # ---- OpenCascade --------------------------------------------------------------------------------
 
 
+UNSUPPORTED_OCC_HINT = (
+    "this OpenCascade (cadquery-ocp {version}) is not supported: STEP import needs "
+    'cadquery-ocp 7.8 or 7.9 (`pip install "cadquery-ocp>=7.8,<8"`, or reinstall '
+    '"topop[step]"). Or export the part from your CAD as STL, 3MF or OBJ and load that instead'
+)
+
+
 def _require_occ() -> None:
     try:
         import OCP  # noqa: F401
     except ImportError as exc:
         raise ImportError(INSTALL_HINT) from exc
+    try:  # OCP 8 moved or dropped some of the classes used here
+        from OCP.TopTools import TopTools_IndexedMapOfShape  # noqa: F401
+    except ImportError as exc:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            v = version("cadquery-ocp")
+        except PackageNotFoundError:
+            v = "unknown version"
+        raise ImportError(UNSUPPORTED_OCC_HINT.format(version=v)) from exc
 
 
 def _read_shape(src: str | bytes | os.PathLike):

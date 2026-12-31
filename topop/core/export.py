@@ -49,6 +49,22 @@ def density_to_mesh(
     return mesh
 
 
+def pad_outside(rho: np.ndarray, active: np.ndarray) -> np.ndarray:
+    """`rho` with every inactive cell next to the design set to its densest face-neighbour in
+    the design. The iso-surface of the active cells alone stops up to h/2 short of the CAD wall
+    where a wall cuts a cell whose center is outside the design (a bore wider than drawn); padded,
+    it reaches past the wall wherever material touches it, and a trim to the design clips it back
+    to the exact wall. Only for a surface that is then trimmed: untrimmed it is a voxel too fat."""
+    from scipy import ndimage
+
+    rho = np.asarray(rho, dtype=np.float32)
+    active = np.asarray(active, dtype=bool)
+    # face neighbours only: a cell reached across an edge or corner adds detached slivers
+    cross = ndimage.generate_binary_structure(3, 1)
+    grown = ndimage.grey_dilation(np.where(active, rho, 0.0), footprint=cross, mode="constant")
+    return np.where(active, rho, grown).astype(np.float32)
+
+
 def to_stl_bytes(mesh: trimesh.Trimesh, header: str | None = None) -> bytes:
     """Binary STL; `header` (printable ASCII, cut to 80 bytes, space-padded) replaces the
     all-zero 80-byte header. A header must not start with "solid" (readers take that for ASCII)."""
@@ -97,6 +113,92 @@ def trim_to_design(
     if not _closed(out) or not out.volume > 0:
         return result, ["not trimmed to the design: the intersection is empty or not watertight"]
     return out, []
+
+
+def _outward(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    if mesh.volume < 0:  # inside-out but closed: manifold needs outward normals
+        mesh = mesh.copy()
+        mesh.invert()
+    return mesh
+
+
+def _within(mesh: trimesh.Trimesh, design: trimesh.Trimesh, tol: float) -> bool:
+    """Every vertex and surface sample of `mesh` is inside `design` or within `tol` of it."""
+    lo, hi = design.bounds
+    if (mesh.bounds[0] < lo - tol).any() or (mesh.bounds[1] > hi + tol).any():
+        return False
+    pts = np.vstack([mesh.vertices, trimesh.sample.sample_surface(mesh, 2000, seed=0)[0]])
+    out = pts[~design.contains(pts)]
+    for s in range(0, len(out), 256):  # nearest-triangle queries are slow: stop at the first miss
+        if float(trimesh.proximity.closest_point(design, out[s : s + 256])[1].max()) > tol:
+            return False
+    return True
+
+
+def trim_to_zones(
+    result: trimesh.Trimesh,
+    design: trimesh.Trimesh,
+    keep_in: Sequence[tuple[str, trimesh.Trimesh]] = (),
+    keep_out: Sequence[tuple[str, trimesh.Trimesh]] = (),
+    keep_open: Sequence[trimesh.Trimesh] = (),
+    tol: float = 0.0,
+) -> tuple[trimesh.Trimesh, list[str]]:
+    """(result ∩ (design ∪ (keep-ins − keep_open))) − keep-outs: `trim_to_design` that keeps
+    keep-in bodies reaching outside the design (a boss, a pad) and clears keep-out clearances of
+    sub-voxel lips. `keep_open` (the design's bores) is never filled by a keep-in. A keep-in
+    that lies inside the design or within `tol` of it (a voxel mesh of result regions) adds only
+    its staircase outside the design and is left out of the union. Never raises; a zone that is
+    not closed or whose boolean fails is skipped with a warning naming it (`label`), a failed
+    design trim returns `result` unchanged plus the reason."""
+    warnings: list[str] = []
+    target = design
+    if _closed(design) and keep_in:
+        holes = [_outward(m) for m in keep_open if _closed(m)]
+        for label, mesh in keep_in:
+            why = "is not watertight" if not _closed(mesh) else ""
+            if not why and _within(mesh, design, tol):
+                continue
+            if not why:
+                try:
+                    body = _outward(mesh)
+                    lo, hi = body.bounds
+                    cut = [
+                        b for b in holes if (b.bounds[0] < hi).all() and (b.bounds[1] > lo).all()
+                    ]
+                    if cut:
+                        body = trimesh.boolean.difference([body, *cut], engine="manifold")
+                        if not len(body.faces):
+                            continue  # a plug inside a bore: the trim leaves the bore open
+                    union = trimesh.boolean.union([_outward(target), body], engine="manifold")
+                except Exception as exc:  # noqa: BLE001 - engine errors have no common base
+                    why = f"failed a boolean ({type(exc).__name__})"
+                else:
+                    if _closed(union) and union.volume > 0:
+                        target = union
+                    else:
+                        why = "failed a boolean (empty or open union)"
+            if why:
+                warnings.append(
+                    f"keep-in {label} {why}: the trim keeps it only where it is inside the design"
+                )
+    out, failed = trim_to_design(result, target)
+    if failed:
+        return result, failed
+    for label, mesh in keep_out:
+        why = "is not watertight" if not _closed(mesh) else ""
+        if not why:
+            try:
+                diff = trimesh.boolean.difference([out, _outward(mesh)], engine="manifold")
+            except Exception as exc:  # noqa: BLE001
+                why = f"failed a boolean ({type(exc).__name__})"
+            else:
+                if _closed(diff) and diff.volume > 0:
+                    out = diff
+                else:
+                    why = "failed a boolean (empty or open difference)"
+        if why:
+            warnings.append(f"keep-out {label} {why}: not subtracted from the trimmed part")
+    return out, warnings
 
 
 def mesh_bodies(mesh: trimesh.Trimesh, h: float) -> tuple[trimesh.Trimesh, dict]:

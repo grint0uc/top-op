@@ -15,12 +15,14 @@ from functools import partial
 
 import numpy as np
 import scipy.sparse as sp
+from scipy import ndimage
 from scipy.sparse.csgraph import connected_components
 
 from topop.core.fem import Assembler, rigid_body_modes, von_mises
 from topop.core.filters import DensityFilter, heaviside
 from topop.core.mma import MMA
 from topop.core.problem import (
+    Grid,
     IterationInfo,
     Problem,
     ProgressCallback,
@@ -28,7 +30,7 @@ from topop.core.problem import (
     RunParams,
     SymmetryPlane,
 )
-from topop.core.solver import LinearSolver
+from topop.core.solver import DIRECT_MAX_DOFS, LinearSolver
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +52,10 @@ SYMMETRY_WARN_FRACTION = 0.05
 RETRY_RESIDUAL = 1e-3  # re-solve from zero when a warm-started solve ends above this residual
 MMA_FEAS_TOL = 1e-3  # MMA converges only once every constraint g_i <= this
 STRESS_FEAS_TOL = 0.01
+SOLID_THRESHOLD = 0.5  # the export cut: OptimizeResult.solid_* describe rho >= this
+GREY_BAND = (0.1, 0.9)  # OptimizeResult.grey_fraction: free cells strictly inside this band
+# solid compliance above this x the grey one: a load or support lost its material at the cut
+SOLID_BROKEN_RATIO = 10.0
 
 # Automatic conditioning of the stress-constrained path (docs/STRESS.md). Used only when
 # params.stress_limit is set: the compliance-only OC and MMA paths never read these.
@@ -159,6 +165,27 @@ def _am_filter(active: np.ndarray, direction):
 
 
 @dataclass
+class OptimizeResult(Result):
+    """`Result` plus end-of-run numbers of the returned design (one extra FE solve each).
+
+    Displacements are nodal |u| maxima over load cases. `solid_*` describe the design cut at
+    SOLID_THRESHOLD (full E, Emin elsewhere; cells under loaded nodes kept), i.e. the exported
+    part; `solid_broken` = that cut lost a load path (compliance > SOLID_BROKEN_RATIO x the grey
+    one; solid_* are then None); `solid_unconverged` = its iterative solve did not converge
+    (solid_* None as well).
+    """
+
+    compliance: float | None = None  # penalised (grey) compliance of the returned design
+    max_displacement: float | None = None
+    solid_compliance: float | None = None
+    solid_case_compliance: tuple[float, ...] | None = None
+    solid_max_displacement: float | None = None
+    solid_broken: bool = False
+    solid_unconverged: bool = False  # the iterative solve of the cut missed its tolerance
+    grey_fraction: float | None = None
+
+
+@dataclass
 class Responses:
     """Responses at one physical density; gradients are with respect to x[free]."""
 
@@ -201,6 +228,7 @@ class SimpModel:
             "prolongators": asm.prolongators,
             "ordering": asm.band_ordering,
             "adaptive_tol": ADAPTIVE_TOL,
+            "level0_lmax": asm.level0_lmax,
             **(solver_options or {}),
         }
         self.solver = LinearSolver(params.solver, **opts)
@@ -251,12 +279,21 @@ class SimpModel:
         xt[self.free] = x_free
         return float(self.physical(xt)[self.free].mean())
 
-    def solve(self, K, F: np.ndarray, x0: np.ndarray | None, change: float | None) -> np.ndarray:
-        U, info = self.solver.solve(K, F, x0=x0, rigid_modes=self.rigid, change=change)
+    def solve(
+        self,
+        K,
+        F: np.ndarray,
+        x0: np.ndarray | None,
+        change: float | None,
+        same_matrix: bool = False,
+    ) -> np.ndarray:
+        """`same_matrix`: K is unchanged since the last solve (reuse the solver set-up)."""
+        kw = {"rigid_modes": self.rigid, "change": change}
+        U, info = self.solver.solve(K, F, x0=x0, same_matrix=same_matrix, **kw)
         if x0 is not None and info.residual > max(RETRY_RESIDUAL, 10 * info.rtol):
             # a warm-started multigrid CG can break down on extreme density contrast (the
             # preconditioner loses definiteness); a cold start recovers
-            U, info = self.solver.solve(K, F, x0=None, rigid_modes=self.rigid, change=change)
+            U, info = self.solver.solve(K, F, x0=None, same_matrix=same_matrix, **kw)
         return U
 
     def _to_free(self, g_active: np.ndarray) -> np.ndarray:
@@ -318,19 +355,80 @@ class SimpModel:
         # adjoint: K lam = d pn / d U, d pn / d rho += -lam^T (dK/d rho) u
         rhs = asm.von_mises_gradient(sigma, t * rho_q[None, :])
         rhs = rhs.reshape(asm.F_free.shape)
-        L = self.L = self.solve(K, rhs, self.L, change)
+        # same K as the forward solve of `evaluate`: reuse its multigrid hierarchy / band factor
+        L = self.L = self.solve(K, rhs, self.L, change, same_matrix=True)
         indirect = -dE * asm.element_cross_energies(U, L)
         r.dpn = self._to_free(direct + indirect)
 
     def stress_field(self, xp: np.ndarray, penal: float) -> np.ndarray:
-        """Full-grid relaxed von Mises (max over load cases) of `xp`: one more FE solve."""
+        """Full-grid relaxed von Mises (max over load cases) of `xp`: one more FE solve.
+
+        The displacement is kept in `self.U` (`final_numbers` reads it)."""
         xe = xp.ravel()[self.eids]
         K = self.asm.assemble(self.Emin + xe**penal * (self.E0 - self.Emin))
-        U = self.solve(K, self.asm.F_free, self.U, None)
+        U = self.U = self.solve(K, self.asm.F_free, self.U, None)
         vm = von_mises(self.asm.element_stress(U)).reshape(-1, self.eids.size)
         out = np.zeros(self.problem.grid.nel)
         out[self.eids] = xe**STRESS_Q * vm.max(axis=0)
         return out.reshape(self.shape)
+
+    def max_displacement(self, U: np.ndarray) -> float:
+        u = self.asm.expand(U).reshape(self.asm.n_dof // 3, 3, -1)
+        return float(np.linalg.norm(u, axis=1).max(initial=0.0))
+
+    def final_numbers(self, xp: np.ndarray) -> dict:
+        """OptimizeResult fields for `xp`, right after `stress_field(xp, ...)` (uses self.U)."""
+        grey = (xp > GREY_BAND[0]) & (xp < GREY_BAND[1]) & self.free
+        out: dict = {"grey_fraction": float(grey.sum() / max(self.n_free, 1))}
+        if self.U is None:
+            return out
+        F = self.asm.F_free
+        c_grey = float(np.sum(F * self.U))
+        out["compliance"] = c_grey
+        out["max_displacement"] = self.max_displacement(self.U)
+        xe = (xp.ravel()[self.eids] >= SOLID_THRESHOLD).astype(np.float64)
+        # cells under a loaded node count as solid: a load on the part's skin next to the cut
+        # would otherwise act on void (the solid checks report such loads separately)
+        loaded = np.any(self.asm.F.reshape(self.asm.n_dof, -1) != 0, axis=1)
+        xe[loaded[self.asm.edof].any(axis=1)] = 1.0
+        K = self.asm.assemble(self.Emin + xe * (self.E0 - self.Emin))
+        try:
+            U = self._solid_solve(K, F)
+        except np.linalg.LinAlgError:  # a floating piece: as good as no load path
+            out["solid_broken"] = True
+            return out
+        if U is None:
+            out["solid_unconverged"] = True
+            return out
+        cc = np.atleast_1d(np.sum(F * U, axis=0))
+        # F.U <= 0 cannot come from an SPD K: a numerically singular one (float32 cannot hold the
+        # Emin / E contrast of a floating piece)
+        bad = not np.isfinite(cc).all() or (cc <= 0).any()
+        if bad or cc.sum() > SOLID_BROKEN_RATIO * c_grey:
+            out["solid_broken"] = True
+            return out
+        out["solid_compliance"] = float(cc.sum())
+        out["solid_case_compliance"] = tuple(float(v) for v in cc)
+        out["solid_max_displacement"] = self.max_displacement(U)
+        return out
+
+    def _solid_solve(self, K, F: np.ndarray) -> np.ndarray | None:
+        """U of the solid cut; None when the iterative solve misses its tolerance.
+
+        The cut is far worse conditioned than the grey field (Emin next to full E, floating
+        pieces), so a small system goes to a direct solve (which raises LinAlgError on a
+        singular one); above DIRECT_MAX_DOFS the run's solver must reach its residual."""
+        if self.asm.n_free <= DIRECT_MAX_DOFS:
+            solver = LinearSolver("direct", ordering=self.asm.band_ordering)
+            return solver.solve(K, F)[0]
+        U, info = self.solver.solve(K, F, x0=None, rigid_modes=self.rigid)
+        if not info.residual <= max(RETRY_RESIDUAL, 10 * info.rtol):
+            log.warning(
+                "solid-cut solve did not converge (relative residual %.1e): no solid compliance",
+                info.residual,
+            )
+            return None
+        return U
 
 
 class Symmetry:
@@ -573,6 +671,34 @@ def _plateau(window: list[IterationInfo]) -> bool:
     return max(0.0, -slope) * PLATEAU_AHEAD < PLATEAU_RTOL * abs(c[-1])
 
 
+def resample_density(
+    rho: np.ndarray,
+    grid: Grid,
+    active: np.ndarray,
+    new_grid: Grid,
+    fill: float,
+) -> np.ndarray:
+    """Trilinear resample of a density on `grid` (0 off `active`) onto `new_grid`'s element
+    centers in world coordinates (a warm start `x0`). Only active old cells contribute (the
+    weights are renormalized, so the part's skin does not fade); `fill` where none is near."""
+    # one ring of empty cells: points up to a cell beyond the outer centers still interpolate
+    act = np.pad(np.asarray(active, dtype=np.float64), 1)
+    vals = np.pad(np.where(active, np.asarray(rho, dtype=np.float64), 0.0), 1)
+    axes = [
+        (new_grid.origin[a] + new_grid.h * (np.arange(new_grid.shape[a]) + 0.5) - grid.origin[a])
+        / grid.h
+        + 0.5
+        for a in range(3)
+    ]
+    coords = np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
+    num = ndimage.map_coordinates(vals, coords, order=1, mode="constant", cval=0.0)
+    den = ndimage.map_coordinates(act, coords, order=1, mode="constant", cval=0.0)
+    out = np.full(den.shape, float(fill))
+    ok = den > 1e-6
+    out[ok] = np.clip(num[ok] / den[ok], 0.0, 1.0)
+    return out.reshape(new_grid.shape)
+
+
 def optimize(
     problem: Problem,
     params: RunParams,
@@ -581,7 +707,7 @@ def optimize(
     cancel: Callable[[], bool] | None = None,
     *,
     solver_options: dict | None = None,
-) -> Result:
+) -> OptimizeResult:
     """SIMP with OC (volume constraint only) or MMA (volume and optional stress constraint).
 
     `solver_options` are extra `LinearSolver` keyword arguments (tests, benchmarks).
@@ -786,5 +912,13 @@ def optimize(
     if warn:
         message = f"{warn}; {message}" if message else warn
     # the returned design moved since the last solve: its stress needs one more solve
-    stress = model.stress_field(xp, p) if history and status != "error" else None
-    return Result(rho=xp, history=history, status=status, message=message, stress=stress)
+    stress, extra = None, {}
+    if history and status != "error":
+        stress = model.stress_field(xp, p)
+        try:
+            extra = model.final_numbers(xp)
+        except Exception:  # derived numbers must never fail a finished run
+            log.exception("final displacement / solid compliance solve failed")
+    return OptimizeResult(
+        rho=xp, history=history, status=status, message=message, stress=stress, **extra
+    )

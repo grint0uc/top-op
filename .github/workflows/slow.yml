@@ -49,3 +49,42 @@ jobs:
             pytest-perf.txt
           if-no-files-found: ignore
           retention-days: 30
+
+  # what a new `uvx` / `pip install "topop[step]"` user gets: the newest versions pyproject allows,
+  # not uv.lock. Catches a dependency release that breaks top-op before users report it.
+  newest-deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UV_LOCKED: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+
+      - name: Upgrade the lock to the newest allowed versions (not committed)
+        run: uv lock --upgrade && git diff --stat uv.lock
+
+      - name: Python dependencies (dev groups + STEP import extra, upgraded)
+        run: uv sync --all-groups --extra step
+
+      - name: Fast tests on the newest dependencies
+        # plugin/constraints.txt matches the committed lock, not this upgraded one
+        run: >-
+          uv run pytest -q -m "not slow"
+          --deselect tests/test_plugin_launcher.py::test_constraints_match_uv_lock
+          2>&1 | tee pytest-newest.txt
+
+      - name: Upload pytest output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-newest-deps
+          path: pytest-newest.txt
+          if-no-files-found: ignore
+          retention-days: 30

@@ -26,7 +26,8 @@
       "args": ["run", "--directory", "${__dirname}", "--no-dev", "--frozen", "topop", "mcp"],
       "env": {
         "TOPOP_LICENSE_KEY": "${user_config.licence_key}",
-        "TOPOP_DATA_DIR": "${user_config.data_dir}"
+        "TOPOP_DATA_DIR": "${user_config.data_dir}",
+        "TOPOP_PORT": "${user_config.viewer_port}"
       }
     }
   },
@@ -62,6 +63,15 @@
       "description": "Where top-op keeps uploaded meshes, projects and run results.",
       "required": false,
       "default": "${HOME}/.cache/topop"
+    },
+    "viewer_port": {
+      "type": "number",
+      "title": "Viewer port",
+      "description": "First local port tried for the browser viewer. top-op moves to the next free port by itself when another program holds it.",
+      "required": false,
+      "default": 8000,
+      "min": 1024,
+      "max": 65535
     }
   }
 }

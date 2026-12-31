@@ -8,12 +8,17 @@
 #   a new folder and switches only once it runs, so a failed update never breaks the next start;
 # - a changed source (plugin update pinning a new tag) is installed the same way, right away,
 #   in the background; the start after that runs it.
+# - installs pin the Python and dependency versions CI tests (constraints.txt, exported from
+#   uv.lock); if that fails (the source moved past them), the newest versions are installed.
+# - an install is used only once its Python imports top-op's MCP server, numpy, scipy and trimesh.
 # stdout is the MCP channel: every message from this script goes to stderr.
 set -eu
 
 UV_VERSION=0.11.32
 SRC="${TOPOP_PLUGIN_SOURCE:-https://github.com/grint0uc/top-op/archive/refs/heads/main.tar.gz}"
 REFRESH_MINUTES="${TOPOP_REFRESH_MINUTES:-1440}"
+PYTHON_VERSION="${TOPOP_PLUGIN_PYTHON:-3.13}" # the Python CI tests with (uv.lock has its wheels)
+CONSTRAINTS="${TOPOP_PLUGIN_CONSTRAINTS:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/constraints.txt}"
 
 case "$(uname -s)" in
   # Git Bash started as a plain sh may put C:\Windows\System32 (find.exe, sort.exe) first
@@ -165,6 +170,28 @@ env_bin() {
   return 1
 }
 
+env_python() {
+  for p in "$data/envs/$1/tools/topop/bin/python" "$data/envs/$1/tools/topop/Scripts/python.exe"; do
+    if [ -x "$p" ]; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+# env id: does what `topop mcp` needs import there (not just the CLI, which imports little)?
+env_works() {
+  ew_bin=$(env_bin "$1") && "$ew_bin" --help >/dev/null 2>&1 && ew_py=$(env_python "$1") &&
+    "$ew_py" -c 'import numpy, scipy, trimesh, topop.mcp_server' >/dev/null 2>&1
+}
+
+# uv tool install of top-op into env dir $1; extra uv options follow
+tool_install() {
+  ti_dir=$1
+  shift
+  UV_TOOL_DIR="$ti_dir/tools" UV_TOOL_BIN_DIR="$ti_dir/bin" \
+    "$UV" tool install --force --refresh-package topop --python "$PYTHON_VERSION" "$@" \
+    --from "$SRC" topop >&2
+}
+
 current_id() { cat "$data/current" 2>/dev/null; }
 
 # the archive's ETag (empty if unknown), so an unchanged source is not installed again
@@ -174,15 +201,23 @@ remote_etag() {
     tr -d '\r' | awk 'tolower($1) == "etag:" { e = $2 } END { print e }'
 }
 
-# installs top-op into a new env folder; switches `current` to it once `topop --help` runs there.
+# installs top-op with the tested versions (else the newest) into a new env folder
+tool_install_pinned() {
+  if [ -f "$CONSTRAINTS" ]; then
+    tool_install "$1" --constraints "$CONSTRAINTS" && return 0
+    say "installing the tested dependency versions failed; trying the newest ones"
+    rm -rf "$1"
+  fi
+  tool_install "$1"
+}
+
+# installs top-op into a new env folder; switches `current` to it once it passes env_works.
 # $1: the archive's ETag as seen just before (empty: unknown, the next refresh installs again)
 install_env() {
   ie_tag=${1:-}
   ie_id="$(now).$$"
   ie_dir="$data/envs/$ie_id"
-  if UV_TOOL_DIR="$ie_dir/tools" UV_TOOL_BIN_DIR="$ie_dir/bin" \
-    "$UV" tool install --force --refresh-package topop --from "$SRC" topop >&2 &&
-    ie_bin=$(env_bin "$ie_id") && "$ie_bin" --help >/dev/null 2>&1 &&
+  if tool_install_pinned "$ie_dir" && env_works "$ie_id" &&
     printf '%s\n' "$SRC" >"$ie_dir/source" && printf '%s\n' "$ie_tag" >"$ie_dir/etag"; then
     ie_prev=$(current_id || true)
     if printf '%s\n' "$ie_id" >"$data/current.$$" && mv -f "$data/current.$$" "$data/current"; then
@@ -261,4 +296,4 @@ if bin=$(env_bin "$(cat "$data/previous" 2>/dev/null)"); then
   say "could not install top-op; starting the previous copy"
   exec "$bin" mcp
 fi
-die "could not install top-op (network down, or uv could not get Python 3.12+; see above); restart to try again, the next try keeps what finished downloading"
+die "could not install top-op (network down, or uv could not get Python $PYTHON_VERSION; see above); restart to try again, the next try keeps what finished downloading"

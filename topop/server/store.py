@@ -21,19 +21,28 @@ import numpy as np
 import trimesh
 from fastapi import Request
 
-from topop.core.export import from_npz_bytes, to_npz_bytes, trim_to_design
+from topop.core.export import (
+    density_to_mesh,
+    from_npz_bytes,
+    pad_outside,
+    to_npz_bytes,
+    trim_to_zones,
+)
+from topop.core.loads import Bore, find_bores
 from topop.core.problem import Grid
 from topop.core.selection import compute_facets
 from topop.core.selection import facet_faces as mesh_facet_faces
 from topop.core.step import META_FACETS, StepMesh, facet_triangles, is_step, load_step
 from topop.core.voxelize import load_mesh, mesh_info
 from topop.server.build import (
+    DESIGN,
     BuiltDomain,
     BuiltProblem,
     build_domain_from_project,
     domain_key,
     load_force_magnitudes,
     load_project_meshes,
+    zone_labels,
 )
 from topop.server.schemas import MeshInfo, Project, ProjectIn, RunExport, RunInfo
 
@@ -559,23 +568,134 @@ class Store:
         """The run's design mesh in world space (for the ghosted result preview)."""
         built = rec.built
         if built is not None:
-            return built.meshes_world.get("design")
+            return built.meshes_world.get(DESIGN)
         try:
             meshes = load_project_meshes(
                 rec.project.model_copy(update={"ref_models": []}), self.get_mesh
             )
         except (NotFoundError, ValueError):
             return None
-        return meshes.get("design")
+        return meshes.get(DESIGN)
+
+    def run_meshes(self, rec: RunRecord) -> dict | None:
+        """World meshes of the run's project (design + "ref:<id>"), None if the design is gone; a
+        missing reference mesh is left out (its zone is then not kept by a trim)."""
+        built = rec.built
+        if built is not None:
+            return built.meshes_world
+        try:
+            return load_project_meshes(rec.project, self.get_mesh)
+        except (NotFoundError, ValueError):
+            pass
+        try:
+            meshes = load_project_meshes(
+                rec.project.model_copy(update={"ref_models": []}), self.get_mesh
+            )
+        except (NotFoundError, ValueError):
+            return None
+        for ref in rec.project.ref_models:
+            try:
+                one = rec.project.model_copy(update={"ref_models": [ref]})
+                meshes.update(load_project_meshes(one, self.get_mesh))
+            except (NotFoundError, ValueError):
+                continue
+        return meshes
+
+    def design_bores(
+        self, mesh_id: str | None, world: trimesh.Trimesh
+    ) -> list[tuple[list[int], np.ndarray, Bore]]:
+        """([facet ids], triangle ids, bore) of each hole of the design: `find_bores` over its
+        cylinder facets (ids as S# numbers them); [] when the raw mesh is gone."""
+        from topop import entities as ent  # entities imports this module
+
+        try:
+            raw = self.get_mesh(mesh_id) if mesh_id else None
+            facets = self.mesh_facets(mesh_id, ent.FACET_ANGLE)[0] if raw else []
+        except (NotFoundError, ValueError):
+            return []
+        if raw is None or len(raw.faces) != len(world.faces):
+            return []
+        cyl = [int(f["id"]) for f in facets if f.get("kind") == "cylinder"]
+        if not cyl:
+            return []
+        labels = ent.face_to_facet(raw)
+        groups = [np.flatnonzero(labels == k) for k in cyl]
+        return [
+            ([cyl[g] for g in b.groups], np.concatenate([groups[g] for g in b.groups]), b)
+            for b in find_bores(world, groups)
+        ]
+
+    def auto_trim(self, rec: RunRecord) -> tuple[bool, list[str]]:
+        """(trim by default?, why not): trim when the design mesh is watertight."""
+        meshes = self.run_meshes(rec)
+        design = None if meshes is None else meshes.get(DESIGN)
+        if design is not None and design.is_watertight:
+            return True, []
+        if design is None:
+            why = (
+                "not trimmed to the design (the design mesh is not available): the STL is the "
+                "voxel surface, so holes come out narrower and faces stepped by up to one voxel"
+            )
+            return False, [why]
+        why = (
+            "not trimmed to the design (the design mesh is not watertight): the STL is the voxel "
+            "surface, so holes come out narrower and faces stepped by up to one voxel"
+        )
+        return False, [why]
+
+    def result_surface(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Grid,
+        active: np.ndarray,
+        threshold: float,
+        smooth: int,
+        trim: bool | None,
+    ) -> tuple[trimesh.Trimesh, list[str], bool]:
+        """(iso-surface of `rho`, warnings, trim attempted): the surface of every export and
+        preview. `trim` None = `auto_trim`. A trimmed surface is meshed from `pad_outside(rho)`,
+        so walls the material reaches (bores, faces) come out at the CAD wall; when the trim
+        fails, the plain voxel surface is returned with the reason. An empty mesh = no material
+        above `threshold` (ValueError if threshold <= 0)."""
+        auto: list[str] = []
+        if trim is None:
+            trim, auto = self.auto_trim(rec)
+        if not trim:
+            return density_to_mesh(rho, grid, threshold, smooth), auto, False
+        padded = density_to_mesh(pad_outside(rho, active), grid, threshold, smooth)
+        out, warnings = self.trim_result(rec, padded, grid.h)
+        if any(w.startswith("not trimmed") for w in warnings):
+            return density_to_mesh(rho, grid, threshold, smooth), warnings, True
+        return out, warnings, True
 
     def trim_result(
-        self, rec: RunRecord, mesh: trimesh.Trimesh
+        self, rec: RunRecord, mesh: trimesh.Trimesh, h: float
     ) -> tuple[trimesh.Trimesh, list[str]]:
-        """`mesh` intersected with the run's world-space design mesh, plus why it could not be."""
-        design = self.design_world(rec)
+        """`mesh` ∩ (design ∪ keep-ins) − keep-outs in world space (`trim_to_zones`), plus why
+        it could not be: the design's bores stay open and keep-ins within one voxel `h` of the
+        design add no staircase. The one trim of every export (MCP, CLI, REST)."""
+        meshes = self.run_meshes(rec)
+        design = None if meshes is None else meshes.get(DESIGN)
         if design is None:
             return mesh, ["not trimmed to the design: the design mesh is not available"]
-        return trim_to_design(mesh, design)
+        zones: dict[str, list] = {"keep_in": [], "keep_out": []}
+        missing: list[str] = []
+        for ref, label in zip(rec.project.ref_models, zone_labels(rec.project), strict=True):
+            world = meshes.get(f"ref:{ref.id}")
+            if world is not None:
+                zones[ref.mode].append((label, world))
+            else:
+                missing.append(f"{ref.mode.replace('_', '-')} {label}: its mesh is gone, not used")
+        bores = []
+        if zones["keep_in"]:
+            found = self.design_bores(rec.project.design_mesh.mesh_id, design)
+            bodies = [m for _, m in zones["keep_in"]]
+            bores = [bore.through(design, bodies).volume() for _, _, bore in found]
+        out, warnings = trim_to_zones(
+            mesh, design, zones["keep_in"], zones["keep_out"], keep_open=bores, tol=h
+        )
+        return out, [*warnings, *missing]
 
 
 def store_of(app) -> Store:

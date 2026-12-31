@@ -6,8 +6,9 @@ The wall has one 12 mm through-hole along X, centered at y=30, z=35; bounding bo
 Both meshes are watertight (asserted by the generator and by `tests/test_contract.py`).
 `bracket_bosses.stl` (Ø14 rings around the two bolt holes next to the wall, through the plate) and
 `bracket_eye.stl` (Ø20 ring around the wall's Ø12 hole): keep-in zones of `bracket.json`. That case
-is bolted down through the two holes next to the wall and loaded by a pin in the Ø12 hole (+X). It
-keeps the bosses and the eye solid, keeps the holes and the cable slot empty, and leaves the rest of
+is bolted down through the two holes next to the wall and loaded by a pin in the Ø12 hole (axis X)
+that pulls down (-Z, a bearing load on the bore; a pin cannot push along its own axis). It keeps
+the bosses and the eye solid, keeps the holes and the cable slot empty, and leaves the rest of
 the plate and wall free to remove. The far pair of holes is not bolted: with clamped bores the
 near pair carries the whole load, so far bolts would only leave unconnected solid rings.
 

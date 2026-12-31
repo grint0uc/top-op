@@ -12,11 +12,23 @@ from topop.core.problem import Direction
 FFT_MIN_RMIN = 2.0  # rmin above this -> FFT convolution, else direct ndimage.convolve
 
 
-def cone_kernel(rmin: float) -> np.ndarray:
+def cone_kernel(rmin: float, shape: tuple[int, int, int] | None = None) -> np.ndarray:
+    """max(0, rmin - |d|) over offsets |d_i| <= ceil(rmin), and below shape[i] when a grid shape
+    is given (longer offsets never connect two cells of that grid: the result is the same)."""
     r = math.ceil(rmin)
-    d = np.arange(-r, r + 1, dtype=np.float64)
-    dist = np.sqrt(d[:, None, None] ** 2 + d[None, :, None] ** 2 + d[None, None, :] ** 2)
+    rs = [r] * 3 if shape is None else [min(r, max(int(n) - 1, 0)) for n in shape]
+    dx, dy, dz = (np.arange(-k, k + 1, dtype=np.float64) for k in rs)
+    dist = np.sqrt(dx[:, None, None] ** 2 + dy[None, :, None] ** 2 + dz[None, None, :] ** 2)
     return np.maximum(0.0, rmin - dist)
+
+
+def filter_bytes(shape: tuple[int, int, int], rmin: float) -> int:
+    """Peak bytes of one FFT filter pass on `shape` (padded real FFTs, kernel spectrum, output)."""
+    if rmin <= FFT_MIN_RMIN:
+        return 8 * int(np.prod(shape)) * 2
+    r = math.ceil(rmin)
+    padded = [int(n) + 2 * min(r, max(int(n) - 1, 0)) for n in shape]
+    return 40 * int(np.prod(padded))
 
 
 class DensityFilter:
@@ -28,7 +40,7 @@ class DensityFilter:
         self.shape = tuple(shape)
         self.rmin = float(rmin)
         self.active = np.asarray(active, dtype=bool).reshape(self.shape)
-        self.kernel = cone_kernel(rmin)
+        self.kernel = cone_kernel(rmin, self.shape)
         self.use_fft = rmin > FFT_MIN_RMIN
         self._mask = self.active.astype(np.float64)
         hs = self._conv(self._mask)

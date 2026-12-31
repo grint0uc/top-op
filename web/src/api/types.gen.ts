@@ -235,7 +235,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Export the result as STL (trim=true: intersected with the design mesh) */
+        /** Export the result as STL (trimmed to the design surface by default, as the MCP export) */
         get: operations["result_stl_api_runs__id__result_stl_get"];
         put?: never;
         post?: never;
@@ -517,6 +517,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/revision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cheap change stamp of a project (the viewer polls it and reloads when it changes) */
+        get: operations["get_revision_api_projects__id__revision_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/viewer-state": {
         parameters: {
             query?: never;
@@ -738,6 +755,16 @@ export interface components {
             status: string;
             /** Version */
             version: string;
+            /**
+             * App
+             * @default top-op
+             */
+            app: string;
+            /**
+             * Data Dir Id
+             * @default
+             */
+            data_dir_id: string;
         };
         /** IterationRecord */
         IterationRecord: {
@@ -2066,7 +2093,8 @@ export interface operations {
             query?: {
                 threshold?: number;
                 smooth?: number;
-                trim?: boolean;
+                /** @description Intersect with the design mesh plus keep-ins, minus keep-outs (the design's holes stay open). Default: when the design mesh is watertight, as the MCP export and `topop run` do */
+                trim?: boolean | null;
             };
             header?: never;
             path: {
@@ -2079,7 +2107,7 @@ export interface operations {
             /** @description Isosurface of the density field */
             200: {
                 headers: {
-                    /** @description Why `trim=true` left the result untrimmed (joined with '; '); absent if fine */
+                    /** @description Why the result was not trimmed (joined with '; '); absent if fine */
                     "X-Topop-Warnings"?: string;
                     [name: string]: unknown;
                 };
@@ -2321,7 +2349,8 @@ export interface operations {
             query?: {
                 threshold?: number;
                 view?: string;
-                trim?: boolean;
+                /** @description Intersect with the design mesh plus keep-ins, minus keep-outs (the design's holes stay open). Default: when the design mesh is watertight, as the MCP export and `topop run` do */
+                trim?: boolean | null;
             };
             header?: never;
             path: {
@@ -2334,7 +2363,7 @@ export interface operations {
             /** @description Offscreen render of the result */
             200: {
                 headers: {
-                    /** @description Why `trim=true` left the result untrimmed (joined with '; '); absent if fine */
+                    /** @description Why the result was not trimmed (joined with '; '); absent if fine */
                     "X-Topop-Warnings"?: string;
                     [name: string]: unknown;
                 };
@@ -2707,6 +2736,48 @@ export interface operations {
                 "application/json": components["schemas"]["SelectionIn"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_revision_api_projects__id__revision_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

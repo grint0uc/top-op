@@ -1,17 +1,19 @@
 """Headless top-op session: the one API behind `topop run`, `topop describe` and `topop mcp`.
 
 No HTTP. A `Session` wraps the same `Store` as `topop serve` (same `TOPOP_DATA_DIR` default), so
-meshes, projects and finished runs are shared between the GUI and the agent interface.
+meshes, projects and finished runs are shared between the viewer server and the agent interface.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from scipy import ndimage
 
 from topop import entities as ent
 from topop import licensing
+from topop import materials as mat
 from topop.core import solidcheck
 from topop.core.export import (
     density_to_mesh,
@@ -32,17 +35,21 @@ from topop.core.export import (
     to_stl_bytes,
     to_vti_bytes,
 )
-from topop.core.optimize import optimize
+from topop.core.loads import hole_axes
+from topop.core.optimize import STRESS_FEAS_TOL, optimize, resample_density
 from topop.core.problem import IterationInfo
-from topop.core.selection import compute_facets, node_xyz, resolved_preview
+from topop.core.selection import compute_facets, facet_faces, node_xyz, resolved_preview
 from topop.core.step import META_FACE_TO_FACET
 from topop.core.struts import StrutResult
-from topop.core.voxelize import transform_matrix
+from topop.core.voxelize import mesh_path_problem, transform_matrix
 from topop.server.build import (
     DESIGN,
+    MAX_RMIN,
+    MIN_RMIN,
     ProblemInvalid,
     build_problem,
     core_load,
+    facets_to_faces,
     load_force_magnitudes,
     load_project_meshes,
     load_summary,
@@ -51,6 +58,7 @@ from topop.server.build import (
     project_voxel_stats,
     resolve_project_selections,
     resolve_sel,
+    rmin_refusal,
 )
 from topop.server.jobs import density_frame, iteration_record, run_checks, solid_checks
 from topop.server.routes_runs import DESIGN_RGB, PREVIEW_SMOOTH, RESULT_RGB
@@ -86,6 +94,7 @@ RESULT_STATUS = {
     "error": "error",
 }
 ProgressFn = Callable[[IterationRecord], None]
+GREY_WARN = 0.15  # grey_fraction above which run numbers are flagged as approximate
 # what write_outputs writes (`topop run --out`, MCP export_files)
 OUTPUT_FILES = ("result.stl", "result.png", "result.vti", "density.npz", "run.json")
 _SELECTION = TypeAdapter(Selection)
@@ -238,8 +247,8 @@ class Session:
 
     def load_mesh(self, path: str | os.PathLike) -> MeshInfo:
         p = Path(path).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"mesh file not found: {p}")
+        if (msg := mesh_path_problem(p)) is not None:
+            raise FileNotFoundError(msg)
         info = self.store.add_mesh(p.read_bytes(), p.name, source=str(p.resolve()))
         self._paths[info.id] = str(p.resolve())
         return info
@@ -505,26 +514,167 @@ class Session:
         given = {k: v for k, v in fields.items() if v is not None}
         return spec_cls.model_validate({**current.model_dump(), **given, **dict.fromkeys(clear)})
 
-    def set_params(self, project_id: str, clear: Sequence[str] = (), **fields: Any) -> Project:
+    def set_params(
+        self,
+        project_id: str,
+        clear: Sequence[str] = (),
+        min_feature: float | None = None,
+        **fields: Any,
+    ) -> Project:
         """Merge the given `ParamsSpec` fields (None = leave unchanged). `clear` names optional
-        fields (`stress_limit`, `overhang`) to reset to None."""
+        fields (`stress_limit`, `overhang`, `min_feature`) to reset to None.
+
+        `min_feature` (mesh units, kept next to the project) sets rmin = min_feature / (2 h),
+        at least MIN_RMIN, now and after every set_grid; an explicit rmin drops it."""
+        rmin = fields.get("rmin")
+        if rmin is not None and (why := rmin_refusal(rmin)) is not None:
+            raise ValueError(why)
+        if min_feature is not None and rmin is not None:
+            raise ValueError("give rmin (voxels) or min_feature (mesh units), not both")
+        if min_feature is not None and min_feature <= 0:
+            raise ValueError("min_feature must be > 0 (pass clear=['min_feature'] to drop it)")
+        clear = list(clear)
+        drop_feature = "min_feature" in clear or rmin is not None
+        if "min_feature" in clear:
+            clear.remove("min_feature")
 
         def fn(body: ProjectIn) -> None:
             body.params = self._merge(body.params, ParamsSpec, fields, "params", clear)
 
-        return self._edit(project_id, fn)[0]
+        with self._lock, self._all_or_nothing(project_id):
+            project = self._edit(project_id, fn)[0]
+            if drop_feature:
+                self._update_extras(project_id, min_feature=None)
+            if min_feature is not None:
+                self._update_extras(project_id, min_feature=float(min_feature))
+                project = self._apply_min_feature(project_id)
+        return project
 
     def set_grid(self, project_id: str, **fields: Any) -> Project:
+        """Merge `GridSpec` fields; a stored min_feature rescales rmin to the new voxel size."""
+
         def fn(body: ProjectIn) -> None:
             body.grid = self._merge(body.grid, GridSpec, fields, "grid")
 
-        return self._edit(project_id, fn)[0]
+        with self._lock, self._all_or_nothing(project_id):
+            project = self._edit(project_id, fn)[0]
+            if self._extras(project_id).get("min_feature") is not None:
+                project = self._apply_min_feature(project_id)
+        return project
 
-    def set_material(self, project_id: str, **fields: Any) -> Project:
+    @contextmanager
+    def _all_or_nothing(self, project_id: str) -> Iterator[None]:
+        """Restore the project and its extras when the block fails half-way (e.g. the
+        voxelization behind min_feature raises after the grid was already saved)."""
+        before = self.store.get_project(project_id)
+        extras = self._extras(project_id)
+        try:
+            yield
+        except BaseException:
+            body = ProjectIn.model_validate(before.model_dump(exclude=_ENVELOPE))
+            self.store.update_project(project_id, body)
+            self._write_extras(project_id, extras)
+            raise
+
+    def min_feature(self, project_id: str) -> float | None:
+        """The physical minimum member size set with set_params(min_feature=...), else None."""
+        return self._extras(project_id).get("min_feature")
+
+    def _apply_min_feature(self, project_id: str) -> Project:
+        feature = self._extras(project_id)["min_feature"]
+        h = float(self._domain(project_id)[1].grid.h)
+        rmin = max(MIN_RMIN, feature / (2.0 * h))
+        if rmin > MAX_RMIN:
+            raise ValueError(
+                f"min_feature {feature:g} is {rmin:.4g} voxels of rmin at h = {h:.4g} (rmin = "
+                f"min_feature / (2 h)), above the {MAX_RMIN:g} a run allows: give a min_feature of "
+                f"at most {2 * h * MAX_RMIN:.4g} (mesh units), or a coarser grid"
+            )
+
         def fn(body: ProjectIn) -> None:
-            body.material = self._merge(body.material, MaterialSpec, fields, "material")
+            body.params = self._merge(body.params, ParamsSpec, {"rmin": rmin}, "params")
 
         return self._edit(project_id, fn)[0]
+
+    def set_material(
+        self,
+        project_id: str,
+        material: str | None = None,
+        yield_strength: float | None = None,
+        **fields: Any,
+    ) -> Project:
+        """Merge `MaterialSpec` fields (E, nu). `material` = a `materials.PRESETS` name (E, nu
+        and yield in N/mm/MPa; explicit E/nu win) or "custom"; `yield_strength` sets the yield
+        (same units as E). Name and yield are kept next to the project (`material`)."""
+        if yield_strength is not None and yield_strength <= 0:
+            raise ValueError("yield_strength must be > 0")
+        with self._lock:
+            project = self.store.get_project(project_id)
+            info = self.material(project_id)
+            name = info["name"]
+            ys = info.get("yield")
+            given = {k: v for k, v in fields.items() if v is not None}
+            if material is not None:
+                name, values = mat.preset(material)
+                if values is not None:
+                    given = {"E": values["E"], "nu": values["nu"], **given}
+                    ys = values["yield"]
+                elif "E" not in given and project.material.E == mat.DEFAULT_E:
+                    raise ValueError('material="custom" needs E (and yield_strength)')
+            elif given and name != mat.NOT_SET:
+                name = mat.CUSTOM  # E or nu changed by hand: no longer the preset
+            if yield_strength is not None:
+                ys = float(yield_strength)
+
+            def fn(body: ProjectIn) -> None:
+                body.material = self._merge(body.material, MaterialSpec, given, "material")
+
+            project = self._edit(project_id, fn)[0]
+            # E left at the default 1 without a yield is still no material (e.g. the defaults
+            # E=1, nu=0.3 passed explicitly): keep "not set" so displacements read as relative
+            if name == mat.NOT_SET and (project.material.E != mat.DEFAULT_E or ys is not None):
+                name = mat.CUSTOM
+            stored = {"name": name, "E": project.material.E, "nu": project.material.nu}
+            if ys is not None:
+                stored["yield"] = ys
+            if name in mat.PRESETS:
+                stored["units"] = mat.UNITS
+            self._update_extras(project_id, material=stored)
+        return project
+
+    def material(self, project_id: str) -> dict:
+        """Material of the project: name (a preset, "custom" or "not set" while E is the default
+        1), E, nu, and yield / units when known."""
+        m = self.store.get_project(project_id).material
+        return mat.resolve(self._extras(project_id).get("material"), m.E, m.nu)
+
+    def run_material(self, run_id: str) -> dict:
+        """`material` as it was for a run (the stored yield only while E and nu still match)."""
+        project = self.store.get_run(run_id).project
+        m = project.material
+        return mat.resolve(self._extras(project.id).get("material"), m.E, m.nu)
+
+    # per-project values that ProjectIn has no field for (material name/yield, min_feature)
+    def _extras_path(self, project_id: str) -> Path:
+        return self.store.root / "project_extras" / f"{project_id}.json"
+
+    def _extras(self, project_id: str) -> dict:
+        try:
+            data = json.loads(self._extras_path(project_id).read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _update_extras(self, project_id: str, **values: Any) -> None:
+        data = {**self._extras(project_id), **values}
+        self._write_extras(project_id, {k: v for k, v in data.items() if v is not None})
+
+    def _write_extras(self, project_id: str, data: dict) -> None:
+        path = self._extras_path(project_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
 
     # ---- voxelization and selections ------------------------------------------------------------
 
@@ -538,7 +688,19 @@ class Session:
     def voxel_stats(self, project_id: str) -> VoxelStats:
         """Grid statistics; warnings include loads/supports that resolve to nothing."""
         project, domain = self._domain(project_id)
-        return VoxelStats(**project_voxel_stats(project, domain))
+        stats = project_voxel_stats(project, domain)
+        cover = self._zone_cover(project, domain)
+        for row in cover:  # name the zone in the bearing error it causes
+            if row["bearing"]:
+                head = f"load {row['item'].name or row['item'].id!r}: bearing distribution"
+                stats["warnings"] = [
+                    f"{w}; {row['zone']} fills that bore" if w.startswith(head) else w
+                    for w in stats["warnings"]
+                ]
+        stats["warnings"] += [row["text"] for row in cover]
+        stats["warnings"] += self._zone_bore_fills(project, domain, cover)
+        stats["warnings"] += resolution_warnings(project, domain)
+        return VoxelStats(**stats)
 
     def boundaries(self, project_id: str) -> dict:
         """Per load/support: resolved node count and bbox (what the optimizer will actually use);
@@ -616,11 +778,16 @@ class Session:
         progress: ProgressFn | None = None,
         cancel: threading.Event | None = None,
         max_iter: int | None = None,
+        warm_start: str | None = None,
     ) -> RunInfo:
         """Optimize synchronously; the result is stored (and persisted) like a server run.
 
-        `max_iter` overrides params.max_iter for this run only. ProjectInvalid (a ValueError
-        with `.issues`) if the project is not runnable; MemoryError above the memory cap.
+        `max_iter` overrides params.max_iter for this run only. `warm_start`: None/"off" starts
+        from uniform density; a run id starts from that run's density (resampled onto this
+        grid); "auto" from the newest converged run of this project that differs only in grid
+        resolution or keep-in/keep-out zones (else cold, see `warm_source`). ProjectInvalid (a
+        ValueError with `.issues`) if the project is not runnable; MemoryError above the
+        memory cap.
         """
         project, domain = self._domain(project_id)
         if max_iter is not None:
@@ -632,7 +799,25 @@ class Session:
             built = build_problem(project, domain.meshes_world, domain)
         except ProblemInvalid as exc:
             raise ProjectInvalid(exc.issues) from exc
-        rec = self.store.new_run(project, built, VoxelStats(**built.stats))
+        src = None
+        if warm_start == "auto":
+            src = self.warm_source(project)
+        elif warm_start and warm_start != "off":
+            src = self.store.get_run(warm_start)
+        x0 = None
+        if src is not None:
+            res = self.store.run_result(src) if src.info.status in ("done", "cancelled") else None
+            if res is None and warm_start != "auto":
+                raise ValueError(f"run {src.info.id} has no density result to warm-start from")
+            if res is None:  # auto: the chosen run's result is gone or unreadable, so start cold
+                src = None
+            else:
+                rho, grid, active, _ = res
+                x0 = resample_density(rho, grid, active, built.grid, float(project.params.volfrac))
+        stats = VoxelStats(**built.stats)
+        rec = self.store.new_run(project, built, stats)
+        if src is not None:
+            self._set_warm_origin(rec.info.id, src.info.id)
         with self._run_lock:
             if rec.cancel.is_set():  # cancelled while waiting for the previous run
                 self._finish(rec, "cancelled", "cancelled while queued")
@@ -658,6 +843,7 @@ class Session:
                     built.problem,
                     built.params,
                     callback,
+                    x0=x0,
                     cancel=lambda: self._cancelled(rec, cancel),
                 )
             except MemoryError as exc:
@@ -671,16 +857,72 @@ class Session:
                 self._finish(rec, "error", f"run aborted ({type(exc).__name__})", outcome="error")
                 raise
             rho = result.rho if result.history else None
+            message = result.message
+            if src is not None:
+                note = f"warm-started from run {src.info.id}"
+                message = f"{message}; {note}" if message else note
             self._finish(
                 rec,
                 RESULT_STATUS.get(result.status, "error"),
-                result.message,
+                message,
                 time.perf_counter() - t0,
                 rho=rho,
                 outcome=result.status,
                 stress=result.stress,
+                mechanics=mechanics(result) if rho is not None else None,
             )
         return rec.snapshot()
+
+    def warm_source(self, project: Project) -> RunRecord | None:
+        """The start of an "auto" warm-started run of `project` (None = cold).
+
+        A finished, converged run of this project whose set-up (design mesh, material,
+        optimization params other than run control, loads, supports, grid and zones) is identical
+        decides it: its own start is reused (cold, or the run it was warm-started from), so the
+        same set-up gives the same result whatever ran in between. Otherwise the newest such run
+        that differs only in grid or keep-in/keep-out zones (coarse-to-fine, thicken_region /
+        add_zone); with a min_feature set, rmin follows the grid, so it may differ too. None if
+        there is none: a changed load or support makes the old layout a bad start."""
+        feature = self.min_feature(project.id)
+        key = _warm_key(project, rmin=feature is None)
+        zones = _zones_key(project)
+        compatible: RunRecord | None = None
+        for rec in reversed(self.store.list_runs()):
+            if rec.info.project_id != project.id or rec.info.status != "done":
+                continue
+            if rec.info.outcome != "converged":
+                continue
+            if _warm_key(rec.project, rmin=feature is None) != key:
+                continue
+            if feature is not None and not _rmin_follows(rec, feature):
+                continue
+            if rec.project.grid != project.grid or _zones_key(rec.project) != zones:
+                compatible = compatible or rec
+                continue
+            if rec.project.params.rmin != project.params.rmin:
+                continue
+            origin = self.warm_origin(rec.info.id)
+            if origin is None:
+                return None
+            try:
+                return self.store.get_run(origin)
+            except NotFoundError:
+                return None
+        return compatible
+
+    def warm_origin(self, run_id: str) -> str | None:
+        """Id of the run `run_id` was warm-started from (runs/{id}.warm), None if it ran cold."""
+        path = self.store.run_dir / f"{run_id}.warm"
+        try:
+            origin = path.read_text().strip()
+        except OSError:
+            return None
+        return origin or None
+
+    def _set_warm_origin(self, run_id: str, origin: str) -> None:
+        # best effort: without it a re-run of the same set-up starts cold
+        with contextlib.suppress(OSError):
+            (self.store.run_dir / f"{run_id}.warm").write_text(origin)
 
     @staticmethod
     def _cancelled(rec: RunRecord, extra: threading.Event | None) -> bool:
@@ -695,8 +937,11 @@ class Session:
         rho: np.ndarray | None = None,
         outcome: str = "cancelled",
         stress: np.ndarray | None = None,
+        mechanics: dict | None = None,
     ) -> None:
         checks = run_checks(rec, rho)
+        if mechanics:  # stored with the run record (RunInfo has no field for it)
+            checks = {**(checks or {}), "mechanics": mechanics}
         with rec.lock:
             final = rec.final = rec.info.model_copy(deep=True)
             final.status = status
@@ -730,6 +975,10 @@ class Session:
     def list_runs(self) -> list[RunInfo]:
         return [r.snapshot() for r in self.store.list_runs()]
 
+    def run_project(self, run_id: str) -> Project:
+        """The project as it was when the run started."""
+        return self.store.get_run(run_id).project
+
     def run_cases(self, run_id: str) -> list[int]:
         """Project load-case numbers of a run, in the order of its per-case lists
         (`case_compliance`, `case_stress_max`): the optimizer numbers the cases in use 0..k-1."""
@@ -759,26 +1008,39 @@ class Session:
             raise ValueError(f"run {run_id} has no density result")
         return rec, res
 
-    @staticmethod
-    def _isosurface(rho: np.ndarray, grid: Any, threshold: float, smooth: int) -> trimesh.Trimesh:
-        mesh = density_to_mesh(rho, grid, threshold, int(smooth))  # ValueError if threshold <= 0
+    def _surface(
+        self,
+        rec: RunRecord,
+        rho: np.ndarray,
+        grid: Any,
+        active: np.ndarray,
+        threshold: float,
+        smooth: int,
+        trim: bool | None,
+    ) -> tuple[trimesh.Trimesh, list[str], bool]:
+        """`Store.result_surface`; ValueError when no material is above `threshold`."""
+        mesh, warnings, tried = self.store.result_surface(
+            rec, rho, grid, active, threshold, int(smooth), trim
+        )  # ValueError if threshold <= 0
         if not len(mesh.faces):
             raise ValueError(
                 f"no material above threshold {threshold} (max density {float(np.max(rho)):.3f}); "
                 "lower the threshold"
             )
-        return mesh
+        return mesh, list(warnings), tried
 
     def export_stl(
         self,
         run_id: str,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
-        """(binary STL, warnings). `trim` intersects the surface with the design mesh; if that is
-        impossible (open mesh, failed boolean) the untrimmed surface is returned plus a warning.
+        """(binary STL, warnings). `trim` intersects the surface with the design mesh (plus
+        keep-ins, minus keep-outs: `Store.trim_result`); None = when the design mesh is watertight.
+        If that is impossible (open mesh, failed boolean) the untrimmed surface is returned plus a
+        warning.
         The 80-byte header carries the licence notice (`licensing.stl_header`)."""
         data, warnings, _ = self.export_stl_report(run_id, threshold, smooth, trim, fill_cavities)
         return data, warnings
@@ -788,7 +1050,7 @@ class Session:
         run_id: str,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
         drop_debris: bool = False,
     ) -> tuple[bytes, list[str], dict]:
@@ -797,7 +1059,7 @@ class Session:
         set solid first when `fill_cavities`), `debris_dropped` (with `drop_debris`: separate
         bodies under DEBRIS_VOXELS voxels that touch no load, support or keep-in, left out), and
         `checks` (`core.solidcheck.solid_report` of the exported density at `threshold`; None if
-        the run's meshes are gone)."""
+        the run's meshes are gone) and `trimmed` (whether the STL was trimmed)."""
         rec, (rho, grid, active, passive) = self._result(run_id)
         report: dict[str, Any] = {}
         if fill_cavities:
@@ -807,8 +1069,8 @@ class Session:
             if dropped["count"]:
                 report["debris_dropped"] = dropped
         checks = self._solid_checks(rec, rho, grid, active, passive, threshold)
-        mesh = self._isosurface(rho, grid, threshold, smooth)
-        mesh, warnings = self.store.trim_result(rec, mesh) if trim else (mesh, [])
+        mesh, warnings, trim = self._surface(rec, rho, grid, active, threshold, smooth, trim)
+        report["trimmed"] = trim and not any(w.startswith("not trimmed") for w in warnings)
         if not trim:
             warnings += self._outside_design(rec, mesh, grid.h)
         mesh, shells = mesh_bodies(mesh, grid.h)
@@ -817,22 +1079,24 @@ class Session:
         return to_stl_bytes(mesh, licensing.stl_header()), warnings, report
 
     def _outside_design(self, rec: RunRecord, mesh: trimesh.Trimesh, h: float) -> list[str]:
-        """A warning when the untrimmed voxel surface pokes out of the design mesh's bbox."""
-        try:
-            design = self.store.design_world(rec)
-        except (NotFoundError, ValueError):
-            return []
+        """A warning when the untrimmed voxel surface pokes out of the bbox of the design mesh
+        and its keep-in bodies (which a trim keeps)."""
+        meshes = self.store.run_meshes(rec)
+        design = None if meshes is None else meshes.get(DESIGN)
         if design is None or not design.is_watertight or not len(mesh.faces):
             return []  # without a watertight design trim cannot help
-        over = float(
-            np.max(np.maximum(design.bounds[0] - mesh.bounds[0], mesh.bounds[1] - design.bounds[1]))
-        )
+        lo, hi = design.bounds
+        for ref in rec.project.ref_models:
+            world = meshes.get(f"ref:{ref.id}")
+            if ref.mode == "keep_in" and world is not None and len(world.faces):
+                lo, hi = np.minimum(lo, world.bounds[0]), np.maximum(hi, world.bounds[1])
+        over = float(np.max(np.maximum(lo - mesh.bounds[0], mesh.bounds[1] - hi)))
         if over <= 0.25 * h:
             return []
         msg = (
             f"the untrimmed voxel surface reaches {over:.3g} outside the design mesh (h = {h:.3g}); "
             "it also narrows holes and fills small clearances: trim=true clips it to the CAD "
-            "surface"
+            "surface (keep-ins kept, keep-outs cleared)"
         )
         return [msg]
 
@@ -950,7 +1214,7 @@ class Session:
         )
 
     def result_stl(
-        self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool = False
+        self, run_id: str, threshold: float = 0.5, smooth: int = 0, trim: bool | None = False
     ) -> bytes:
         return self.export_stl(run_id, threshold, smooth, trim)[0]
 
@@ -959,22 +1223,22 @@ class Session:
         run_id: str,
         threshold: float = 0.5,
         view: str = "iso",
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
     ) -> tuple[bytes, list[str]]:
-        """(PNG, warnings): the result in orange over the ghosted design mesh."""
+        """(PNG, warnings): the result in orange over the ghosted design mesh (trim: as
+        `export_stl`, None = when the design mesh is watertight, as the export does)."""
         rec, (rho, grid, active, _) = self._result(run_id)
         if fill_cavities:
             rho = self._fill(rho, grid, active, threshold)[0]
         design = self.store.design_world(rec)
-        result = self._isosurface(rho, grid, threshold, PREVIEW_SMOOTH)
-        result, warnings = self.store.trim_result(rec, result) if trim else (result, [])
+        result, warnings, _ = self._surface(rec, rho, grid, active, threshold, PREVIEW_SMOOTH, trim)
         layers = [(design, DESIGN_RGB, 0.15), (result, RESULT_RGB, 1.0)]
         png = render_png([layer for layer in layers if layer[0] is not None], view)
         return png, warnings
 
     def result_png(
-        self, run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool = False
+        self, run_id: str, threshold: float = 0.5, view: str = "iso", trim: bool | None = None
     ) -> bytes:
         return self.render_result(run_id, threshold, view, trim)[0]
 
@@ -990,7 +1254,8 @@ class Session:
         """Von Mises of the final design: max, mean over solid cells (rho >= 0.5) and where the max is.
 
         `location` is the center of the element holding the maximum, in world coordinates.
-        `at_bc`: that element touches a load or support node (a boundary-condition singularity);
+        `at_bc`: that element touches a load or support node (a boundary-condition singularity;
+        `at_bc_kind` load | support | load and support);
         `max_excluding_bc` / `location_excluding_bc` / `cell_excluding_bc` are the same without
         those elements. `rho_at_max` is the density there; `max_solid` / `location_solid` /
         `cell_solid` (and `max_solid_excluding_bc` / `location_solid_excluding_bc`) take the max
@@ -1029,8 +1294,13 @@ class Session:
             _, loaded = solidcheck.loaded_nodes(
                 {i: n for i, n in enumerate(bcs.loads)}, dict(enumerate(bcs.forces or []))
             )
-            at_bc = solidcheck.bc_element_mask([*loaded.values(), *bcs.supports], stress.shape)
+            at_load = solidcheck.bc_element_mask([*loaded.values()], stress.shape)
+            at_support = solidcheck.bc_element_mask([*bcs.supports], stress.shape)
+            at_bc = at_load | at_support
             out["at_bc"] = bool(at_bc[cell])
+            if at_bc[cell]:
+                kinds = [k for k, m in (("load", at_load), ("support", at_support)) if m[cell]]
+                out["at_bc_kind"] = " and ".join(kinds)
             rest = np.where(at_bc, 0.0, stress)
             c2 = np.unravel_index(int(np.argmax(rest)), rest.shape)
             out["max_excluding_bc"] = float(rest[c2])
@@ -1054,6 +1324,44 @@ class Session:
             out["max_over_limit"] = out["max"] / limit
             if "max_excluding_bc" in out:
                 out["max_excluding_bc_over_limit"] = out["max_excluding_bc"] / limit
+        out.update(self._strength(run_id, out))
+        return out
+
+    def _strength(self, run_id: str, summary: dict) -> dict:
+        """material, max displacements and, with a known yield, safety_factor = yield /
+        max_excluding_bc (max without it) and a one-line verdict."""
+        rec = self.store.get_run(run_id)
+        m = (rec.snapshot().checks or {}).get("mechanics") or {}
+        material = self.run_material(run_id)
+        out: dict[str, Any] = {"material": material}
+        for key in ("max_displacement", "solid_max_displacement"):
+            if key in m:
+                out[key] = m[key]
+        if material["name"] == mat.NOT_SET and "max_displacement" in out:
+            out["displacement_note"] = "E is not set (1): displacements are only relative"
+        if "yield" in material:
+            peak = summary.get("max_excluding_bc", summary["max"])
+            at_bc = None
+            if summary.get("at_bc") and "max_excluding_bc" in summary:
+                at_bc = (summary["max"], summary.get("at_bc_kind", "load or support"))
+            out["safety_factor"], out["verdict"] = mat.verdict(
+                material["yield"], peak, rec.project.params.stress_limit is not None, at_bc
+            )
+            if m.get("solid_broken"):
+                out["verdict"] = (
+                    "unreliable: the part cut at density 0.5 loses a load path, so these "
+                    f"stresses are not the exported part's ({out['verdict']})"
+                )
+            elif m.get("grey_fraction", 0.0) > GREY_WARN:
+                out["verdict"] += (
+                    f"; approximate: {100 * m['grey_fraction']:.0f} % grey cells "
+                    "(heaviside=true for a crisp part)"
+                )
+        else:
+            out["verdict"] = (
+                "unknown: no yield strength; set_material(project_id, yield_strength=...) "
+                "applies to this run, a preset (material=...) changes E and needs a re-run"
+            )
         return out
 
     # ---- struts -------------------------------------------------------------------------------
@@ -1089,7 +1397,7 @@ class Session:
         out_dir: str | os.PathLike,
         threshold: float = 0.5,
         smooth: int = 0,
-        trim: bool = False,
+        trim: bool | None = None,
         fill_cavities: bool = False,
         drop_debris: bool = False,
     ) -> dict[str, Any]:
@@ -1099,15 +1407,20 @@ class Session:
 
         Returns {"files": {name: path}, "errors": {name: why}, "warnings": [..]}; a file that
         cannot be made (e.g. a threshold above every density) is reported, the others are still
-        written. `trim` intersects the STL (and the preview) with the design mesh; `warnings`
-        says why that was not possible.
+        written. `trim` intersects the STL (and the preview) with the design mesh plus keep-ins,
+        minus keep-outs (None = when the design mesh is watertight; `trimmed` in the result);
+        `warnings` says why that was not possible.
         """
+        auto: list[str] = []
+        if trim is None:
+            trim, auto = self.store.auto_trim(self.store.get_run(run_id))
         out = Path(out_dir).expanduser()
         out.mkdir(parents=True, exist_ok=True)
-        warnings: list[str] = []
+        warnings: list[str] = list(auto)
         checks: list[str] = []
         filled: dict[str, Any] = {}
         debris: dict[str, Any] = {}
+        trimmed: list[bool] = []
 
         def with_warnings(make: Callable[[], tuple[bytes, list[str]]]) -> bytes:
             data, ws = make()
@@ -1118,6 +1431,7 @@ class Session:
             data, ws, report = self.export_stl_report(
                 run_id, threshold, smooth, trim, fill_cavities, drop_debris
             )
+            trimmed.append(report.get("trimmed", False))
             if "debris_dropped" in report:
                 debris.update(report["debris_dropped"])
             checks.extend((report.get("checks") or {}).get("warnings", []))
@@ -1153,6 +1467,7 @@ class Session:
             except ValueError as exc:
                 errors[name] = str(exc)
         result: dict[str, Any] = {"files": files, "errors": errors, "warnings": warnings}
+        result["trimmed"] = any(trimmed)
         if checks:  # solid checks of result.stl (separate bodies, cavities, unloaded loads)
             result["checks"] = checks
         if filled:
@@ -1292,31 +1607,64 @@ class Session:
     def add_zone(
         self,
         project_id: str,
-        kind: str,
-        center: Sequence[float],
-        size: Sequence[float],
-        mode: str = "keep_out",
-        axis: Sequence[float] | None = None,
+        kind: str | None,
+        center: Sequence[float] | None,
+        size: Sequence[float] | None,
+        mode: str | None = None,
+        axis: Sequence[float] | str | None = None,
         name: str = "",
+        inner_radius: float | None = None,
+        target: str | None = None,
+        wall: float | None = None,
     ) -> dict:
         """A box / sphere / cylinder keep_in (forced solid) or keep_out (forced void) zone, added
         as a reference body (a new B#). World coordinates. box: size = 3 side lengths (axis
         aligned); sphere: size = [radius]; cylinder: size = [radius, height] along `axis`
-        (default +Y). Stored as a unit primitive (CLAUDE.md conventions) + a transform."""
+        (default +Y; a vector or "x"/"y"/"z"), hollow with `inner_radius` (a ring). `target` = one
+        cylinder facet ("S8", a hole or boss) + `wall`: a ring of that wall thickness around it,
+        as long as the facet, that leaves the bore empty (mode defaults to keep_in then, else
+        keep_out). Stored as a unit primitive (CLAUDE.md conventions) + a transform. `warnings`
+        name loads/supports whose surface the zone buries."""
+        if target is not None or wall is not None:
+            if target is None or wall is None:
+                raise ValueError("target and wall go together: add_zone(target='S8', wall=3)")
+            if kind not in (None, "cylinder") or center is not None or size is not None:
+                raise ValueError(
+                    "with target, leave kind, center and size out (the facet sets them)"
+                )
+            if axis is not None or inner_radius is not None:
+                raise ValueError(
+                    "with target, leave axis and inner_radius out (the facet sets them)"
+                )
+            kind = "cylinder"
+            center, axis, size, inner_radius = self._ring_around(project_id, target, wall)
+            name = name or f"ring around {target.strip()} (wall {float(wall):g})"
+        mode = mode or ("keep_in" if target is not None else "keep_out")
         if mode not in ("keep_in", "keep_out"):
             raise ValueError(f"mode must be keep_in or keep_out, got {mode!r}")
-        c = _finite_vec(center, 3, "center")
         want = {"box": 3, "sphere": 1, "cylinder": 2}
         if kind not in want:
             raise ValueError(f"kind must be box, sphere or cylinder, got {kind!r}")
+        if center is None or size is None:
+            raise ValueError("center and size are required (or target + wall for a ring)")
+        c = _finite_vec(center, 3, "center")
         dims = _finite_vec(size, want[kind], "size")
         if (dims <= 0).any():
             raise ValueError(f"size must be > 0, got {dims.tolist()}")
         if axis is not None and kind != "cylinder":
             raise ValueError("axis applies to cylinders only (boxes are axis aligned)")
+        ratio = None
+        if inner_radius is not None:
+            if kind != "cylinder":
+                raise ValueError("inner_radius applies to cylinders only")
+            if not np.isfinite(inner_radius) or not 0 < inner_radius < dims[0]:
+                raise ValueError(
+                    f"inner_radius must be > 0 and below the radius {dims[0]:g}, got {inner_radius}"
+                )
+            ratio = float(inner_radius) / float(dims[0])
         rot = np.eye(3)
         if kind == "cylinder" and axis is not None:
-            rot = _rotation_y_to(_finite_vec(axis, 3, "axis"))
+            rot = _rotation_y_to(_axis_vec(axis))
         if kind == "box":
             scale = dims
         elif kind == "sphere":
@@ -1326,18 +1674,141 @@ class Session:
         m = np.eye(4)
         m[:3, :3] = rot @ np.diag(scale)
         m[:3, 3] = c
-        info = self.store.add_mesh(to_stl_bytes(_unit_primitive(kind)), f"unit-{kind}.stl")
-        label = name or f"{mode.replace('_', '-')} {kind}"
+        shown = kind if ratio is None else "ring"
+        prim = _unit_primitive(kind) if ratio is None else _unit_ring(ratio)
+        info = self.store.add_mesh(to_stl_bytes(prim), f"unit-{shown}.stl")
+        label = name or f"{mode.replace('_', '-')} {shown}"
         ref = self.add_ref_model(
             project_id,
             RefModel(id="", name=label, mesh_id=info.id, mode=mode, transform=m.T.ravel().tolist()),
         )
         project = self.store.get_project(project_id)
         index = next(i for i, r in enumerate(project.ref_models) if r.id == ref.id)
-        return {"ref_model": ref, "body": f"B{index + 2}", "kind": kind, "mode": mode}
+        body = f"B{index + 2}"
+        out: dict[str, Any] = {"ref_model": ref, "body": body, "kind": shown, "mode": mode}
+        if ratio is not None:
+            out["radius"], out["inner_radius"], out["height"] = (
+                float(dims[0]),
+                float(inner_radius),
+                float(dims[1]),
+            )
+            out["center"], out["axis"] = c.tolist(), (rot @ np.array([0.0, 1.0, 0.0])).tolist()
+        try:
+            warnings = [w for w in self.zone_cover_warnings(project_id) if w.split(" ")[0] == body]
+        except (ProjectInvalid, ValueError, MemoryError):
+            warnings = []  # voxel_stats reports why the project does not build
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    def _ring_around(
+        self, project_id: str, target: str, wall: float
+    ) -> tuple[list[float], list[float], list[float], float]:
+        """(center, axis, [outer radius, height], inner radius) of a ring of `wall` around the
+        cylinder facet(s) `target`, spanning the facet's length along its axis."""
+        if not np.isfinite(wall) or wall <= 0:
+            raise ValueError(f"wall must be > 0 (world units), got {wall}")
+        sel = self.label_selection(project_id, target).model_dump()
+        _, domain = self._domain(project_id)
+        found = _selection_faces(sel, domain)
+        if found is None:
+            raise ValueError(f"{target} has no surface triangles")
+        mesh, ids = found
+        try:
+            axes = hole_axes(mesh, ids)
+        except ValueError as exc:
+            raise ValueError(f"{target} is not a cylinder (a hole or boss wall): {exc}") from exc
+        if len(axes) != 1:
+            raise ValueError(f"{target} is {len(axes)} separate holes: one ring per add_zone call")
+        ax = axes[0]
+        verts = np.asarray(mesh.vertices)[np.unique(np.asarray(mesh.faces)[ids])]
+        t = (verts - ax.point) @ ax.direction
+        lo, hi = float(t.min()), float(t.max())
+        if not hi - lo > 0:
+            raise ValueError(f"{target} has no length along its axis")
+        center = ax.point + 0.5 * (lo + hi) * ax.direction
+        r = float(ax.radius)
+        # a hair shorter than the facet: an end face on element centres must not add a layer
+        length = (hi - lo) * (1 - 1e-6)
+        return center.tolist(), ax.direction.tolist(), [r + float(wall), length], r
+
+    def zone_cover_warnings(self, project_id: str) -> list[str]:
+        """Keep-in zones (B#) that bury the surface a load or support is on (`_zone_cover`)."""
+        project, domain = self._domain(project_id)
+        cover = self._zone_cover(project, domain)
+        return [row["text"] for row in cover] + self._zone_bore_fills(project, domain, cover)
+
+    def _zone_bore_fills(self, project: Any, domain: Any, cover: list[dict]) -> list[str]:
+        """Keep-in zones that fill a hole of the design no load or support already reports
+        (`_zone_cover`): the optimizer then treats the bore as solid, the export trim reopens it."""
+        world = domain.meshes_world.get(DESIGN)
+        if domain.zone is None or world is None:
+            return []
+        reported = {
+            (row["zone"], int(f))
+            for row in cover
+            for f in row["item"].selection.model_dump().get("facet_ids", [])
+            if row["item"].selection.model_dump().get("mesh_id") == DESIGN
+        }
+        out: list[str] = []
+        for facets, ids, bore in self.store.design_bores(project.design_mesh.mesh_id, world):
+            names = "S" + ",S".join(str(f + 1) for f in facets)
+            for z, frac in _zones_beyond(world, ids, domain).items():
+                zone = domain.zone_labels[z]
+                if domain.zone_modes[z] != "keep_in" or any((zone, f) in reported for f in facets):
+                    continue
+                out.append(
+                    f"{zone} fills the hole {names} (radius {bore.axis.radius:.3g}, {frac:.0%} of "
+                    "its wall buried): the optimizer treats the bore as solid material, the "
+                    "exported part reopens it to the CAD wall (on through the zone past an open "
+                    "end); to keep material round the hole "
+                    'and the hole open use a ring, add_zone(target="S#", wall=...), or a '
+                    "cylinder with inner_radius"
+                )
+        return out
+
+    @staticmethod
+    def _zone_cover(project: Any, domain: Any) -> list[dict]:
+        """Keep-in zones that bury a load's or support's S# faces: the cells just outside the
+        faces are forced solid, so those nodes become interior and drop out (a bearing load on a
+        filled bore fails). One row per (item, zone) covering >= 20 % of the faces' area."""
+        if domain.zone is None:
+            return []
+        out: list[dict] = []
+        items = [("L", i, x) for i, x in enumerate(project.loads)]
+        items += [("F", i, x) for i, x in enumerate(project.supports)]
+        for prefix, i, item in items:
+            sel = item.selection.model_dump()
+            found = _selection_faces(sel, domain)
+            if found is None:
+                continue
+            fracs = _zones_beyond(*found, domain)
+            surface = (
+                "S" + ",S".join(str(int(f) + 1) for f in sel["facet_ids"])
+                if sel.get("kind") == "facets" and sel.get("mesh_id") == DESIGN
+                else "its surface"
+            )
+            for z, frac in fracs.items():
+                if domain.zone_modes[z] != "keep_in":
+                    continue
+                lab = f"{prefix}{i + 1}"
+                bearing = prefix == "L" and getattr(item, "distribution", "") == "bearing"
+                what = "its bearing load fails" if bearing else f"{lab} loses those nodes"
+                zone = domain.zone_labels[z]
+                text = (
+                    f"{zone} buries {frac:.0%} of {lab}'s surface ({surface}): the zone fills "
+                    f"the space beyond the face, so its nodes become interior and {what}; to "
+                    'keep a hole open use a ring, add_zone(target="S#", wall=...), or a '
+                    "cylinder with inner_radius"
+                )
+                out.append(
+                    {"item": item, "label": lab, "zone": zone, "bearing": bearing, "text": text}
+                )
+        return out
 
     def selection(self, project_id: str) -> dict:
-        """What the viewer has selected (labels + entity rows; `stale` = labels that vanished)."""
+        """What the viewer has selected: current labels + entity rows; `stale` = picks whose
+        entity is gone, `renamed` = {old: new} for picks whose label shifted after a removal."""
         return ent.selection_details(self.store, project_id)
 
     # ---- case files ---------------------------------------------------------------------------
@@ -1424,11 +1895,279 @@ __all__ = [
 ]
 
 
+# params that change how a run is computed or stopped, not the optimum it heads for
+_RUN_CONTROL = {"max_iter", "tol", "solver", "dtype", "density_every"}
+
+
+def _warm_key(p: Project, rmin: bool = True) -> str:
+    """What must match for a run's density to be a good start for another (`warm_source`);
+    rmin=False leaves rmin out (it follows the grid when a min_feature is set)."""
+    items = {"id", "name"}
+    params = _RUN_CONTROL if rmin else _RUN_CONTROL | {"rmin"}
+    return json.dumps(
+        {
+            "design": p.design_mesh.model_dump() if p.design_mesh is not None else None,
+            "material": p.material.model_dump(),
+            "params": p.params.model_dump(exclude=params),
+            "loads": [ld.model_dump(exclude=items) for ld in p.loads],
+            "supports": [sp.model_dump(exclude=items) for sp in p.supports],
+        },
+        sort_keys=True,
+    )
+
+
+def _rmin_follows(rec: RunRecord, feature: float) -> bool:
+    """Whether run `rec` had the rmin that min_feature `feature` gives on its grid."""
+    if rec.info.stats is None:
+        return False
+    rmin = max(MIN_RMIN, feature / (2.0 * rec.info.stats.h))
+    return abs(rec.project.params.rmin - rmin) <= 1e-9 * rmin
+
+
+def _zones_key(p: Project) -> list[dict]:
+    """Keep-in/keep-out zones and reference models as far as they shape the problem (not their
+    id, name or viewer visibility)."""
+    return [m.model_dump(exclude={"id", "name", "visible"}) for m in p.ref_models]
+
+
+def part_numbers(mech: dict, with_cases: bool = False) -> tuple[dict, list[str]]:
+    """({"grey", "solid", "grey_fraction", "solid_case_compliance"}, warnings) of the part cut at
+    density 0.5 (RunInfo.checks["mechanics"]): grey = the SIMP compliance of the returned design,
+    solid = the cut's (None when it loses a load path or its solve did not converge)."""
+    out: dict[str, Any] = {}
+    warnings: list[str] = []
+    if "grey_fraction" in mech:
+        out["grey_fraction"] = mech["grey_fraction"]
+    if "compliance" in mech:
+        # the returned design (history[-1] is the design at the start of the last iteration)
+        out["grey"] = mech["compliance"]
+    if "solid_compliance" in mech:
+        out["solid"] = mech["solid_compliance"]
+        if "solid_case_compliance" in mech and with_cases:
+            out["solid_case_compliance"] = mech["solid_case_compliance"]
+    elif mech.get("solid_broken"):
+        out["solid"] = None
+        warnings.append(
+            "the part cut at density 0.5 loses a load path (a load or support on void, or a "
+            "member below 0.5): its compliance is unbounded; see checks and result_preview"
+        )
+    elif mech.get("solid_unconverged"):
+        out["solid"] = None
+        warnings.append(
+            "the solve of the part cut at density 0.5 did not converge, so compliance.solid is "
+            "unknown; compare by compliance.grey, or re-run with dtype='float64' / solver='direct'"
+        )
+    if mech.get("grey_fraction", 0.0) > GREY_WARN:
+        warnings.append(
+            f"{100 * mech['grey_fraction']:.0f} % of the free cells are grey (0.1-0.9): "
+            "compliance.grey is the SIMP value, compare runs by compliance.solid; "
+            "heaviside=true gives a crisper part"
+        )
+    return out, warnings
+
+
+def strength_of(ss: dict) -> dict:
+    """Will it hold, from `Session.stress_summary`: material, peak_stress (boundary-condition
+    singularities left out), max_displacement, yield, safety_factor and verdict when known."""
+    strength = {
+        "material": ss["material"]["name"],
+        "peak_stress": ss.get("max_excluding_bc", ss["max"]),
+        **{
+            k: ss[k]
+            for k in ("max_displacement", "solid_max_displacement", "safety_factor", "verdict")
+            if k in ss
+        },
+    }
+    if "yield" in ss["material"]:
+        strength["yield"] = ss["material"]["yield"]
+    if "displacement_note" in ss:
+        strength["displacement_note"] = ss["displacement_note"]
+    return strength
+
+
+def stress_limit_miss(ss: dict, g: float | None) -> str | None:
+    """The warning of a run that missed its stress_limit (constraint g > STRESS_FEAS_TOL): how
+    far, where (next to a load or support, or in the free design) and what to change."""
+    limit = ss.get("stress_limit")
+    if g is None or limit is None or g <= STRESS_FEAS_TOL:
+        return None
+    msg = (
+        f"stress limit NOT met (constraint {g:.3g} > {STRESS_FEAS_TOL:g}): max {ss['max']:.4g} = "
+        f"{ss['max_over_limit']:.2f} x the limit {limit:g} at {[round(v, 3) for v in ss['location']]}"
+    )
+    rest = ss.get("max_excluding_bc_over_limit")
+    if ss.get("at_bc") and rest is not None:
+        kind = ss.get("at_bc_kind", "load or support")
+        spread = {
+            "load": "spread the load (larger patch, distribution='bearing')",
+            "support": "a larger support patch",
+        }.get(kind, "a larger load/support patch (distribution='bearing' for a load)")
+        msg += f", next to a {kind}: a boundary-condition singularity"
+        if rest <= 1.0:
+            msg += (
+                f" that no volfrac removes; away from it the part meets the limit "
+                f"(max_excluding_bc {rest:.2f} x the limit). Judge max_excluding_bc or try {spread}"
+            )
+        else:
+            msg += (
+                f", but away from it the part misses the limit too (max_excluding_bc {rest:.2f} "
+                f"x the limit). The volume is capped at volfrac, so more iterations rarely help: "
+                f"raise volfrac or the limit; {spread} only lowers the peak at the boundary"
+            )
+    elif "at_bc" in ss:
+        msg += (
+            " in the free design. The volume is capped at volfrac, so more iterations rarely "
+            "help: raise volfrac or the limit"
+        )
+    else:  # the run's meshes are gone: where the peak is relative to loads/supports is unknown
+        msg += (
+            ". The volume is capped at volfrac, so more iterations rarely help: raise volfrac or "
+            "the limit"
+        )
+    return msg + "."
+
+
+_MECHANICS = (
+    "compliance",
+    "max_displacement",
+    "solid_compliance",
+    "solid_case_compliance",
+    "solid_max_displacement",
+    "solid_broken",
+    "solid_unconverged",
+    "grey_fraction",
+)
+
+
+def mechanics(result: Any) -> dict:
+    """`OptimizeResult` end-of-run numbers (RunInfo.checks["mechanics"]); {} if it has none."""
+    out = {}
+    for key in _MECHANICS:
+        v = getattr(result, key, None)
+        if v is not None and v is not False:
+            out[key] = list(v) if isinstance(v, tuple) else v
+    return out
+
+
 def _finite_vec(v: Sequence[float], n: int, what: str) -> np.ndarray:
     a = np.asarray(v, dtype=float).ravel()
     if a.shape != (n,) or not np.isfinite(a).all():
         raise ValueError(f"{what} must be {n} finite numbers, got {list(v)!r}")
     return a
+
+
+THIN_LAYERS = 3  # fewer element layers than this through the part: warn
+HOLE_VOXELS = 1.4  # loaded/supported hole radius under this many h (< ~3 voxels across): warn
+
+
+def resolution_warnings(project: Any, domain: Any) -> list[str]:
+    """Under-resolution: most of the part only 1-2 element layers thick (a thin plate, whatever
+    bosses or ribs it carries), or a hole a load or support sits on with a radius under 1.4 h (it
+    lands on a few node lines)."""
+    h = float(domain.grid.h)
+    eal = int(project.grid.elements_along_longest)
+    out: list[str] = []
+    active = np.pad(np.asarray(domain.active, dtype=bool), 1)
+    if active.any():
+        # taxicab depth d of each element; the deepest one within 1 cell is the local wall
+        # (2d-1 or 2d layers there); the median over the elements is the typical wall
+        depth = ndimage.distance_transform_cdt(active, metric="taxicab")
+        local = ndimage.maximum_filter(depth, size=3)[active]
+        layers = 2 * int(np.median(local))
+        if layers < THIN_LAYERS:
+            need = int(np.ceil(eal * (THIN_LAYERS + 1) / layers))
+            out.append(
+                f"most of the part is at most {layers} element layers thick at h = {h:.3g} (a "
+                "thin plate): bending and hole bearing are poorly resolved; use "
+                f"elements_along_longest >= {need} (check est_bytes)"
+            )
+    seen: set[str] = set()
+    for prefix, items in (("L", project.loads), ("F", project.supports)):
+        for i, item in enumerate(items):
+            sel = item.selection.model_dump()
+            found = _selection_faces(sel, domain)
+            if found is None:
+                continue
+            try:
+                axes = hole_axes(*found)
+            except ValueError:
+                continue  # not a cylinder
+            for ax in axes:
+                r = float(ax.radius)
+                key = f"{r:.6g}"
+                if r >= HOLE_VOXELS * h or key in seen:
+                    continue
+                seen.add(key)
+                need = int(np.ceil(eal * 1.5 * h / r))
+                out.append(
+                    f"{prefix}{i + 1} is on a hole of radius {r:.3g}, only {r / h:.2g} voxels at "
+                    f"h = {h:.3g}: the hole is a few voxels wide and its load or support lands on "
+                    f"a few node lines; use elements_along_longest >= {need} (check est_bytes)"
+                )
+    return out
+
+
+def _axis_vec(axis: Sequence[float] | str) -> np.ndarray:
+    if isinstance(axis, str):
+        named = {"x": [1.0, 0, 0], "y": [0, 1.0, 0], "z": [0, 0, 1.0]}
+        key = axis.strip().lower()
+        sign = -1.0 if key.startswith("-") else 1.0
+        if key.lstrip("+-") not in named:
+            raise ValueError(f"axis must be x, y, z or 3 numbers, got {axis!r}")
+        return sign * np.asarray(named[key.lstrip("+-")])
+    return _finite_vec(axis, 3, "axis")
+
+
+def _zones_beyond(mesh: trimesh.Trimesh, ids: np.ndarray, domain: Any) -> dict[int, float]:
+    """{zone index: area fraction} of the triangles `ids` whose cell half a voxel beyond the face
+    (along its outward normal) is forced solid by that zone; fractions under 20 % are left out."""
+    if domain.zone is None or not len(ids):
+        return {}
+    grid, h = domain.grid, float(domain.grid.h)
+    shape = np.asarray(grid.shape)
+    solid = np.asarray(domain.active, dtype=bool) & (np.asarray(domain.passive) == 1)
+    normals = np.asarray(mesh.face_normals)[ids]
+    pts = np.asarray(mesh.triangles_center)[ids] + 0.5 * h * normals
+    area = np.asarray(mesh.area_faces)[ids]
+    if not area.sum() > 0:
+        return {}
+    cell = np.floor((pts - np.asarray(grid.origin)) / h).astype(np.int64)
+    ok = ((cell >= 0) & (cell < shape)).all(axis=1)
+    owner = np.full(len(ids), -1, dtype=np.int64)
+    idx = tuple(cell[ok].T)
+    owner[ok] = np.where(solid[idx], domain.zone[idx], -1)
+    out = {}
+    for z in np.unique(owner[owner >= 0]):
+        frac = float(area[owner == z].sum() / area.sum())
+        if frac >= 0.2:
+            out[int(z)] = frac
+    return out
+
+
+def _selection_faces(
+    sel: Mapping[str, Any], domain: Any
+) -> tuple[trimesh.Trimesh, np.ndarray] | None:
+    """(world mesh, triangle ids) of a facets/faces selection; None for other kinds and for ids
+    the mesh does not have (voxel_stats reports those)."""
+    if sel.get("kind") not in ("facets", "faces"):
+        return None
+    try:
+        sel = facets_to_faces(sel, domain.meshes_world, domain.meshes_raw)
+    except (ValueError, LookupError):
+        return None
+    mesh = domain.meshes_world.get(sel.get("mesh_id"))
+    if mesh is None:
+        return None
+    if sel.get("kind") == "facets":
+        try:
+            ids = facet_faces(mesh, float(sel.get("angle_deg", 5.0)), sel.get("facet_ids", []))
+        except (ValueError, LookupError):
+            return None
+    else:
+        ids = np.asarray(sel.get("face_ids", []), dtype=np.int64)
+    ids = np.asarray(ids, dtype=np.int64)
+    ids = ids[(ids >= 0) & (ids < len(mesh.faces))]
+    return (mesh, ids) if ids.size else None
 
 
 def _rotation_y_to(axis: np.ndarray) -> np.ndarray:
@@ -1453,3 +2192,12 @@ def _unit_primitive(kind: str) -> trimesh.Trimesh:
     cyl = trimesh.creation.cylinder(radius=1.0, height=1.0, sections=48)  # axis Z
     cyl.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
     return cyl
+
+
+def _unit_ring(inner: float, sections: int = 48) -> trimesh.Trimesh:
+    """Unit cylinder (radius 1, height 1, axis Y) with a bore of radius `inner`: the bore polygon
+    is circumscribed, so the ring never reaches inside that radius."""
+    r_min = min(inner / np.cos(np.pi / sections), 0.999)
+    ring = trimesh.creation.annulus(r_min=r_min, r_max=1.0, height=1.0, sections=sections)
+    ring.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    return ring

@@ -5,7 +5,8 @@
       "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/topop-mcp.sh"],
       "env": {
         "TOPOP_LICENSE_KEY": "${user_config.licence_key}",
-        "TOPOP_PLUGIN_DATA": "${CLAUDE_PLUGIN_DATA}"
+        "TOPOP_PLUGIN_DATA": "${CLAUDE_PLUGIN_DATA}",
+        "TOPOP_PORT": "${user_config.viewer_port}"
       }
     }
   }

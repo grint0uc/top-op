@@ -152,6 +152,9 @@ def test_full_workflow(examples_dir, tmp_path):
 
         async def on_progress(progress, total, message):
             seen.append((progress, total))
+            messages.append(message)
+
+        messages = []
 
         res = await agent.client.call_tool(
             "run", {"project_id": pid, "max_iter": 4}, progress_callback=on_progress
@@ -163,6 +166,8 @@ def test_full_workflow(examples_dir, tmp_path):
         assert run["compliance"]["last"] < run["compliance"]["first"]
         assert run["volume"] == pytest.approx(0.3, abs=1e-3)
         assert seen[-1] == (4, 4)  # one progress notification per iteration
+        assert messages[0].startswith("it 1/4: compliance ") and " elapsed, " in messages[0]
+        assert " s/it" in messages[-1] and messages[-1].endswith("at most 0 s left")
         # max_iter was for this run only
         project_after = await agent("get_project", project_id=pid)
         assert project_after["params"]["max_iter"] == 50
@@ -258,6 +263,12 @@ def test_selection_shorthand_and_ref_models(examples_dir):
 def test_errors_are_readable(examples_dir):
     async def scenario(agent: Agent):
         assert "not found" in await agent.fails("load_mesh", path="/no/such/file.stl")
+        relative = await agent.fails("load_mesh", path="examples/nothere.stl")
+        assert "not found" in relative and str(Path.cwd() / "examples" / "nothere.stl") in relative
+        assert "use an absolute path" in relative
+        folder = await agent.fails("load_mesh", path=str(examples_dir))
+        assert f"is a folder, not a mesh file: {examples_dir}" in folder
+        assert "absolute path" not in folder
         assert "not found" in await agent.fails("describe_mesh", mesh_id="deadbeefdeadbeef")
         assert "not found" in await agent.fails("get_project", project_id="nope")
         mesh = await agent("load_mesh", path=str(examples_dir / "cantilever.stl"))
@@ -269,9 +280,20 @@ def test_errors_are_readable(examples_dir):
         assert "force" in msg and "invalid input" in msg
         msg = await agent.fails("run", project_id=pid)
         assert "project is not runnable" in msg and "no loads defined" in msg
+        assert "Fix with add_load/add_support" in msg and "set_params" not in msg
         assert "not found" in await agent.fails("result_preview", run_id="missing")
 
     drive(scenario)
+
+
+def test_not_runnable_hint_fits_the_issue():
+    from topop.mcp_server import _fix
+
+    rmin = _fix(["rmin 60 is too large: it is in voxels"])
+    assert "set_params(rmin=" in rmin and "add_load" not in rmin
+    assert "set_grid" in _fix(["grid needs 9 GB, above the 4 GB memory cap"])
+    both = _fix(["rmin 60 is too large", "no loads defined"])
+    assert "set_params" in both and "add_load" in both
 
 
 def test_set_params_v02_fields_set_and_clear(examples_dir):
@@ -358,7 +380,7 @@ def test_run_summary_stress_trim_and_stress_summary(examples_dir, tmp_path):
             mesh.bounds[1] <= [60.000001, 20.000001, 20.000001]
         ).all()
         raw = tmp_path / "raw.stl"
-        await agent("export_stl", run_id=plain["run_id"], path=str(raw))
+        await agent("export_stl", run_id=plain["run_id"], path=str(raw), trim=False)
         poke = trimesh.load(raw, force="mesh").bounds
         assert (poke[0] < -1e-3).any() or (poke[1] > [60.001, 20.001, 20.001]).any()  # voxel skin
         look = await agent.raw("result_preview", run_id=plain["run_id"], trim=True)
@@ -553,5 +575,55 @@ def test_describe_step_mesh_in_the_project_frame(examples_dir):
             assert (w["id"], w["brep_face"], w["kind"]) == (r["id"], r["brep_face"], r["kind"])
             assert np.allclose(w["centroid"], np.add(r["centroid"], [0, 0, 50]))
             assert w.get("radius") == r.get("radius") and w["normal"] == r["normal"]
+
+    drive(scenario)
+
+
+def test_server_info_carries_the_version():
+    from topop import __version__
+
+    async def main():
+        async with Client(create_server()) as client:
+            return client.server_info
+
+    info = anyio.run(main)
+    assert info.name == "top-op" and info.version == __version__
+
+
+def test_progress_message_reports_elapsed_rate_and_time_left():
+    from types import SimpleNamespace
+
+    from topop.mcp_server import progress_message
+
+    r = SimpleNamespace(it=10, compliance=12.345, volume=0.3, stress_max=None)
+    msg = progress_message(r, 100, 70, 31.0, [0.5, 2.0, 0.4, 0.6, 0.5])
+    # median of the last 3 t_iter (0.4, 0.6, 0.5) = 0.5 s/it: 60 its to a plateau, 90 to max_iter
+    assert msg == (
+        "it 10/100: compliance 12.35, volume 0.300; "
+        "31 s elapsed, 0.5 s/it, ~30 s left (at most 45 s)"
+    )
+    r.it, r.stress_max = 80, 3.5
+    msg = progress_message(r, 100, 70, 200.0, [3.0, 3.0, 3.0])
+    assert msg.endswith(", stress_max 3.5; 3.3 min elapsed, 3 s/it, at most 60 s left")
+
+
+def test_run_warm_start_argument(examples_dir):
+    async def scenario(agent: Agent):
+        pid = await setup_cantilever(agent, examples_dir, elements_along_longest=12)
+        first = await agent("run", project_id=pid, max_iter=4)  # auto: nothing converged yet
+        assert "warm_started_from" not in first and "warm-started" not in first["message"]
+        await agent("set_grid", project_id=pid, elements_along_longest=16)
+        warm = await agent("run", project_id=pid, max_iter=4, warm_start=first["run_id"])
+        assert warm["warm_started_from"] == first["run_id"]
+        assert f"warm-started from run {first['run_id']}" in warm["message"]
+        assert (await agent("get_run", run_id=warm["run_id"]))["warm_started_from"] == first[
+            "run_id"
+        ]
+        cold = await agent("run", project_id=pid, max_iter=4, warm_start="off")
+        assert "warm_started_from" not in cold
+        assert warm["compliance"]["first"] < cold["compliance"]["first"]
+        assert "run nope not found" in await agent.fails(
+            "run", project_id=pid, max_iter=4, warm_start="nope"
+        )
 
     drive(scenario)

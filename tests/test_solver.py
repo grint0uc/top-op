@@ -22,7 +22,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 
 from topop.core.benchmarks import cantilever, l_bracket
-from topop.core.fem import Assembler
+from topop.core.fem import Assembler, jacobi_lmax_bound
 from topop.core.optimize import ADAPTIVE_TOL
 from topop.core.solver import (
     BAND_AUTO_BW,
@@ -59,13 +59,23 @@ def level_operators(K: sp.csr_matrix, mg: GeometricMG) -> list[sp.csr_matrix]:
 # ---- (a) the V-cycle is a symmetric positive definite preconditioner ----------------------------
 
 
+# the 20x8x4 case builds a dense 2700x2700 M K (20-90 s each); 8x4x4 keeps 3 levels in ~5 s
+VCYCLE_SIZES = [
+    pytest.param((8, 4, 4), 30, id="8x4x4"),
+    pytest.param((20, 8, 4), 100, id="20x8x4", marks=pytest.mark.slow),
+]
+
+
+@pytest.mark.parametrize("level0", ["lanczos", "bound"])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("kind", ["simp", "solid-void"])
-def test_vcycle_is_spd_on_cantilever(kind, dtype):
-    asm = Assembler(cantilever(20, 8, 4), dtype=dtype)
+@pytest.mark.parametrize("size, min_dofs", VCYCLE_SIZES)
+def test_vcycle_is_spd_on_cantilever(size, min_dofs, kind, dtype, level0):
+    asm = Assembler(cantilever(*size), dtype=dtype)
     rng = np.random.default_rng(11)
     K = asm.assemble(simp_design(asm.n_elements, kind, rng))
-    mg = GeometricMG(asm.prolongators(min_dofs=100), threads=2)
+    bound = asm.level0_lmax if level0 == "bound" else None
+    mg = GeometricMG(asm.prolongators(min_dofs=min_dofs), threads=2, level0_lmax=bound)
     mg.update(K)
     assert len(mg.levels) >= 3
     n = asm.n_free
@@ -101,6 +111,26 @@ def test_chebyshev_bounds_cover_lambda_max(kind):
         assert L["lmax"] >= true_lmax(A)
 
 
+@pytest.mark.parametrize("nu", [0.0, 0.3, 0.35, 0.45, 0.49])
+@pytest.mark.parametrize("kind", ["simp", "solid-void"])
+def test_level0_constant_bound_covers_lambda_max(nu, kind):
+    asm = Assembler(cantilever(12, 6, 4, nu=nu))
+    K = asm.assemble(simp_design(asm.n_elements, kind, np.random.default_rng(13)))
+    bound = jacobi_lmax_bound(nu)
+    lam = true_lmax(K)
+    assert lam <= bound * (1 + 1e-9)
+    if kind == "solid-void":
+        assert lam > 0.85 * bound  # nearly attained: not much looser than it must be
+    # used by the optimizer up to nu 0.35 only (looser than Lanczos above, no net gain)
+    assert (asm.level0_lmax is None) == (nu > 0.35)
+    if asm.level0_lmax is not None:
+        mg = GeometricMG(asm.prolongators(min_dofs=100), threads=2, level0_lmax=asm.level0_lmax)
+        mg.update(K)
+        assert mg.levels[0]["lmax"] == bound
+        mg.make_safe()
+        assert lam <= mg.levels[0]["lmax"] <= bound
+
+
 # ---- (b) the recorded L-bracket failure -----------------------------------------------------------
 
 
@@ -112,7 +142,11 @@ def lbracket():
 
 def optimizer_like_solver(asm: Assembler) -> LinearSolver:
     return LinearSolver(
-        "auto", prolongators=asm.prolongators, ordering=asm.band_ordering, adaptive_tol=ADAPTIVE_TOL
+        "auto",
+        prolongators=asm.prolongators,
+        ordering=asm.band_ordering,
+        adaptive_tol=ADAPTIVE_TOL,
+        level0_lmax=asm.level0_lmax,
     )
 
 
@@ -150,6 +184,7 @@ def test_lbracket_bounds_cover_lambda_max(lbracket, which):
     for L, A in zip(mg.levels, level_operators(K, mg), strict=True):
         lam = true_lmax(A)
         assert lam <= L["lmax"] <= 1.3 * lam
+    assert true_lmax(K) <= asm.level0_lmax  # the constant level-0 bound covers it as well
 
 
 # ---- (c) warm-started solves on changing designs --------------------------------------------------
@@ -313,3 +348,61 @@ def test_singular_stiffness_is_an_error_not_garbage(path, monkeypatch):
     A = Assembler(p)
     U, info = LinearSolver("direct").solve(A.assemble(np.ones(A.n_elements)), A.F_free)
     assert info.residual < 1e-9 and np.isfinite(U).all()
+
+
+# ---- set-up reuse for a second solve on the same matrix (stress adjoint) -----------------------
+
+
+@pytest.mark.parametrize("kind, plan", [("amg", "gmg"), ("auto", "band")])
+def test_same_matrix_solve_reuses_the_setup(kind, plan, monkeypatch):
+    import topop.core.solver as solver_mod
+
+    asm = Assembler(cantilever(20, 10, 8))
+    s = LinearSolver(kind, prolongators=asm.prolongators, ordering=asm.band_ordering)
+    K = asm.assemble(simp_design(asm.n_elements, "simp", np.random.default_rng(2)) + 1e-3)
+    assert s.method(K) == plan
+    rhs = np.random.default_rng(3).standard_normal(asm.F_free.shape)
+    W, _ = LinearSolver("direct").solve(K, rhs)
+    calls = {"update": 0, "dpbtrf": 0}
+    update, dpbtrf = GeometricMG.update, solver_mod.lapack.dpbtrf
+
+    def counted_update(self, A):
+        calls["update"] += 1
+        return update(self, A)
+
+    def counted_dpbtrf(*a, **kw):
+        calls["dpbtrf"] += 1
+        return dpbtrf(*a, **kw)
+
+    monkeypatch.setattr(GeometricMG, "update", counted_update)
+    monkeypatch.setattr(solver_mod.lapack, "dpbtrf", counted_dpbtrf)
+    s.solve(K, asm.F_free)
+    V, info = s.solve(K, rhs, same_matrix=True)
+    assert sum(calls.values()) == 1  # set up once for both solves
+    assert info.residual < 1e-5 and info.setup_time < 0.5 * info.time + 1e-3
+    assert np.allclose(V, W, rtol=1e-4, atol=1e-4 * np.abs(W).max())
+    # the same K object refilled with new values: without the promise the set-up is refreshed
+    K = asm.assemble(simp_design(asm.n_elements, "simp", np.random.default_rng(4)) + 1e-3)
+    s.solve(K, asm.F_free)
+    assert sum(calls.values()) == 2
+
+
+def test_stress_run_sets_the_solver_up_once_per_iteration(monkeypatch):
+    import dataclasses
+
+    from topop.core.benchmarks import cantilever_params
+    from topop.core.optimize import optimize
+
+    n = {"update": 0}
+    update = GeometricMG.update
+
+    def counted(self, A):
+        n["update"] += 1
+        return update(self, A)
+
+    monkeypatch.setattr(GeometricMG, "update", counted)
+    params = dataclasses.replace(cantilever_params(), max_iter=3, stress_limit=1e-6, solver="amg")
+    res = optimize(cantilever(16, 8, 6), params)
+    assert len(res.history) == 3
+    # forward + adjoint per iteration share one hierarchy, plus the final stress solve
+    assert n["update"] == len(res.history) + 1

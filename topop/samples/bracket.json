@@ -36,9 +36,10 @@
   "loads": [
     {
       "id": "pin",
-      "name": "pin in the Ø12 hole (facet 8), pushed in +X",
+      "name": "pin in the Ø12 hole (facet 8, axis X), pulled down (-Z), bearing on the bore",
       "selection": {"kind": "facets", "mesh_id": "design", "facet_ids": [8], "angle_deg": 5},
-      "force": [100, 0, 0],
+      "force": [0, 0, -100],
+      "distribution": "bearing",
       "case": 0
     }
   ]

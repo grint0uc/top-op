@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import os
+import zipfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,12 +20,70 @@ import numpy as np
 import trimesh
 from scipy import ndimage
 
+from topop.core.memory import default_memory_cap
 from topop.core.problem import Grid
 
 VoxelMethod = Literal["auto", "contains", "scanline", "vote", "surface_fill"]
 
 _MAX_PAIRS = 2_000_000  # (triangle, sample) candidates processed per chunk
 _MAX_SLAB = 16_000_000  # cells per cumulative-sum slab
+# 3MF zip-bomb guard. Parsing the XML costs about 35x its unpacked size in memory, so the default
+# limit is the run memory cap / 40; real 3MF XML compresses far less than 200:1.
+UNPACK_MEMORY_FACTOR = 40
+MAX_COMPRESSION_RATIO = 200
+_RATIO_MIN_BYTES = 10_000_000  # tiny archives are not checked for their ratio
+
+
+def max_unpacked_bytes() -> int:
+    """TOPOP_MAX_UNPACKED_MB as bytes, else the run memory cap / 40: the largest 3MF unpacked."""
+    try:
+        mb = float(os.environ.get("TOPOP_MAX_UNPACKED_MB") or "nan")
+    except ValueError:
+        mb = float("nan")
+    if mb > 0:
+        return int(mb * 1e6)
+    return default_memory_cap() // UNPACK_MEMORY_FACTOR
+
+
+def _check_3mf_size(file_obj: str | io.BytesIO) -> None:
+    """ValueError when a 3MF (a zip) would unpack to more than `max_unpacked_bytes`, or is
+    compressed more than MAX_COMPRESSION_RATIO:1."""
+    try:
+        with zipfile.ZipFile(file_obj) as z:
+            infos = z.infolist()
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError(f"not a valid 3MF file (it is a zip archive): {exc}") from exc
+    finally:
+        if isinstance(file_obj, io.BytesIO):
+            file_obj.seek(0)
+    total = sum(i.file_size for i in infos)
+    packed = max(1, sum(i.compress_size for i in infos))
+    cap = max_unpacked_bytes()
+    if total > cap:
+        raise ValueError(
+            f"this 3MF unpacks to {total / 1e6:.0f} MB, above the {cap / 1e6:.0f} MB limit "
+            "(TOPOP_MAX_UNPACKED_MB overrides it); re-export it, or export the part as binary STL"
+        )
+    if total > _RATIO_MIN_BYTES and total / packed > MAX_COMPRESSION_RATIO:
+        raise ValueError(
+            f"this 3MF is compressed {total / packed:.0f}:1 (unpacks to {total / 1e6:.0f} MB), "
+            f"far more than a real mesh (at most {MAX_COMPRESSION_RATIO}:1); it is damaged or "
+            "padded: re-export it, or export the part as binary STL"
+        )
+
+
+def mesh_path_problem(path: Path) -> str | None:
+    """Why `path` cannot be read as a mesh file (missing, a folder), naming its absolute path."""
+    if path.is_file():
+        return None
+    what = "is a folder, not a mesh file" if path.is_dir() else "not found"
+    msg = f"mesh file {what}: {path.absolute()}"
+    if not path.is_absolute():
+        msg += (
+            f" (a relative path starts in this process's working folder, {Path.cwd()}: "
+            "use an absolute path)"
+        )
+    return msg
 
 
 def load_mesh(src: str | bytes | os.PathLike, file_type: str | None = None) -> trimesh.Trimesh:
@@ -37,20 +96,30 @@ def load_mesh(src: str | bytes | os.PathLike, file_type: str | None = None) -> t
         file_obj: str | io.BytesIO = io.BytesIO(bytes(src))
     else:
         path = Path(os.fspath(src))
-        if not path.is_file():
-            raise ValueError(f"mesh file not found: {path}")
+        if (msg := mesh_path_problem(path)) is not None:
+            raise ValueError(msg)
         file_obj = str(path)
         file_type = file_type or path.suffix
     ftype = (file_type or "").lower().lstrip(".")
     if not ftype:
         raise ValueError("cannot determine mesh file type")
+    if ftype == "3mf":
+        _check_3mf_size(file_obj)
     try:
         loaded = trimesh.load(file_obj, file_type=ftype, process=True)
+    except MemoryError as exc:
+        raise ValueError(f"not enough memory to read this {ftype!r} file") from exc
     except Exception as exc:  # trimesh raises many exception types for bad/unsupported input
-        raise ValueError(f"could not load {ftype!r} mesh: {exc}") from exc
+        reason = str(exc) or type(exc).__name__
+        if isinstance(exc, ImportError | UnicodeError):
+            reason = "the file is corrupt, truncated or in an unusual text encoding"
+        raise ValueError(
+            f"could not load {ftype!r} mesh: {reason}; "
+            "re-export it as binary STL, 3MF or OBJ and try again"
+        ) from exc
     if isinstance(loaded, trimesh.Scene):
         if not any(isinstance(g, trimesh.Trimesh) for g in loaded.geometry.values()):
-            raise ValueError("file contains no triangle meshes")
+            raise ValueError("file contains no triangle meshes (empty, corrupt or truncated?)")
         loaded = loaded.to_mesh()
     if not isinstance(loaded, trimesh.Trimesh):
         msg = f"file does not contain a triangle mesh (got {type(loaded).__name__})"

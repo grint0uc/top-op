@@ -26,6 +26,7 @@ import numpy as np
 import trimesh
 
 from topop.core import loads, solidcheck, symcheck
+from topop.core.memory import default_memory_cap, describe_cap
 from topop.core.problem import (
     HEX8_OFFSETS,
     Grid,
@@ -252,21 +253,78 @@ def _check_voxel_memory(project: ProjectIn, grid: Grid) -> None:
     nx, ny, nz = grid.shape
     msg = (
         f"grid {nx} x {ny} x {nz} = {n_cells / 1e6:.0f}M cells needs about "
-        f"{need / 1e9:.1f} GB to voxelize, above the {cap / 1e9:.1f} GB memory cap; "
+        f"{need / 1e9:.1f} GB to voxelize, above the {cap / 1e9:.1f} GB memory cap "
+        f"({describe_cap(cap)}); "
         f"lower elements_along_longest ({project.grid.elements_along_longest})"
     )
     raise ProblemInvalid([msg])
 
 
-def _check_solve_memory(project: ProjectIn, n_active: int, n_cases: int) -> int:
+MIN_RMIN = 1.5  # voxels: below this the filter barely smooths (min_feature never sets less)
+MAX_RMIN = 50.0  # voxels: far beyond any useful filter, and its FFT grows with rmin^3
+
+
+def rmin_refusal(rmin: float) -> str | None:
+    """Why an rmin given by hand (set_params, create_project) is refused: it does not filter at
+    all (<= 1) or is far too large (> MAX_RMIN, likely mesh units); None if acceptable."""
+    if rmin <= 1.0:
+        return (
+            f"rmin={rmin:g} is no filter at all (a 1-voxel cone keeps every cell as it is: "
+            "checkerboard); use 1.5-3"
+        )
+    if rmin > MAX_RMIN:
+        return (
+            f"rmin {rmin:g} is too large: it is in voxels (element widths), not in the "
+            f"mesh's units; typical values are 1.5-3, at most {MAX_RMIN:g}"
+        )
+    return None
+
+
+def rmin_warning(rmin: float) -> str | None:
+    """The one rmin note of voxel stats and run stats (case files may carry any rmin >= 1):
+    barely filtering (< MIN_RMIN), no filter (<= 1), or too large (the run is refused)."""
+    if rmin > MAX_RMIN:
+        return f"{rmin_refusal(rmin)}; a run is refused"
+    if rmin >= MIN_RMIN:
+        return None
+    if rmin > 1.0:
+        return (
+            f"rmin={rmin:g} barely filters (neighbor weight {rmin - 1:.2g} against {rmin:g} in "
+            f"the cell itself): checkerboards are likely; set rmin {MIN_RMIN:g}-3"
+        )
+    return (
+        f"rmin={rmin:g} is no filter (a 1-voxel cone keeps every cell as it is): expect a "
+        "checkerboard whose compliance is not comparable; set rmin 1.5-3"
+    )
+
+
+def _check_rmin(project: ProjectIn) -> None:
+    rmin = project.params.rmin
+    if rmin > MAX_RMIN:
+        raise ProblemInvalid([rmin_refusal(rmin) or ""])
+
+
+def filter_extra_bytes(project: ProjectIn, shape: tuple[int, int, int]) -> int:
+    """Filter memory above that of the default rmin (which estimate_bytes is calibrated with)."""
+    from topop.core.filters import filter_bytes
+
+    base = filter_bytes(shape, ParamsSpec().rmin)
+    return max(0, 2 * (filter_bytes(shape, project.params.rmin) - base))  # Hs + one pass
+
+
+def _check_solve_memory(
+    project: ProjectIn, n_active: int, n_cases: int, shape: tuple[int, int, int] | None = None
+) -> int:
     """Estimated run bytes; ProblemInvalid when they exceed the memory cap."""
+    _check_rmin(project)
     cap = memory_cap(project)
-    need = estimate_bytes(n_active, project.params.dtype, n_cases)
+    extra = filter_extra_bytes(project, shape) if shape is not None else 0
+    need = estimate_bytes(n_active, project.params.dtype, n_cases) + extra
     if need > cap:
         lo, hi = 0, n_active  # largest element count that fits; n_active scales with eal^3
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if estimate_bytes(mid, project.params.dtype, n_cases) <= cap:
+            if estimate_bytes(mid, project.params.dtype, n_cases) + extra <= cap:
                 lo = mid
             else:
                 hi = mid - 1
@@ -274,7 +332,8 @@ def _check_solve_memory(project: ProjectIn, n_active: int, n_cases: int) -> int:
         fits = max(4, int(0.95 * eal * (lo / n_active) ** (1 / 3)))  # margin: surface effects
         msg = (
             f"{n_active:,} active elements ({n_cases} load case(s)) need about "
-            f"{need / 1e9:.1f} GB, above the {cap / 1e9:.1f} GB memory cap; lower "
+            f"{need / 1e9:.1f} GB, above the {cap / 1e9:.1f} GB memory cap "
+            f"({describe_cap(cap)}); lower "
             f"elements_along_longest ({eal}) to about {fits}"
         )
         raise ProblemInvalid([msg])
@@ -316,7 +375,9 @@ def build_domain_from_project(
     stats = domain_stats(grid, active, passive)
     n_active = stats["n_active"]
     warnings += size_warnings(n_active)
-    stats["est_bytes"] = estimate_bytes(n_active, project.params.dtype)
+    stats["est_bytes"] = estimate_bytes(n_active, project.params.dtype) + filter_extra_bytes(
+        project, tuple(grid.shape)
+    )
     stats["est_sec_per_iter"] = estimate_sec_per_iter(n_active)
     stats["est_total_s"] = None  # needs the loads and params: `project_voxel_stats`
     stats["warnings"] = list(warnings)
@@ -629,6 +690,8 @@ def load_summary(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain) -> dict:
         M = M + np.cross(np.asarray(built.point, dtype=np.float64) - c, np.asarray(ld.force))
     mag = np.linalg.norm(f, axis=1)
     loaded = mag > 1e-12 * float(mag.sum()) if mag.sum() > 0 else np.ones(nodes.size, bool)
+    if not loaded.any():  # non-finite forces (refused by load_range_error before a run)
+        loaded = np.ones(nodes.size, bool)
     out: dict = {
         "n_loaded": int(loaded.sum()),
         "loaded_bbox": [xyz[loaded].min(0).tolist(), xyz[loaded].max(0).tolist()],
@@ -654,6 +717,31 @@ def load_summary(ld: LoadSpec, nodes: np.ndarray, domain: BuiltDomain) -> dict:
         axial = np.outer(f @ d, d)
         out["moment_axial_share"] = abs(float(np.cross(xyz - c, axial).sum(0) @ M)) / m_norm**2
     return out
+
+
+MAX_LOAD_VALUE = 1e100  # |force|, |moment| components above this overflow the solve
+MAX_POINT_DISTANCE = 1e6  # load point: at most this many domain diagonals from the domain
+
+
+def load_range_error(ld: LoadSpec, domain: BuiltDomain) -> str | None:
+    """Why a load's numbers cannot be meant (non-finite or absurdly large), or None."""
+    for name in ("force", "moment"):
+        v = np.asarray(getattr(ld, name, (0.0, 0.0, 0.0)), dtype=np.float64)
+        if not np.all(np.isfinite(v)) or np.abs(v).max() > MAX_LOAD_VALUE:
+            return f"{name} {tuple(v.tolist())} is out of range (|component| <= 1e100)"
+    if ld.point is not None:
+        g = domain.grid
+        lo = np.asarray(g.origin, dtype=np.float64)
+        hi = lo + g.h * np.asarray(g.shape, dtype=np.float64)
+        diag = float(np.linalg.norm(hi - lo))
+        p = np.asarray(ld.point, dtype=np.float64)
+        far = np.linalg.norm(np.clip(p, lo, hi) - p) if np.all(np.isfinite(p)) else np.inf
+        if far > MAX_POINT_DISTANCE * diag:
+            return (
+                f"point {tuple(p.tolist())} is far outside the part (domain "
+                f"{lo.round(3).tolist()} to {hi.round(3).tolist()}); give it in the mesh's units"
+            )
+    return None
 
 
 def load_summary_warnings(label: str, summary: Mapping) -> list[str]:
@@ -700,6 +788,10 @@ def resolve_project_selections(
 
     load_nodes = [resolve("load", ld) for ld in project.loads]
     for ld, nodes in zip(project.loads, load_nodes, strict=True):
+        bad = load_range_error(ld, domain)
+        if bad:
+            errors.append(f"{_label('load', ld)}: {bad}")
+            continue
         if nodes.size and not plain_load(ld):
             try:
                 core_load(ld, nodes, domain, ld.case)
@@ -717,6 +809,7 @@ def run_params(spec: ParamsSpec) -> RunParams:
     names = {f.name for f in dataclasses.fields(RunParams)}
     fields = {k: v for k, v in spec.model_dump().items() if k in names}
     fields["symmetry"] = tuple(SymmetryPlane(s.axis, s.position) for s in spec.symmetry)
+    fields.setdefault("memory_cap_bytes", default_memory_cap())
     return RunParams(**fields)
 
 
@@ -726,6 +819,8 @@ def params_warnings(spec: ParamsSpec) -> list[str]:
     Not part of the cached domain (`BuiltDomain.warnings`): params do not change the voxels.
     """
     out: list[str] = []
+    if (note := rmin_warning(spec.rmin)) is not None:
+        out.append(note)
     if spec.stress_limit is not None and spec.optimizer == "oc":
         out.append(
             "stress_limit is set: the optimizer is forced to mma (oc has no stress constraint)"
@@ -798,7 +893,9 @@ def build_problem(
         domain = build_domain_from_project(project, meshes_world)
     case_index = {c: i for i, c in enumerate(sorted({ld.case for ld in project.loads}))}
     n_cases = max(1, len(case_index))
-    est = _check_solve_memory(project, int(domain.stats["n_active"]), n_cases)
+    est = _check_solve_memory(
+        project, int(domain.stats["n_active"]), n_cases, tuple(domain.grid.shape)
+    )
     load_nodes, support_nodes, sel_warnings, sel_errors = resolve_project_selections(
         project, domain
     )

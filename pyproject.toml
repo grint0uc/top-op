@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "topop"
 dynamic = ["version"]
-description = "3D topology optimization for your own STL/STEP parts: voxel SIMP core, browser GUI, CLI and MCP server"
+description = "3D topology optimization for your own STL/STEP parts, run by an AI agent over MCP: voxel SIMP core, CLI and a browser viewer"
 readme = "README.md"
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
@@ -47,12 +47,17 @@ dependencies = [
     "matplotlib",
     "mcp>=2.0",
     "lxml",  # trimesh needs it to read 3MF uploads
+    "charset-normalizer",  # trimesh needs it for ASCII STLs with non-UTF-8 bytes
     "cryptography",  # verifies signed licence keys
+    # cryptography 49+ has no Intel macOS wheels: keep a pinned install there from building Rust
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 
 [project.optional-dependencies]
 accel = ["embreex"]
-step = ["cadquery-ocp>=7.8"]  # STEP import via the OCC kernel only (~65 MB wheel)
+# STEP import via the OCC kernel (~1 GB installed: OCP + vtk). <8: OCP 8 dropped
+# TopTools_IndexedMapOfShape, which step.py uses
+step = ["cadquery-ocp>=7.8,<8"]
 examples = ["cadquery>=2.5"]  # regenerate examples/bracket.step (pulls vtk etc., dev only)
 
 [project.urls]

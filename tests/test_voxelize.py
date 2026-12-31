@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+
 import numpy as np
 import pytest
 import trimesh
@@ -77,9 +79,93 @@ def test_load_mesh_rejects_bad_input(src, ftype):
         load_mesh(src, file_type=ftype)
 
 
-def test_load_mesh_missing_file(tmp_path):
+def test_load_mesh_missing_file(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         load_mesh(tmp_path / "missing.stl")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match=r"not found: .*missing\.stl .*use an absolute path"):
+        load_mesh("missing.stl")
+    with pytest.raises(ValueError, match="is a folder"):
+        load_mesh(tmp_path)
+
+
+TETRA_ASCII = (
+    "solid {name}\n"
+    + "".join(
+        f"facet normal 0 0 0\nouter loop\n{''.join(f'vertex {v}\n' for v in tri)}endloop\nendfacet\n"
+        for tri in [
+            ("0 0 0", "0 10 0", "10 0 0"),
+            ("0 0 0", "10 0 0", "0 0 10"),
+            ("0 0 0", "0 0 10", "0 10 0"),
+            ("10 0 0", "0 10 0", "0 0 10"),
+        ]
+    )
+    + "endsolid {name}\n"
+)
+
+
+def test_load_mesh_ascii_stl_with_latin1_name():
+    data = TETRA_ASCII.format(name="Halterung_\xe4").encode("latin-1")
+    mesh = load_mesh(data, file_type="stl")
+    assert len(mesh.faces) == 4
+    assert mesh.volume == pytest.approx(1000 / 6)
+
+
+def test_load_mesh_corrupt_stl_says_how_to_fix_it(monkeypatch):
+    with pytest.raises(ValueError, match=r"no triangle meshes \(empty, corrupt or truncated"):
+        load_mesh(bytes(range(256)) * 12, file_type="stl")
+
+    def missing_module(*a, **kw):
+        raise ModuleNotFoundError("No module named 'charset_normalizer'")
+
+    monkeypatch.setattr(trimesh, "load", missing_module)
+    with pytest.raises(ValueError, match=r"corrupt, truncated.*re-export it as binary STL") as e:
+        load_mesh(b"solid x\n\xe4", file_type="stl")
+    assert "charset" not in str(e.value)
+
+
+def _three_mf(model_xml: bytes) -> bytes:
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("3D/3dmodel.model", model_xml)
+    return buf.getvalue()
+
+
+def test_load_mesh_refuses_a_3mf_zip_bomb(monkeypatch):
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "1")
+    bomb = _three_mf(b"<model>" + b" " * 3_000_000 + b"</model>")
+    assert len(bomb) < 50_000
+    with pytest.raises(ValueError, match=r"unpacks to 3 MB, above the 1 MB limit"):
+        load_mesh(bomb, file_type="3mf")
+    with pytest.raises(ValueError, match="not a valid 3MF"):
+        load_mesh(b"not a zip", file_type="3mf")
+
+
+def test_3mf_limit_follows_the_memory_cap(monkeypatch):
+    from topop.core.voxelize import max_unpacked_bytes
+
+    monkeypatch.setenv("TOPOP_MEMORY_CAP_GB", "4")
+    assert max_unpacked_bytes() == 100_000_000  # parsing needs ~35x the unpacked size
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "300")
+    assert max_unpacked_bytes() == 300_000_000
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "junk")
+    assert max_unpacked_bytes() == 100_000_000
+
+
+def test_load_mesh_refuses_a_padded_3mf_under_the_size_limit(monkeypatch):
+    monkeypatch.setenv("TOPOP_MAX_UNPACKED_MB", "1000")
+    bomb = _three_mf(b"<model>" + b"<vertex/>" * 1_500_000 + b"</model>")
+    with pytest.raises(ValueError, match=r"compressed \d+:1 .*damaged or padded"):
+        load_mesh(bomb, file_type="3mf")
+
+
+def test_load_mesh_reads_a_small_3mf(tmp_path):
+    box = trimesh.creation.box((1, 2, 3))
+    path = tmp_path / "box.3mf"
+    box.export(path)
+    assert len(load_mesh(path).faces) == 12
 
 
 def test_mesh_info(cantilever):

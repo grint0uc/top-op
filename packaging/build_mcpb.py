@@ -93,6 +93,7 @@ def _launch_command(bundle: Path, data_dir: Path) -> tuple[list[str], dict[str, 
         "__dirname": str(bundle),
         "user_config.licence_key": "",
         "user_config.data_dir": str(data_dir),
+        "user_config.viewer_port": os.environ.get("TOPOP_PORT") or "8000",
     }
 
     def fill(s: str) -> str:

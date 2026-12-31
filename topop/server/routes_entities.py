@@ -81,6 +81,24 @@ async def put_selection(id: str, body: SelectionIn, store: StoreDep) -> dict[str
 
 
 @router.get(
+    "/api/projects/{id}/revision",
+    responses=ERRORS,
+    summary="Cheap change stamp of a project (the viewer polls it and reloads when it changes)",
+)
+async def get_revision(id: str, store: StoreDep) -> dict[str, Any]:
+    def work() -> dict:
+        project = store.get_project(id)
+        sel = ent.read_selection(store, id)
+        return {
+            "project_id": id,
+            "revision": project.updated_at,
+            "selection_updated_at": sel["updated_at"],
+        }
+
+    return await _call(work)
+
+
+@router.get(
     "/api/projects/{id}/viewer-state",
     responses=ERRORS,
     summary="Everything the viewer draws (geometry as base64 arrays, entities, selection)",
